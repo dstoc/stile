@@ -5,6 +5,16 @@ use crate::command::{Axis, Rect};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u64);
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DividerSnapshot {
+    pub parent: NodeId,
+    pub after_child: NodeId,
+    pub initial_w1: f64,
+    pub initial_w2: f64,
+    pub initial_sum_w: f64,
+    pub parent_rect: Rect,
+}
+
 pub type WindowId = String;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -423,6 +433,40 @@ impl SplitTree {
         if (new_w1 - w1).abs() < 1e-12 {
             return Ok(false);
         }
+        children[idx].weight = new_w1;
+        children[idx + 1].weight = new_w2;
+        Ok(true)
+    }
+
+    pub fn set_divider_from_snapshot(
+        &mut self,
+        snap: &DividerSnapshot,
+        delta_px: i32,
+    ) -> Result<bool, String> {
+        let Some(parent) = self.nodes.get_mut(&snap.parent) else {
+            return Err("split node missing".into());
+        };
+        let NodeKind::Split { axis, children } = &mut parent.kind else {
+            return Err("node is not a split".into());
+        };
+        let Some(idx) = children.iter().position(|c| c.node == snap.after_child) else {
+            return Err("after_child missing".into());
+        };
+        if idx + 1 >= children.len() {
+            return Err("following sibling missing".into());
+        }
+        let span = match axis {
+            Axis::Horizontal => snap.parent_rect.width,
+            Axis::Vertical => snap.parent_rect.height,
+        };
+        if span <= 0 {
+            return Ok(false);
+        }
+        let pair_w = snap.initial_w1 + snap.initial_w2;
+        let min_w = (pair_w * 0.02).max(1e-6).min(pair_w * 0.45);
+        let delta_w = (delta_px as f64) * snap.initial_sum_w / (span as f64);
+        let new_w1 = (snap.initial_w1 + delta_w).clamp(min_w, pair_w - min_w);
+        let new_w2 = pair_w - new_w1;
         children[idx].weight = new_w1;
         children[idx + 1].weight = new_w2;
         Ok(true)
