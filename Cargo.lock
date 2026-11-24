@@ -639,6 +639,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "clap",
+ "futures-core",
  "rustix",
  "serde",
  "serde_json",

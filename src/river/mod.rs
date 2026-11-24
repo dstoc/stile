@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -17,7 +17,9 @@ use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 use crate::cli::SessionMode;
-use crate::command::{Command, Point, Rect, ResponseEnvelope, SubscribeTopic, ToggleMode};
+use crate::command::{
+    Command, Point, PowerMode, Rect, ResponseEnvelope, SubscribeTopic, ToggleMode,
+};
 use crate::config::{
     PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
 };
@@ -39,6 +41,7 @@ use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpS
 use crate::protocol::viewporter::wp_viewporter::WpViewporter;
 use crate::protocol::wlr_output_management::zwlr_output_manager_v1::ZwlrOutputManagerV1;
 use crate::protocol::wlr_output_power_management::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
+use crate::session::{LidEvent, SessionController};
 use bindings::{BindingsController, LayerShellController};
 use input_ctl::InputController;
 use output_ctl::OutputController;
@@ -212,6 +215,7 @@ pub struct RiverApp {
     pub config_path: Option<PathBuf>,
     pub session_mode: SessionMode,
     pub socket_path: PathBuf,
+    pub session: SessionController,
     pub state: DesktopState,
     pub caps: RuntimeCapabilities,
     pub ipc: IpcServer,
@@ -362,6 +366,17 @@ impl RiverApp {
         let loop_handle = event_loop.handle();
         let loop_signal = event_loop.get_signal();
 
+        let mut session = SessionController::new(session_mode, socket_path.clone());
+        let (lid_tx, lid_rx) = calloop::channel::channel::<LidEvent>();
+        session.init_capabilities(&mut caps, lid_tx);
+        loop_handle
+            .insert_source(lid_rx, |evt, _, app| {
+                if let calloop::channel::Event::Msg(ev) = evt {
+                    app.handle_lid_event(ev);
+                }
+            })
+            .map_err(|e| format!("failed to register lid channel source: {e}"))?;
+
         loop_handle
             .insert_source(
                 Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGCHLD])
@@ -394,6 +409,7 @@ impl RiverApp {
             config_path,
             session_mode,
             socket_path,
+            session,
             state,
             caps,
             ipc,
@@ -438,6 +454,8 @@ impl RiverApp {
         }
         app.input_ctl
             .apply_config(&app.state.config, &app.seats, &app.qh);
+        app.session
+            .import_activation_env(&app.state.config, &mut app.children);
 
         WaylandSource::new(conn.clone(), queue)
             .insert(loop_handle)
@@ -555,30 +573,38 @@ impl RiverApp {
     }
 
     pub(crate) fn spawn_detached(&mut self, argv: &[String]) -> Result<(), String> {
-        if argv.is_empty() || argv[0].is_empty() {
-            return Err("spawn argv must not be empty".to_owned());
-        }
         self.reap_children();
-        let mut cmd = std::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .stdin(Stdio::null())
-            .env("STILE_SOCKET", &self.socket_path)
-            .env_remove("SWAYSOCK");
-        if self.session_mode == SessionMode::Desktop {
-            cmd.env("XDG_CURRENT_DESKTOP", "stile");
+        spawn_detached_cmd(
+            argv,
+            &self.socket_path,
+            self.session_mode,
+            &self.state.config,
+            &mut self.children,
+        )
+    }
+
+    pub(crate) fn handle_lid_event(&mut self, ev: LidEvent) {
+        match ev {
+            LidEvent::Capability { available, detail } => {
+                self.caps.logind_lid_available = available;
+                self.caps.logind_lid_detail = detail;
+            }
+            LidEvent::Closed => {
+                let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
+                self.run_cleanup_bindings(cleanups);
+                if let Some(argv) = self.state.config.raw.session.lock.clone()
+                    && let Err(e) = self.spawn_detached(&argv)
+                {
+                    tracing::warn!("lid lock command failed: {e}");
+                }
+            }
+            LidEvent::Opened => {
+                let globals: Vec<u32> = self.wl_outputs.keys().copied().collect();
+                for g in globals {
+                    let _ = self.output_ctl.set_power(g, PowerMode::On);
+                }
+            }
         }
-        if let Some(theme) = &self.state.config.raw.cursor.theme {
-            cmd.env("XCURSOR_THEME", theme).env(
-                "XCURSOR_SIZE",
-                self.state.config.raw.cursor.size.to_string(),
-            );
-        }
-        cmd.process_group(0);
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn '{}': {e}", argv[0]))?;
-        self.children.push(child);
-        Ok(())
     }
 
     pub(crate) fn run_cleanup_bindings(&mut self, cleanups: Vec<ResolvedKeyBinding>) {
@@ -689,4 +715,35 @@ impl RiverApp {
             );
         }
     }
+}
+
+pub(crate) fn spawn_detached_cmd(
+    argv: &[String],
+    socket_path: &Path,
+    mode: SessionMode,
+    cfg: &ValidatedConfig,
+    children: &mut Vec<std::process::Child>,
+) -> Result<(), String> {
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err("spawn argv must not be empty".to_owned());
+    }
+    children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .env("STILE_SOCKET", socket_path)
+        .env_remove("SWAYSOCK");
+    if mode == SessionMode::Desktop {
+        cmd.env("XDG_CURRENT_DESKTOP", "stile");
+    }
+    if let Some(theme) = &cfg.raw.cursor.theme {
+        cmd.env("XCURSOR_THEME", theme)
+            .env("XCURSOR_SIZE", cfg.raw.cursor.size.to_string());
+    }
+    cmd.process_group(0);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn '{}': {e}", argv[0]))?;
+    children.push(child);
+    Ok(())
 }

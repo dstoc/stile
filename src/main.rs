@@ -50,9 +50,12 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        RootSubcommand::BarAdapter { .. } => {
-            eprintln!("stile bar-adapter will be wired in M4b");
-            ExitCode::FAILURE
+        RootSubcommand::BarAdapter { pid, unit } => {
+            if let Err(err) = stile::session::run_bar_adapter(pid, unit, socket_override) {
+                eprintln!("stile bar-adapter failed: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
         other => {
             let cmd = match to_command(other) {

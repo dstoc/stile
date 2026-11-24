@@ -174,6 +174,7 @@ impl RiverApp {
             let parent_wid = parent_obj.and_then(|p| self.windows.get(&p)?.model_id.clone());
             self.state.add_window(wid, app_id, title, parent_wid);
         }
+        let just_adopted = !self.initial_adopted;
         if !self.initial_adopted {
             if !new_win_objs.is_empty() {
                 self.had_existing_windows_on_adopt = true;
@@ -448,6 +449,14 @@ impl RiverApp {
         );
 
         self.wm.manage_finish();
+
+        if just_adopted {
+            self.session.run_startup_hooks(
+                &self.state.config,
+                self.had_existing_windows_on_adopt,
+                &mut self.children,
+            );
+        }
     }
 
     pub fn on_render_start(&mut self) {
@@ -732,6 +741,8 @@ impl RiverApp {
         }
         self.input_ctl
             .apply_config(&self.state.config, &self.seats, &self.qh);
+        self.session
+            .on_reload_success(&self.state.config, &mut self.children);
         Ok(json!({
             "changed": true,
             "reloaded": true,
