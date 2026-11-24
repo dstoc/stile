@@ -1,0 +1,137 @@
+# Complete migrated Stile configuration (schema version 1).
+# Intentional omissions are preserved rather than silently bound over conflicts:
+#   - `Mod+l` focus-right is omitted because `Mod+l` (release-only) triggers lock.
+#   - `xkb_options` references `custom:hyper`, which must exist in host XKB rules.
+
+version = 1
+mod = "Super"
+
+[keyboard]
+warp = true
+xkb_options = "ctrl:nocaps,custom:hyper"
+
+[mouse]
+focus_follows_mouse = true
+move = "Mod+LeftButton"
+resize = "Mod+RightButton"
+
+[cursor]
+theme = "Adwaita"
+size = 24
+
+[touchpad]
+tap = true
+natural_scroll = true
+tap_button_map = "lrm"
+click_method = "clickfinger"
+clickfinger_button_map = "lrm"
+
+[session]
+exec = [
+    ["systemctl", "--user", "start", "richclipd.service"],
+    ["systemctl", "--user", "start", "swaync.service"],
+]
+exec_always = [
+    ["sh", "-c", "exec \"$HOME/.config/stile/display.sh\""],
+    ["systemctl", "--user", "restart", "swayidle.service"],
+]
+lock = ["killall", "-USR1", "swayidle"]
+
+[bindings.press]
+# Directional focus (arrow keys + h/j/k; Mod+l intentionally omitted in favor of release lock)
+"Mod+Left" = { command = { op = "focus", direction = "left" }, repeat = true }
+"Mod+Down" = { command = { op = "focus", direction = "down" }, repeat = true }
+"Mod+Up" = { command = { op = "focus", direction = "up" }, repeat = true }
+"Mod+Right" = { command = { op = "focus", direction = "right" }, repeat = true }
+"Mod+h" = { command = { op = "focus", direction = "left" }, repeat = true }
+"Mod+j" = { command = { op = "focus", direction = "down" }, repeat = true }
+"Mod+k" = { command = { op = "focus", direction = "up" }, repeat = true }
+
+# Directional container/window movement
+"Mod+Shift+Left" = { command = { op = "move", direction = "left" }, repeat = true }
+"Mod+Shift+Down" = { command = { op = "move", direction = "down" }, repeat = true }
+"Mod+Shift+Up" = { command = { op = "move", direction = "up" }, repeat = true }
+"Mod+Shift+Right" = { command = { op = "move", direction = "right" }, repeat = true }
+"Mod+Shift+h" = { command = { op = "move", direction = "left" }, repeat = true }
+"Mod+Shift+j" = { command = { op = "move", direction = "down" }, repeat = true }
+"Mod+Shift+k" = { command = { op = "move", direction = "up" }, repeat = true }
+"Mod+Shift+l" = { command = { op = "move", direction = "right" }, repeat = true }
+
+# Container selection, splits, floating, fullscreen, stash, close
+"Mod+a" = { command = { op = "focus_parent" } }
+"Mod+z" = { command = { op = "focus_child" } }
+"Mod+s" = { command = { op = "split", axis = "toggle" } }
+"Mod+b" = { command = { op = "split_next", axis = "horizontal" } }
+"Mod+v" = { command = { op = "split_next", axis = "vertical" } }
+"Mod+f" = { command = { op = "fullscreen", mode = "toggle" } }
+"Mod+Shift+q" = { command = { op = "close" } }
+"Mod+Shift+Space" = { command = { op = "floating", mode = "toggle" } }
+"Mod+Space" = { command = { op = "focus_layer", layer = "other" } }
+"Mod+minus" = { command = { op = "floats", mode = "toggle" } }
+"Mod+plus" = { command = { op = "outputs_swap_workspaces" } }
+
+# Numbered workspaces 1-10
+"Mod+1" = { command = { op = "workspace", target = 1 } }
+"Mod+2" = { command = { op = "workspace", target = 2 } }
+"Mod+3" = { command = { op = "workspace", target = 3 } }
+"Mod+4" = { command = { op = "workspace", target = 4 } }
+"Mod+5" = { command = { op = "workspace", target = 5 } }
+"Mod+6" = { command = { op = "workspace", target = 6 } }
+"Mod+7" = { command = { op = "workspace", target = 7 } }
+"Mod+8" = { command = { op = "workspace", target = 8 } }
+"Mod+9" = { command = { op = "workspace", target = 9 } }
+"Mod+0" = { command = { op = "workspace", target = 10 } }
+
+# Move window/subtree to workspace 1-10
+"Mod+Shift+1" = { command = { op = "move_to_workspace", target = 1 } }
+"Mod+Shift+2" = { command = { op = "move_to_workspace", target = 2 } }
+"Mod+Shift+3" = { command = { op = "move_to_workspace", target = 3 } }
+"Mod+Shift+4" = { command = { op = "move_to_workspace", target = 4 } }
+"Mod+Shift+5" = { command = { op = "move_to_workspace", target = 5 } }
+"Mod+Shift+6" = { command = { op = "move_to_workspace", target = 6 } }
+"Mod+Shift+7" = { command = { op = "move_to_workspace", target = 7 } }
+"Mod+Shift+8" = { command = { op = "move_to_workspace", target = 8 } }
+"Mod+Shift+9" = { command = { op = "move_to_workspace", target = 9 } }
+"Mod+Shift+0" = { command = { op = "move_to_workspace", target = 10 } }
+
+# Relative output-local workspaces & directional output workspace move
+"Mod+bracketright" = { command = { op = "workspace", target = "next-on-output" } }
+"Mod+bracketleft" = { command = { op = "workspace", target = "prev-on-output" } }
+"Mod+Shift+bracketright" = { command = { op = "move_to_workspace", target = "next-on-output" } }
+"Mod+Shift+bracketleft" = { command = { op = "move_to_workspace", target = "prev-on-output" } }
+"Mod+Ctrl+Shift+Left" = { command = { op = "workspace_move_to_output", direction = "left" } }
+"Mod+Ctrl+Shift+Down" = { command = { op = "workspace_move_to_output", direction = "down" } }
+"Mod+Ctrl+Shift+Up" = { command = { op = "workspace_move_to_output", direction = "up" } }
+"Mod+Ctrl+Shift+Right" = { command = { op = "workspace_move_to_output", direction = "right" } }
+
+# Passthrough, reload, exit confirmation
+"Mod+Shift+Escape" = { command = { op = "bindings_passthrough", mode = "toggle" }, warp = false }
+"Mod+Shift+c" = { command = { op = "reload" }, warp = false }
+"Mod+Shift+e" = { command = { op = "spawn", argv = ["swaynag", "-t", "warning", "-m", "End the Wayland session?", "-B", "Yes, exit Stile", "stile exit"] }, warp = false }
+
+# Desktop workflows & utilities
+"Mod+Return" = { command = { op = "spawn", argv = ["kitty"] }, warp = false }
+"Mod+d" = { command = { op = "spawn", argv = ["fuzzel"] }, warp = false }
+"Mod+c" = { command = { op = "spawn", argv = ["sh", "-c", "exec richclip select | wl-copy"] }, warp = false }
+"Print" = { command = { op = "spawn", argv = ["grimshot", "--notify", "copy", "area"] }, warp = false }
+"Mod+Shift+r" = { command = { op = "spawn", argv = ["sh", "-c", "exec \"$HOME/.local/bin/record-toggle\""] }, warp = false }
+"Mod+equal" = { command = { op = "spawn", argv = ["ut", "start"] }, warp = false }
+
+# Audio, playback & brightness (repeatable only on continuous volume/brightness adjustments)
+"XF86AudioRaiseVolume" = { command = { op = "spawn", argv = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"] }, warp = false, repeat = true }
+"XF86AudioLowerVolume" = { command = { op = "spawn", argv = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"] }, warp = false, repeat = true }
+"XF86AudioMute" = { command = { op = "spawn", argv = ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"] }, warp = false }
+"XF86AudioMicMute" = { command = { op = "spawn", argv = ["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"] }, warp = false }
+"XF86AudioPlay" = { command = { op = "spawn", argv = ["playerctl", "play-pause"] }, warp = false }
+"XF86AudioNext" = { command = { op = "spawn", argv = ["playerctl", "next"] }, warp = false }
+"XF86AudioPrev" = { command = { op = "spawn", argv = ["playerctl", "previous"] }, warp = false }
+"XF86MonBrightnessUp" = { command = { op = "spawn", argv = ["brightnessctl", "set", "+5%"] }, warp = false, repeat = true }
+"XF86MonBrightnessDown" = { command = { op = "spawn", argv = ["brightnessctl", "set", "5%-"] }, warp = false, repeat = true }
+
+[bindings.release]
+"Mod+l" = { command = { op = "spawn", argv = ["killall", "-USR1", "swayidle"] }, warp = false }
+"Mod+equal" = { command = { op = "spawn", argv = ["ut", "stop"] }, warp = false, cleanup = true }
+
+[[window_rules]]
+app_id = "google-chrome"
+floating = true

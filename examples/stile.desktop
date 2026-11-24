@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Stile
+Comment=Stile Wayland window manager on River
+Exec=river -c "stile run --session desktop"
+Type=Application
+DesktopNames=stile
