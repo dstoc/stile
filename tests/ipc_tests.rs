@@ -1,0 +1,152 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use serde_json::json;
+
+use stile::command::{
+    Command, EventEnvelope, IPC_PROTOCOL_VERSION, ResponseEnvelope, SubscribeTopic,
+};
+use stile::ipc::{IpcServer, MAX_OUTBOUND_MESSAGES, parse_request_line, send_request};
+
+#[test]
+fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
+    let dir = std::env::temp_dir().join(format!("stile-ipc-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let sock_path = dir.join("stile.sock");
+
+    let mut srv = IpcServer::bind(sock_path.clone()).expect("bind ipc server");
+    let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    let sock_mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(sock_mode, 0o600);
+
+    // Reject bad version and unknown field.
+    assert!(parse_request_line(r#"{"version":2,"id":1,"command":{"op":"reload"}}"#).is_err());
+    assert!(
+        parse_request_line(r#"{"version":1,"id":1,"command":{"op":"reload"},"bogus":true}"#)
+            .is_err()
+    );
+
+    // Spawn a client thread sending an ordinary request, while slow subscriber never reads.
+    let slow_stream = UnixStream::connect(&sock_path).unwrap();
+    slow_stream.set_nonblocking(true).unwrap();
+
+    // Register slow subscriber on server.
+    let handle = std::thread::spawn({
+        let sock_path = sock_path.clone();
+        move || {
+            let mut st = UnixStream::connect(&sock_path).unwrap();
+            st.write_all(b"{\"version\":1,\"id\":9,\"command\":{\"op\":\"subscribe\",\"topics\":[\"focus\"]}}\n")
+                .unwrap();
+            st.flush().unwrap();
+            // Do not drain reads: keep it around briefly.
+            std::thread::sleep(Duration::from_millis(200));
+            drop(st);
+        }
+    });
+
+    // Wait for slow subscriber request.
+    let mut sub_client = None;
+    for _ in 0..50 {
+        let reqs = srv.poll_requests("inst", 1);
+        if let Some(r) = reqs.into_iter().next() {
+            assert!(matches!(r.request.command, Command::Subscribe { .. }));
+            sub_client = Some(r.client_id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cid = sub_client.expect("expected subscribe request");
+    srv.register_subscription(
+        cid,
+        vec![SubscribeTopic::Focus],
+        "inst",
+        10,
+        json!({"revision": 10}),
+    );
+
+    // Flood many events: slow subscriber must be evicted rather than blocking or panicking.
+    for i in 11..=(11 + MAX_OUTBOUND_MESSAGES as u64 + 20) {
+        srv.publish_event(SubscribeTopic::Focus, "focus", "inst", i, json!({"seq": i}));
+    }
+
+    // Normal request on another client still responds cleanly.
+    let req_thread = std::thread::spawn({
+        let sock_path = sock_path.clone();
+        move || {
+            let mut st = UnixStream::connect(&sock_path).unwrap();
+            st.write_all(b"{\"version\":1,\"id\":42,\"command\":{\"op\":\"focus\",\"direction\":\"left\"}}\n")
+                .unwrap();
+            st.flush().unwrap();
+            let mut line = String::new();
+            BufReader::new(st).read_line(&mut line).unwrap();
+            serde_json::from_str::<ResponseEnvelope>(&line).unwrap()
+        }
+    });
+
+    for _ in 0..50 {
+        let reqs = srv.poll_requests("inst", 99);
+        if let Some(r) = reqs.into_iter().next() {
+            srv.send_response(
+                r.client_id,
+                &ResponseEnvelope::ok(r.request.id, "inst", 99, json!({"changed": true})),
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let resp = req_thread.join().unwrap();
+    assert!(resp.ok);
+    assert_eq!(resp.id, 42);
+    assert_eq!(resp.revision, 99);
+
+    // Also verify send_request helper works against bad JSON/error envelopes cleanly.
+    let err_thread = std::thread::spawn({
+        let sock_path = sock_path.clone();
+        move || {
+            send_request(
+                &sock_path,
+                &stile::command::RequestEnvelope {
+                    version: IPC_PROTOCOL_VERSION,
+                    id: 7,
+                    command: Command::FocusParent {},
+                    warp: None,
+                },
+            )
+            .unwrap()
+        }
+    });
+    for _ in 0..50 {
+        let reqs = srv.poll_requests("inst", 100);
+        if let Some(r) = reqs.into_iter().next() {
+            srv.send_response(
+                r.client_id,
+                &ResponseEnvelope::err(r.request.id, "inst", 100, "not_found", "missing"),
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let err_resp = err_thread.join().unwrap();
+    assert!(!err_resp.ok);
+    assert_eq!(err_resp.error.unwrap().code, "not_found");
+
+    // Verify EventEnvelope roundtrip.
+    let ev = EventEnvelope {
+        version: IPC_PROTOCOL_VERSION,
+        instance: "inst".into(),
+        revision: 1,
+        event: "snapshot".into(),
+        data: json!({}),
+    };
+    let round: EventEnvelope = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+    assert_eq!(round.event, "snapshot");
+
+    drop(slow_stream);
+    let _ = handle.join();
+    drop(srv);
+    let _ = fs::remove_dir_all(&dir);
+}
