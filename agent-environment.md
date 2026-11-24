@@ -30,4 +30,4 @@ LD_LIBRARY_PATH=/opt/tools/river-out/lib/x86_64-linux-gnu \
 
 ## Rust toolchain
 
-- `rustc 1.98.1`, `cargo 1.98.1`, `rustfmt`, `clippy-driver` live in `/home/user/.cargo/bin` (not on default non-login `PATH`).
+- `rustc 1.98.1`, `cargo 1.98.1`, `rustfmt`, `clippy-driver` live in `/home/user/.cargo/bin` (not on default non-login `PATH`). Prepend `/home/user/.cargo/bin` before `/opt/tools/bin` on `PATH` when `rust-toolchain.toml` is present.
