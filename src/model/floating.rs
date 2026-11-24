@@ -1,5 +1,5 @@
 use crate::command::{Axis, FloatsOp, Rect, ToggleMode};
-use crate::model::tree::{NodeId, NodeKind, SplitTree, WindowId};
+use crate::model::tree::{NodeKind, WindowId};
 use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable};
 use crate::model::{DesktopState, OutputId, Placement, TilingAnchor};
 
@@ -142,51 +142,13 @@ impl DesktopState {
                 })
             });
 
-            let nid = self.alloc_node_id();
-            if let Some((target, axis)) = anchor_target {
-                let mut sub = SplitTree::default();
-                sub.insert_root_leaf(nid, wid.to_owned());
-                let mut next_id = self.next_node_id;
-                let mut alloc = || {
-                    let id = NodeId(next_id);
-                    next_id += 1;
-                    id
-                };
-                self.workspaces
-                    .get_mut(&ws_num)
-                    .unwrap()
+            let target = anchor_target.or_else(|| {
+                self.workspaces[&ws_num]
                     .tree
-                    .attach_subtree_beside(target, axis, true, false, sub, &mut alloc)?;
-                self.next_node_id = next_id;
-            } else if let Some(target) = self.workspaces[&ws_num].tree.first_leaf() {
-                let mut sub = SplitTree::default();
-                sub.insert_root_leaf(nid, wid.to_owned());
-                let mut next_id = self.next_node_id;
-                let mut alloc = || {
-                    let id = NodeId(next_id);
-                    next_id += 1;
-                    id
-                };
-                self.workspaces
-                    .get_mut(&ws_num)
-                    .unwrap()
-                    .tree
-                    .attach_subtree_beside(
-                        target,
-                        Axis::Horizontal,
-                        true,
-                        false,
-                        sub,
-                        &mut alloc,
-                    )?;
-                self.next_node_id = next_id;
-            } else {
-                self.workspaces
-                    .get_mut(&ws_num)
-                    .unwrap()
-                    .tree
-                    .insert_root_leaf(nid, wid.to_owned());
-            }
+                    .first_leaf()
+                    .map(|l| (l, Axis::Horizontal))
+            });
+            let nid = self.insert_leaf_beside_or_root(ws_num, target, wid.to_owned())?;
 
             let wrec = self.windows.get_mut(wid).unwrap();
             wrec.placement = Placement::Tiled {

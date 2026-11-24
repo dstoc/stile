@@ -37,28 +37,19 @@ impl DesktopState {
 
         let rule_float = app_id.as_deref().and_then(|a| self.match_float_rule(a));
         let should_float = parent.is_some() || rule_float == Some(true);
-        let rules_applied = app_id.is_some();
-
         let usable = self.workspace_usable_rect(target_ws);
 
         if parent_stashed {
             self.windows.insert(
                 id.clone(),
-                WindowRecord {
-                    id: id.clone(),
+                WindowRecord::new(
+                    id.clone(),
                     app_id,
                     title,
                     parent,
-                    placement: Placement::Stashed,
-                    float_rect: Some(centered_float_rect(usable)),
-                    tiling_anchor: None,
-                    desired_fullscreen: false,
-                    native_fullscreen_active: false,
-                    observed_dimensions: None,
-                    min_size: (0, 0),
-                    max_size: (0, 0),
-                    rules_applied,
-                },
+                    Placement::Stashed,
+                    Some(centered_float_rect(usable)),
+                ),
             );
             self.stash.push(id);
             return;
@@ -68,23 +59,16 @@ impl DesktopState {
             let rect = centered_float_rect(usable);
             self.windows.insert(
                 id.clone(),
-                WindowRecord {
-                    id: id.clone(),
+                WindowRecord::new(
+                    id.clone(),
                     app_id,
                     title,
                     parent,
-                    placement: Placement::Floating {
+                    Placement::Floating {
                         workspace: target_ws,
                     },
-                    float_rect: Some(rect),
-                    tiling_anchor: None,
-                    desired_fullscreen: false,
-                    native_fullscreen_active: false,
-                    observed_dimensions: None,
-                    min_size: (0, 0),
-                    max_size: (0, 0),
-                    rules_applied,
-                },
+                    Some(rect),
+                ),
             );
             self.ensure_workspace_exists(target_ws);
             self.workspaces
@@ -96,24 +80,17 @@ impl DesktopState {
             let nid = self.insert_new_tiled_window(target_ws, id.clone());
             self.windows.insert(
                 id.clone(),
-                WindowRecord {
-                    id: id.clone(),
+                WindowRecord::new(
+                    id.clone(),
                     app_id,
                     title,
                     parent,
-                    placement: Placement::Tiled {
+                    Placement::Tiled {
                         workspace: target_ws,
                         node: nid,
                     },
-                    float_rect: None,
-                    tiling_anchor: None,
-                    desired_fullscreen: false,
-                    native_fullscreen_active: false,
-                    observed_dimensions: None,
-                    min_size: (0, 0),
-                    max_size: (0, 0),
-                    rules_applied,
-                },
+                    None,
+                ),
             );
         }
 
@@ -719,20 +696,55 @@ impl DesktopState {
 
         let mut sub = SplitTree::default();
         sub.insert_root_leaf(nid, wid);
+        self.attach_beside_in_ws(ws_num, target, axis, true, force_new, sub)
+            .expect("target leaf must exist");
+        nid
+    }
+
+    pub(crate) fn attach_beside_in_ws(
+        &mut self,
+        ws_num: u32,
+        target: NodeId,
+        axis: Axis,
+        after: bool,
+        force_new: bool,
+        sub: SplitTree,
+    ) -> Result<NodeId, String> {
         let mut next_id = self.next_node_id;
         let mut alloc = || {
             let id = NodeId(next_id);
             next_id += 1;
             id
         };
-        self.workspaces
+        let res = self
+            .workspaces
             .get_mut(&ws_num)
-            .unwrap()
+            .ok_or("workspace missing")?
             .tree
-            .attach_subtree_beside(target, axis, true, force_new, sub, &mut alloc)
-            .expect("target leaf must exist");
+            .attach_subtree_beside(target, axis, after, force_new, sub, &mut alloc);
         self.next_node_id = next_id;
-        nid
+        res
+    }
+
+    pub(crate) fn insert_leaf_beside_or_root(
+        &mut self,
+        ws_num: u32,
+        target: Option<(NodeId, Axis)>,
+        wid: WindowId,
+    ) -> Result<NodeId, String> {
+        let nid = self.alloc_node_id();
+        if let Some((target_id, axis)) = target {
+            let mut sub = SplitTree::default();
+            sub.insert_root_leaf(nid, wid);
+            self.attach_beside_in_ws(ws_num, target_id, axis, true, false, sub)?;
+        } else {
+            self.workspaces
+                .get_mut(&ws_num)
+                .ok_or("workspace missing")?
+                .tree
+                .insert_root_leaf(nid, wid);
+        }
+        Ok(nid)
     }
 
     pub(crate) fn exit_unrelated_fullscreen_if_needed(&mut self, ws_num: u32, wid: &str) {

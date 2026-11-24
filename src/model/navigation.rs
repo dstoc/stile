@@ -443,18 +443,7 @@ impl DesktopState {
             DropEdge::Top => (Axis::Vertical, false),
             DropEdge::Bottom => (Axis::Vertical, true),
         };
-        let mut next_id = self.next_node_id;
-        let mut alloc = || {
-            let id = NodeId(next_id);
-            next_id += 1;
-            id
-        };
-        self.workspaces
-            .get_mut(&dst_ws)
-            .unwrap()
-            .tree
-            .attach_subtree_beside(target, axis, after, false, sub, &mut alloc)?;
-        self.next_node_id = next_id;
+        self.attach_beside_in_ws(dst_ws, target, axis, after, false, sub)?;
 
         if src_ws != dst_ws {
             for wid in moved_wins {
@@ -498,18 +487,7 @@ impl DesktopState {
 
         let dest_leaf = self.workspaces[&dest_ws].tree.first_leaf();
         if let Some(target) = dest_leaf {
-            let mut next_id = self.next_node_id;
-            let mut alloc = || {
-                let id = NodeId(next_id);
-                next_id += 1;
-                id
-            };
-            self.workspaces
-                .get_mut(&dest_ws)
-                .unwrap()
-                .tree
-                .attach_subtree_beside(target, Axis::Horizontal, true, false, sub, &mut alloc)?;
-            self.next_node_id = next_id;
+            self.attach_beside_in_ws(dest_ws, target, Axis::Horizontal, true, false, sub)?;
         } else {
             self.workspaces.get_mut(&dest_ws).unwrap().tree = sub;
         }

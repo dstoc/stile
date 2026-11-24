@@ -45,6 +45,32 @@ pub struct WindowRecord {
 }
 
 impl WindowRecord {
+    pub fn new(
+        id: WindowId,
+        app_id: Option<String>,
+        title: Option<String>,
+        parent: Option<WindowId>,
+        placement: Placement,
+        float_rect: Option<Rect>,
+    ) -> Self {
+        let rules_applied = app_id.is_some();
+        Self {
+            id,
+            app_id,
+            title,
+            parent,
+            placement,
+            float_rect,
+            tiling_anchor: None,
+            desired_fullscreen: false,
+            native_fullscreen_active: false,
+            observed_dimensions: None,
+            min_size: (0, 0),
+            max_size: (0, 0),
+            rules_applied,
+        }
+    }
+
     pub fn workspace(&self) -> Option<u32> {
         match self.placement {
             Placement::Tiled { workspace, .. } | Placement::Floating { workspace } => {

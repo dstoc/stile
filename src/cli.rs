@@ -62,24 +62,24 @@ pub enum RootSubcommand {
         unit: Option<String>,
     },
     /// Query current window manager state as JSON.
-    Get { what: CliQueryKind },
+    Get { what: QueryKind },
     /// Focus a direction, layer, parent, child, or explicit window ID.
     Focus(FocusArgs),
     /// Move the selected tiled subtree or focused floating window in a direction.
-    Move { direction: CliDirection },
+    Move { direction: Direction },
     /// Manage split orientation or resize split dividers.
     Split(SplitArgs),
     /// Control floating state.
     Floating {
-        #[arg(value_enum, default_value_t = CliToggleMode::Toggle)]
-        mode: CliToggleMode,
+        #[arg(value_enum, default_value_t = ToggleMode::Toggle)]
+        mode: ToggleMode,
         #[arg(long)]
         window: Option<String>,
     },
     /// Control fullscreen state.
     Fullscreen {
-        #[arg(value_enum, default_value_t = CliToggleMode::Toggle)]
-        mode: CliToggleMode,
+        #[arg(value_enum, default_value_t = ToggleMode::Toggle)]
+        mode: ToggleMode,
         #[arg(long)]
         window: Option<String>,
     },
@@ -102,8 +102,8 @@ pub enum RootSubcommand {
     Outputs(OutputsArgs),
     /// Toggle, stash, or restore the global floating stash.
     Floats {
-        #[arg(value_enum, default_value_t = CliFloatsOp::Toggle)]
-        mode: CliFloatsOp,
+        #[arg(value_enum, default_value_t = FloatsOp::Toggle)]
+        mode: FloatsOp,
     },
     /// Warp the cursor to a target.
     Cursor {
@@ -126,7 +126,7 @@ pub enum RootSubcommand {
         json: String,
     },
     /// Subscribe to ordered revisioned state events.
-    Subscribe { topics: Vec<CliSubscribeTopic> },
+    Subscribe { topics: Vec<SubscribeTopic> },
     /// Manage keyboard/mouse binding passthrough mode.
     Bindings {
         #[command(subcommand)]
@@ -154,7 +154,7 @@ pub struct FocusArgs {
 #[derive(Debug, Args)]
 pub struct SplitArgs {
     pub action: String,
-    pub axis: Option<CliAxis>,
+    pub axis: Option<Axis>,
     #[arg(long)]
     pub node: Option<u64>,
     #[arg(long)]
@@ -168,7 +168,7 @@ pub struct WorkspaceArgs {
     pub action: String,
     pub dest: Option<String>,
     #[arg(long)]
-    pub direction: Option<CliDirection>,
+    pub direction: Option<Direction>,
 }
 
 #[derive(Debug, Args)]
@@ -180,10 +180,10 @@ pub struct OutputArgs {
 #[derive(Debug, Subcommand)]
 pub enum OutputSubcommand {
     Focus {
-        direction: CliDirection,
+        direction: Direction,
     },
     Power {
-        mode: CliPowerMode,
+        mode: PowerMode,
         output: Option<String>,
     },
     Configure {
@@ -230,8 +230,8 @@ pub enum WindowSubcommand {
 #[derive(Debug, Subcommand)]
 pub enum BindingsSubcommand {
     Passthrough {
-        #[arg(value_enum, default_value_t = CliToggleMode::Toggle)]
-        mode: CliToggleMode,
+        #[arg(value_enum, default_value_t = ToggleMode::Toggle)]
+        mode: ToggleMode,
     },
 }
 
@@ -241,145 +241,6 @@ pub enum ConfigSubcommand {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl From<CliDirection> for Direction {
-    fn from(d: CliDirection) -> Self {
-        match d {
-            CliDirection::Left => Direction::Left,
-            CliDirection::Right => Direction::Right,
-            CliDirection::Up => Direction::Up,
-            CliDirection::Down => Direction::Down,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliAxis {
-    Horizontal,
-    Vertical,
-}
-
-impl From<CliAxis> for Axis {
-    fn from(a: CliAxis) -> Self {
-        match a {
-            CliAxis::Horizontal => Axis::Horizontal,
-            CliAxis::Vertical => Axis::Vertical,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliToggleMode {
-    Toggle,
-    On,
-    Off,
-}
-
-impl From<CliToggleMode> for ToggleMode {
-    fn from(m: CliToggleMode) -> Self {
-        match m {
-            CliToggleMode::Toggle => ToggleMode::Toggle,
-            CliToggleMode::On => ToggleMode::On,
-            CliToggleMode::Off => ToggleMode::Off,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliFloatsOp {
-    Toggle,
-    Stash,
-    Restore,
-}
-
-impl From<CliFloatsOp> for FloatsOp {
-    fn from(o: CliFloatsOp) -> Self {
-        match o {
-            CliFloatsOp::Toggle => FloatsOp::Toggle,
-            CliFloatsOp::Stash => FloatsOp::Stash,
-            CliFloatsOp::Restore => FloatsOp::Restore,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliPowerMode {
-    On,
-    Off,
-}
-
-impl From<CliPowerMode> for PowerMode {
-    fn from(m: CliPowerMode) -> Self {
-        match m {
-            CliPowerMode::On => PowerMode::On,
-            CliPowerMode::Off => PowerMode::Off,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliQueryKind {
-    State,
-    Windows,
-    Workspaces,
-    Outputs,
-    Tree,
-    Focused,
-    Floats,
-    Config,
-    Capabilities,
-}
-
-impl From<CliQueryKind> for QueryKind {
-    fn from(q: CliQueryKind) -> Self {
-        match q {
-            CliQueryKind::State => QueryKind::State,
-            CliQueryKind::Windows => QueryKind::Windows,
-            CliQueryKind::Workspaces => QueryKind::Workspaces,
-            CliQueryKind::Outputs => QueryKind::Outputs,
-            CliQueryKind::Tree => QueryKind::Tree,
-            CliQueryKind::Focused => QueryKind::Focused,
-            CliQueryKind::Floats => QueryKind::Floats,
-            CliQueryKind::Config => QueryKind::Config,
-            CliQueryKind::Capabilities => QueryKind::Capabilities,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliSubscribeTopic {
-    Focus,
-    Workspace,
-    Output,
-    Window,
-    Modifiers,
-    Lock,
-    Passthrough,
-    Config,
-}
-
-impl From<CliSubscribeTopic> for SubscribeTopic {
-    fn from(t: CliSubscribeTopic) -> Self {
-        match t {
-            CliSubscribeTopic::Focus => SubscribeTopic::Focus,
-            CliSubscribeTopic::Workspace => SubscribeTopic::Workspace,
-            CliSubscribeTopic::Output => SubscribeTopic::Output,
-            CliSubscribeTopic::Window => SubscribeTopic::Window,
-            CliSubscribeTopic::Modifiers => SubscribeTopic::Modifiers,
-            CliSubscribeTopic::Lock => SubscribeTopic::Lock,
-            CliSubscribeTopic::Passthrough => SubscribeTopic::Passthrough,
-            CliSubscribeTopic::Config => SubscribeTopic::Config,
-        }
-    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -420,7 +281,7 @@ fn parse_ws_target(s: &str) -> Result<WorkspaceTarget, String> {
 
 pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
     Ok(match sub {
-        RootSubcommand::Get { what } => Command::Get { what: what.into() },
+        RootSubcommand::Get { what } => Command::Get { what },
         RootSubcommand::Focus(args) => {
             if let Some(window) = args.window {
                 Command::FocusWindow { window }
@@ -453,9 +314,7 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 }
             }
         }
-        RootSubcommand::Move { direction } => Command::Move {
-            direction: direction.into(),
-        },
+        RootSubcommand::Move { direction } => Command::Move { direction },
         RootSubcommand::Split(args) => match args.action.as_str() {
             "horizontal" => Command::Split {
                 axis: SplitOp::Horizontal,
@@ -466,12 +325,11 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             "toggle" => Command::Split {
                 axis: SplitOp::Toggle,
             },
-            "next" => {
-                let axis = args
+            "next" => Command::SplitNext {
+                axis: args
                     .axis
-                    .ok_or("split next requires horizontal or vertical")?;
-                Command::SplitNext { axis: axis.into() }
-            }
+                    .ok_or("split next requires horizontal or vertical")?,
+            },
             "resize" => Command::SplitResize {
                 node: args.node.ok_or("split resize requires --node")?,
                 after: args.after.ok_or("split resize requires --after")?,
@@ -479,20 +337,14 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             },
             other => return Err(format!("unknown split subcommand '{other}'")),
         },
-        RootSubcommand::Floating { mode, window } => Command::Floating {
-            mode: mode.into(),
-            window,
-        },
-        RootSubcommand::Fullscreen { mode, window } => Command::Fullscreen {
-            mode: mode.into(),
-            window,
-        },
+        RootSubcommand::Floating { mode, window } => Command::Floating { mode, window },
+        RootSubcommand::Fullscreen { mode, window } => Command::Fullscreen { mode, window },
         RootSubcommand::Close { window } => Command::Close { window },
         RootSubcommand::Workspace(args) => {
             if args.action == "move-to-output" {
                 Command::WorkspaceMoveToOutput {
                     output: args.dest,
-                    direction: args.direction.map(Into::into),
+                    direction: args.direction,
                 }
             } else {
                 Command::Workspace {
@@ -505,13 +357,8 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             follow,
         },
         RootSubcommand::Output(args) => match args.cmd {
-            OutputSubcommand::Focus { direction } => Command::OutputFocus {
-                direction: direction.into(),
-            },
-            OutputSubcommand::Power { mode, output } => Command::OutputPower {
-                mode: mode.into(),
-                output,
-            },
+            OutputSubcommand::Focus { direction } => Command::OutputFocus { direction },
+            OutputSubcommand::Power { mode, output } => Command::OutputPower { mode, output },
             OutputSubcommand::Configure { json } => {
                 let text = read_json_arg(&json)?;
                 let output: OutputConfigPatch =
@@ -535,7 +382,7 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 Command::OutputsConfigure { outputs }
             }
         },
-        RootSubcommand::Floats { mode } => Command::Floats { mode: mode.into() },
+        RootSubcommand::Floats { mode } => Command::Floats { mode },
         RootSubcommand::Cursor {
             cmd: CursorSubcommand::Warp { target },
         } => {
@@ -568,12 +415,10 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             let text = read_json_arg(&json)?;
             serde_json::from_str(&text).map_err(|e| format!("invalid command JSON: {e}"))?
         }
-        RootSubcommand::Subscribe { topics } => Command::Subscribe {
-            topics: topics.into_iter().map(Into::into).collect(),
-        },
+        RootSubcommand::Subscribe { topics } => Command::Subscribe { topics },
         RootSubcommand::Bindings {
             cmd: BindingsSubcommand::Passthrough { mode },
-        } => Command::BindingsPassthrough { mode: mode.into() },
+        } => Command::BindingsPassthrough { mode },
         RootSubcommand::Reload => Command::Reload {},
         RootSubcommand::Exit => Command::Exit {},
         RootSubcommand::Run { .. }
