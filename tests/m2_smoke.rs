@@ -1,15 +1,22 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 struct HeadlessSession {
     runtime_dir: PathBuf,
     wayland_display: String,
+    cfg_path: PathBuf,
+    sock_path: PathBuf,
     river: Child,
     stile: Option<Child>,
 }
@@ -22,10 +29,7 @@ impl HeadlessSession {
         let unique = format!(
             "stile-m2-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
         );
         let runtime_dir = std::env::temp_dir().join(unique);
         fs::create_dir_all(&runtime_dir).unwrap();
@@ -76,17 +80,18 @@ impl HeadlessSession {
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
             .env("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
+            .env("SWAYSOCK", "/tmp/stale-sway-socket")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn stile");
 
-        let sock = runtime_dir
+        let sock_path = runtime_dir
             .join(format!("stile-{wayland_display}"))
             .join("stile.sock");
         let s_deadline = Instant::now() + Duration::from_secs(5);
-        while !sock.exists() {
+        while !sock_path.exists() {
             assert!(
                 Instant::now() < s_deadline,
                 "timed out waiting for stile.sock"
@@ -97,12 +102,14 @@ impl HeadlessSession {
         Self {
             runtime_dir,
             wayland_display,
+            cfg_path,
+            sock_path,
             river,
             stile: Some(stile),
         }
     }
 
-    fn cli(&self, args: &[&str]) -> Value {
+    fn cli_raw(&self, args: &[&str]) -> (Output, Value) {
         let stile_bin = env!("CARGO_BIN_EXE_stile");
         let out = Command::new(stile_bin)
             .args(args)
@@ -111,13 +118,25 @@ impl HeadlessSession {
             .output()
             .expect("run stile cli");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let val = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json `{stdout}` (stderr={}): {e}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out, val)
+    }
+
+    fn cli(&self, args: &[&str]) -> Value {
+        let (out, val) = self.cli_raw(args);
         assert!(
             out.status.success(),
-            "stile {:?} failed: stdout={stdout} stderr={stderr}",
-            args
+            "stile {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bad json `{stdout}`: {e}"))
+        val
     }
 }
 
@@ -181,6 +200,119 @@ fn m2_headless_stile_run_outputs_and_exit() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
+        if let Ok(Some(st)) = sess.river.try_wait() {
+            assert!(st.success());
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("river did not exit after `stile exit`");
+}
+
+#[test]
+fn m4a_capabilities_spawn_passthrough_and_live_reload() {
+    let mut sess = HeadlessSession::start();
+
+    let caps = sess.cli(&["get", "capabilities"])["result"].clone();
+    assert!(caps["river_layer_shell_v1"].as_u64().unwrap() >= 1);
+    assert!(caps["river_xkb_bindings_v1"].as_u64().unwrap() >= 3);
+    assert!(caps["river_input_manager_v1"].as_u64().unwrap() >= 1);
+    assert!(caps["river_xkb_config_v1"].as_u64().unwrap() >= 1);
+    assert!(caps["river_libinput_config_v1"].as_u64().unwrap() >= 1);
+
+    // Switch workspace so we can verify reload preserves state.
+    assert!(sess.cli(&["workspace", "4"])["ok"].as_bool().unwrap());
+
+    // Subscribe to passthrough + config events.
+    let mut sub_stream = UnixStream::connect(&sess.sock_path).expect("connect subscribe");
+    sub_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    sub_stream
+        .write_all(
+            br#"{"version":1,"id":1,"command":{"op":"subscribe","topics":["passthrough","config"]}}"#,
+        )
+        .unwrap();
+    sub_stream.write_all(b"\n").unwrap();
+    let mut reader = BufReader::new(sub_stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let snap: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(snap["event"], "snapshot");
+
+    // Verify Spawn sets STILE_SOCKET and strips SWAYSOCK.
+    let marker = sess.runtime_dir.join("spawn_env.txt");
+    let script = format!(
+        "printf '%s|%s' \"$STILE_SOCKET\" \"${{SWAYSOCK:-MISSING}}\" > '{}'",
+        marker.display()
+    );
+    let spawn_json = serde_json::json!({
+        "op": "spawn",
+        "argv": ["sh", "-c", script]
+    })
+    .to_string();
+    let sp = sess.cli(&["request", "--json", &spawn_json]);
+    assert!(sp["ok"].as_bool().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let env_txt = fs::read_to_string(&marker).expect("spawn marker missing");
+    assert_eq!(env_txt, format!("{}|MISSING", sess.sock_path.display()));
+
+    // Verify bindings_passthrough toggle and event emission.
+    assert!(
+        sess.cli(&["bindings", "passthrough", "toggle"])["ok"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(sess.cli(&["get", "state"])["result"]["passthrough"], true);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let pass_ev: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(pass_ev["event"], "passthrough");
+    assert_eq!(pass_ev["data"]["passthrough"], true);
+    assert!(
+        sess.cli(&["bindings", "passthrough", "off"])["ok"]
+            .as_bool()
+            .unwrap()
+    );
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+
+    // Verify invalid reload preserves active config and does not disconnect IPC.
+    fs::write(&sess.cfg_path, "version = 999\n").unwrap();
+    let (bad_out, bad_val) = sess.cli_raw(&["reload"]);
+    assert!(!bad_out.status.success());
+    assert_eq!(bad_val["ok"], false);
+    assert_eq!(bad_val["error"]["code"], "invalid_config");
+    assert_eq!(
+        sess.cli(&["get", "state"])["result"]["focused_workspace"],
+        4
+    );
+
+    // Verify valid reload preserves workspace, updates generation, and emits config event.
+    fs::write(
+        &sess.cfg_path,
+        "version = 1\n[cursor]\nsize = 32\n[bindings.press]\n\"Mod+h\" = { command = { op = \"focus\", direction = \"left\" } }\n",
+    )
+    .unwrap();
+    let ok_reload = sess.cli(&["reload"]);
+    assert!(ok_reload["ok"].as_bool().unwrap());
+    assert_eq!(ok_reload["result"]["config_generation"], 2);
+    assert_eq!(
+        sess.cli(&["get", "state"])["result"]["focused_workspace"],
+        4
+    );
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let cfg_ev: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(cfg_ev["event"], "config");
+    assert_eq!(cfg_ev["data"]["config_generation"], 2);
+
+    assert!(sess.cli(&["exit"])["ok"].as_bool().unwrap());
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < exit_deadline {
         if let Ok(Some(st)) = sess.river.try_wait() {
             assert!(st.success());
             return;

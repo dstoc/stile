@@ -56,6 +56,7 @@ pub fn query_state_json(
             "passthrough": state.passthrough,
             "exclusive_layer_focus": state.exclusive_layer_focus,
             "active_modifiers": state.active_modifiers,
+            "mod_mask": state.config.mod_mask,
             "focused_output": state.focused_output.and_then(|id| state.outputs.get(&id)).map(|o| &o.name),
             "focused_workspace": state.focused_workspace_num(),
             "focused_window": state.focused_window,

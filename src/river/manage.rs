@@ -1,12 +1,20 @@
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use wayland_client::Proxy;
 use wayland_client::backend::ObjectId;
 
 use crate::command::{Command, Point, Rect, ResponseEnvelope};
+use crate::config::{
+    KeyChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
+};
 use crate::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
 use crate::protocol::river_window_management_v1::{
     river_seat_v1::Modifiers,
     river_window_v1::{Capabilities, Edges},
+};
+use crate::river::bindings::{
+    BindingSlot, PendingKeyEvent, escape_chord, find_press, find_release, is_passthrough_chord,
 };
 use crate::river::{PendingManageAction, PendingResponse, PointerBindingKind, RiverApp};
 
@@ -14,9 +22,10 @@ impl RiverApp {
     pub fn on_manage_start(&mut self) {
         if let Some(locked) = self.pending_lock_change.take() {
             self.state.locked = locked;
-            if locked && let Some(grab) = self.active_grab.take() {
-                cancel_grab(&mut self.state, grab);
-                self.end_active_pointer_ops();
+            if locked {
+                let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
+                self.run_cleanup_bindings(cleanups);
+                self.cancel_active_grab();
             }
         }
 
@@ -33,10 +42,8 @@ impl RiverApp {
                         .active_grab
                         .as_ref()
                         .is_some_and(|g| g.target_window() == wid)
-                        && let Some(grab) = self.active_grab.take()
                     {
-                        cancel_grab(&mut self.state, grab);
-                        self.end_active_pointer_ops();
+                        self.cancel_active_grab();
                     }
                     self.state.remove_window(&wid);
                 }
@@ -54,6 +61,7 @@ impl RiverApp {
             .map(|(id, _)| id.clone())
             .collect();
         for oid in removed_outputs {
+            self.layer_shell.remove_output(&oid);
             if let Some(out) = self.outputs.remove(&oid) {
                 if let Some(mid) = out.model_id {
                     self.state.remove_output(mid);
@@ -69,10 +77,15 @@ impl RiverApp {
             .map(|(id, _)| id.clone())
             .collect();
         for sid in removed_seats {
+            self.state.exclusive_layer_focus = self.layer_shell.remove_seat(&sid);
+            let cleanups = self.bindings.remove_seat(&sid, &self.loop_handle);
+            self.run_cleanup_bindings(cleanups);
+            self.input_ctl.cursor_applied.remove(&sid);
             if let Some(mut seat) = self.seats.remove(&sid) {
                 if seat.op_active {
                     if let Some(grab) = self.active_grab.take() {
                         cancel_grab(&mut self.state, grab);
+                        self.state.grab_active = false;
                     }
                     seat.op_active = false;
                 }
@@ -98,6 +111,7 @@ impl RiverApp {
             na.cmp(nb)
         });
         for oid in new_outputs {
+            let usable_override = self.layer_shell.non_exclusive_area(&oid);
             let out = self.outputs.get_mut(&oid).unwrap();
             let (x, y) = out.pos.unwrap();
             let (w, h) = out.dims.unwrap();
@@ -105,49 +119,24 @@ impl RiverApp {
             self.next_output_id += 1;
             let name = out.name.clone().unwrap_or_else(|| format!("OUTPUT-{mid}"));
             out.model_id = Some(mid);
-            let rect = Rect::new(x, y, w, h);
-            self.state.add_output(mid, name, rect, rect);
+            let full = Rect::new(x, y, w, h);
+            let usable = usable_override.unwrap_or(full);
+            self.state.add_output(mid, name, full, usable);
         }
 
-        // Sync logical output position/dimensions changes after output configuration.
-        for out in self.outputs.values() {
+        // Sync logical output position/dimensions/non-exclusive area changes.
+        for (oid, out) in &self.outputs {
             if let (Some(mid), Some((x, y)), Some((w, h))) = (out.model_id, out.pos, out.dims) {
-                let r = Rect::new(x, y, w, h);
+                let full = Rect::new(x, y, w, h);
+                let usable = self.layer_shell.non_exclusive_area(oid).unwrap_or(full);
                 if self
                     .state
                     .outputs
                     .get(&mid)
-                    .is_some_and(|o| o.full_rect != r)
+                    .is_some_and(|o| o.full_rect != full || o.usable_rect != usable)
                 {
-                    self.state.update_output_geometry(mid, r, r);
+                    self.state.update_output_geometry(mid, full, usable);
                 }
-            }
-        }
-
-        let seat_ids: Vec<ObjectId> = self.seats.keys().cloned().collect();
-        for sid in seat_ids {
-            if !self.seats[&sid].bindings_configured {
-                let mv_cfg = self.state.config.move_binding.clone();
-                let rs_cfg = self.state.config.resize_binding.clone();
-                let seat_proxy = self.seats[&sid].proxy.clone();
-                let mv = seat_proxy.get_pointer_binding(
-                    mv_cfg.button,
-                    Modifiers::from_bits_truncate(mv_cfg.modifiers),
-                    &self.qh,
-                    PointerBindingKind::Move,
-                );
-                let rs = seat_proxy.get_pointer_binding(
-                    rs_cfg.button,
-                    Modifiers::from_bits_truncate(rs_cfg.modifiers),
-                    &self.qh,
-                    PointerBindingKind::Resize,
-                );
-                mv.enable();
-                rs.enable();
-                let seat = self.seats.get_mut(&sid).unwrap();
-                seat.move_binding = Some(mv);
-                seat.resize_binding = Some(rs);
-                seat.bindings_configured = true;
             }
         }
 
@@ -172,9 +161,9 @@ impl RiverApp {
             w.model_id = Some(wid);
             w.registered = true;
         }
-        for oid in new_win_objs {
+        for oid in &new_win_objs {
             let (wid, app_id, title, parent_obj) = {
-                let w = self.windows.get_mut(&oid).unwrap();
+                let w = self.windows.get_mut(oid).unwrap();
                 (
                     w.model_id.clone().unwrap(),
                     w.pending_app_id.take().flatten(),
@@ -186,7 +175,12 @@ impl RiverApp {
             self.state.add_window(wid, app_id, title, parent_wid);
         }
         if !self.initial_adopted {
+            if !new_win_objs.is_empty() {
+                self.had_existing_windows_on_adopt = true;
+            }
             self.initial_adopted = true;
+        } else if !new_win_objs.is_empty() && !self.state.exclusive_layer_focus {
+            self.layer_shell.clear_non_exclusive_defer();
         }
 
         let existing_objs: Vec<ObjectId> = self
@@ -245,15 +239,16 @@ impl RiverApp {
             if let Some(iw_obj) = interacted
                 && let Some(iw) = self.windows.get(&iw_obj).and_then(|w| w.model_id.clone())
             {
+                if !self.state.exclusive_layer_focus {
+                    self.layer_shell.clear_non_exclusive_defer();
+                }
                 self.state.handle_window_interaction(&iw);
             }
             if let Some((dx, dy)) = delta
                 && let Some(grab) = &mut self.active_grab
                 && !update_grab(&mut self.state, grab, dx, dy)
             {
-                let g = self.active_grab.take().unwrap();
-                cancel_grab(&mut self.state, g);
-                self.end_active_pointer_ops();
+                self.cancel_active_grab();
             }
             if released && let Some(grab) = self.active_grab.take() {
                 finish_grab(&mut self.state, grab);
@@ -283,6 +278,8 @@ impl RiverApp {
             }
         }
 
+        self.process_pending_key_events();
+
         let actions = std::mem::take(&mut self.pending_actions);
         for act in actions {
             match act {
@@ -308,6 +305,11 @@ impl RiverApp {
                         self.start_pointer_grab(seat_obj, &window, kind, ptr, edges);
                     }
                 }
+                PendingManageAction::KeyRepeat { command, warp } => {
+                    if !self.state.locked {
+                        let _ = self.dispatch_manage_action(&command, Some(warp), true);
+                    }
+                }
                 PendingManageAction::Ipc {
                     client_id,
                     req_id,
@@ -315,6 +317,8 @@ impl RiverApp {
                     warp,
                 } => {
                     if matches!(command, Command::Exit {}) && !self.state.locked {
+                        let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
+                        self.run_cleanup_bindings(cleanups);
                         let resp = ResponseEnvelope::ok(
                             req_id,
                             &self.state.instance_id,
@@ -407,7 +411,10 @@ impl RiverApp {
                 .as_ref()
                 .and_then(|wid| self.find_window_obj(wid))
                 .map(|oid| self.windows[&oid].proxy.clone());
-            for seat in self.seats.values() {
+            for (sid, seat) in &self.seats {
+                if self.layer_shell.seat_defers_focus(sid) {
+                    continue;
+                }
                 if let Some(fp) = &focus_proxy {
                     seat.proxy.focus_window(fp);
                 } else {
@@ -415,6 +422,30 @@ impl RiverApp {
                 }
             }
         }
+
+        let focused_out_obj = self.state.focused_output.and_then(|mid| {
+            self.outputs
+                .iter()
+                .find(|(_, o)| o.model_id == Some(mid))
+                .map(|(oid, _)| oid.clone())
+        });
+        self.layer_shell
+            .sync_default_output(focused_out_obj.as_ref());
+        self.reconcile_pointer_bindings();
+        let seat_proxies: HashMap<ObjectId, _> = self
+            .seats
+            .iter()
+            .filter(|(_, s)| !s.removed)
+            .map(|(id, s)| (id.clone(), s.proxy.clone()))
+            .collect();
+        self.bindings.reconcile(
+            &seat_proxies,
+            &self.state.config,
+            self.state.locked,
+            self.state.passthrough,
+            self.active_grab.is_some(),
+            &self.qh,
+        );
 
         self.wm.manage_finish();
     }
@@ -492,10 +523,19 @@ impl RiverApp {
         }
     }
 
-    fn execute_manage_ipc(
+    pub(crate) fn execute_manage_ipc(
         &mut self,
         cmd: &Command,
         warp: Option<bool>,
+    ) -> Result<Value, (&'static str, String)> {
+        self.dispatch_manage_action(cmd, warp, false)
+    }
+
+    fn dispatch_manage_action(
+        &mut self,
+        cmd: &Command,
+        warp: Option<bool>,
+        from_keyboard: bool,
     ) -> Result<Value, (&'static str, String)> {
         if self.state.locked && !cmd.is_allowed_when_locked() {
             return Err(("locked", "session is locked".into()));
@@ -512,6 +552,11 @@ impl RiverApp {
                 self.windows[&oid].proxy.close();
                 Ok(json!({ "changed": true, "closed_requested": target }))
             }
+            Command::Spawn { argv } => self
+                .spawn_detached(argv)
+                .map(|()| json!({ "changed": true, "spawned": argv }))
+                .map_err(|e| ("spawn_failed", e)),
+            Command::Reload {} => self.reload_config().map_err(|e| ("invalid_config", e)),
             Command::OutputPower { mode, output } => {
                 let target_name = match output {
                     Some(n) => n.clone(),
@@ -534,11 +579,211 @@ impl RiverApp {
                     .map_err(|e| ("unsupported", e))?;
                 Ok(json!({ "changed": changed, "output": target_name }))
             }
-            _ => self
-                .state
-                .apply_command(cmd, warp, false)
-                .map(|o| o.result)
-                .map_err(|e| ("rejected", e)),
+            _ => {
+                let out = self
+                    .state
+                    .apply_command(cmd, warp, from_keyboard)
+                    .map(|o| o.result)
+                    .map_err(|e| ("rejected", e))?;
+                if self.state.passthrough {
+                    self.bindings.cancel_repeat(&self.loop_handle);
+                }
+                if !self.state.exclusive_layer_focus && cmd_clears_layer_defer(cmd) {
+                    self.layer_shell.clear_non_exclusive_defer();
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn dispatch_keyboard_binding(&mut self, binding: &ResolvedKeyBinding) -> bool {
+        if matches!(binding.command, Command::Exit {}) && !self.state.locked {
+            let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
+            self.run_cleanup_bindings(cleanups);
+            self.wm.exit_session();
+            self.stopped = true;
+            self.loop_signal.stop();
+            return true;
+        }
+        self.dispatch_manage_action(&binding.command, Some(binding.warp), true)
+            .is_ok()
+    }
+
+    fn cancel_active_grab(&mut self) {
+        if let Some(grab) = self.active_grab.take() {
+            cancel_grab(&mut self.state, grab);
+        }
+        self.state.grab_active = false;
+        self.end_active_pointer_ops();
+    }
+
+    fn binding_slot_mut(
+        &mut self,
+        seat_id: &ObjectId,
+        chord: &KeyChord,
+    ) -> Option<&mut BindingSlot> {
+        self.bindings.seats.get_mut(seat_id)?.slots.get_mut(chord)
+    }
+
+    fn process_pending_key_events(&mut self) {
+        use PendingKeyEvent as K;
+        let events = std::mem::take(&mut self.bindings.pending_events);
+        let esc = escape_chord();
+        for ev in events {
+            match ev {
+                K::ModifiersUpdate { new_mods } => self.state.active_modifiers = new_mods,
+                K::StopRepeat { seat_id, chord } => {
+                    self.bindings
+                        .cancel_repeat_if_matching(&seat_id, &chord, &self.loop_handle);
+                }
+                K::Pressed { seat_id, chord } => {
+                    if self.state.locked {
+                        continue;
+                    }
+                    if chord == esc && self.active_grab.is_some() {
+                        self.cancel_active_grab();
+                        if let Some(slot) = self.binding_slot_mut(&seat_id, &chord) {
+                            slot.held = true;
+                        }
+                        continue;
+                    }
+                    if self.state.passthrough && !is_passthrough_chord(&self.state.config, &chord) {
+                        continue;
+                    }
+                    let press = find_press(&self.state.config, &chord).cloned();
+                    let rel = find_release(&self.state.config, &chord).cloned();
+                    let mut armed_rel = None;
+                    if let Some(pb) = press {
+                        let ok = self.dispatch_keyboard_binding(&pb);
+                        if let Some(rb) = rel
+                            && (!rb.cleanup || ok)
+                        {
+                            armed_rel = Some(rb);
+                        }
+                        if ok && pb.repeat && !self.state.locked && !self.state.passthrough {
+                            self.bindings.start_repeat(
+                                seat_id.clone(),
+                                chord.clone(),
+                                pb.command,
+                                pb.warp,
+                                &self.state.config,
+                                &self.loop_handle,
+                            );
+                        }
+                    } else if let Some(rb) = rel
+                        && !rb.cleanup
+                    {
+                        armed_rel = Some(rb);
+                    }
+                    if let Some(slot) = self.binding_slot_mut(&seat_id, &chord) {
+                        slot.held = true;
+                        slot.held_release = armed_rel;
+                    }
+                }
+                K::Released { seat_id, chord } => {
+                    self.bindings
+                        .cancel_repeat_if_matching(&seat_id, &chord, &self.loop_handle);
+                    let rel_opt = self.binding_slot_mut(&seat_id, &chord).and_then(|slot| {
+                        slot.held = false;
+                        slot.held_release.take()
+                    });
+                    if let Some(rb) = rel_opt
+                        && (rb.cleanup
+                            || (!self.state.locked
+                                && (!self.state.passthrough
+                                    || is_passthrough_chord(&self.state.config, &chord))))
+                    {
+                        let _ = self.dispatch_keyboard_binding(&rb);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reload_config(&mut self) -> Result<Value, String> {
+        let new_cfg = match &self.config_path {
+            Some(p) => load_and_validate(p)?,
+            None => match resolve_config_path(None) {
+                Ok(p) if p.exists() => load_and_validate(&p)?,
+                _ => ValidatedConfig::default(),
+            },
+        };
+        let ptr_changed = new_cfg.move_binding != self.state.config.move_binding
+            || new_cfg.resize_binding != self.state.config.resize_binding;
+        if ptr_changed && self.active_grab.is_some() {
+            self.cancel_active_grab();
+        }
+        self.bindings.cancel_repeat(&self.loop_handle);
+        self.state.config = new_cfg;
+        self.config_gen += 1;
+        self.output_ctl.session_overrides.clear();
+        if !self.state.config.raw.outputs.is_empty()
+            && self.output_ctl.pending_batch.is_none()
+            && self.output_ctl.serial.is_some()
+        {
+            let patches = self.state.config.raw.outputs.clone();
+            let _ = self.output_ctl.start_configure(
+                patches,
+                None,
+                false,
+                self.caps.xwayland_enabled,
+                &self.qh,
+            );
+        }
+        self.input_ctl
+            .apply_config(&self.state.config, &self.seats, &self.qh);
+        Ok(json!({
+            "changed": true,
+            "reloaded": true,
+            "config_generation": self.config_gen,
+        }))
+    }
+
+    fn reconcile_pointer_bindings(&mut self) {
+        let want_chords = (
+            self.state.config.move_binding.clone(),
+            self.state.config.resize_binding.clone(),
+        );
+        let want_enabled = !self.state.locked && !self.state.passthrough;
+        for seat in self.seats.values_mut() {
+            if seat.removed {
+                continue;
+            }
+            if seat.pointer_chords.as_ref() != Some(&want_chords) {
+                if let Some(pb) = seat.move_binding.take() {
+                    pb.destroy();
+                }
+                if let Some(pb) = seat.resize_binding.take() {
+                    pb.destroy();
+                }
+                seat.move_binding = Some(seat.proxy.get_pointer_binding(
+                    want_chords.0.button,
+                    Modifiers::from_bits_truncate(want_chords.0.modifiers),
+                    &self.qh,
+                    PointerBindingKind::Move,
+                ));
+                seat.resize_binding = Some(seat.proxy.get_pointer_binding(
+                    want_chords.1.button,
+                    Modifiers::from_bits_truncate(want_chords.1.modifiers),
+                    &self.qh,
+                    PointerBindingKind::Resize,
+                ));
+                seat.pointer_chords = Some(want_chords.clone());
+                seat.pointer_enabled = false;
+            }
+            if seat.pointer_enabled != want_enabled {
+                for pb in [&seat.move_binding, &seat.resize_binding]
+                    .into_iter()
+                    .flatten()
+                {
+                    if want_enabled {
+                        pb.enable();
+                    } else {
+                        pb.disable();
+                    }
+                }
+                seat.pointer_enabled = want_enabled;
+            }
         }
     }
 
@@ -569,4 +814,25 @@ impl RiverApp {
             }
         }
     }
+}
+
+fn cmd_clears_layer_defer(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Focus { .. }
+            | Command::FocusWindow { .. }
+            | Command::FocusParent {}
+            | Command::FocusChild {}
+            | Command::FocusLayer { .. }
+            | Command::Move { .. }
+            | Command::Workspace { .. }
+            | Command::MoveToWorkspace { .. }
+            | Command::WorkspaceMoveToOutput { .. }
+            | Command::OutputFocus { .. }
+            | Command::OutputsSwapWorkspaces { .. }
+            | Command::Floating { .. }
+            | Command::Fullscreen { .. }
+            | Command::Floats { .. }
+            | Command::CursorWarp { .. }
+    )
 }

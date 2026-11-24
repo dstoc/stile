@@ -80,7 +80,7 @@ impl Dispatch<RiverWindowManagerV1, ()> for RiverApp {
         event: river_window_manager_v1::Event,
         _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             river_window_manager_v1::Event::Unavailable => {
@@ -107,10 +107,16 @@ impl Dispatch<RiverWindowManagerV1, ()> for RiverApp {
                 state.windows.insert(oid, WindowProxyEntry::new(id));
             }
             river_window_manager_v1::Event::Output { id } => {
+                state.layer_shell.attach_output(&id, qh);
                 let oid = id.id();
                 state.outputs.insert(oid, OutputProxyEntry::new(id));
             }
             river_window_manager_v1::Event::Seat { id } => {
+                state.layer_shell.attach_seat(&id, qh);
+                state.bindings.attach_seat(&id, qh);
+                state
+                    .input_ctl
+                    .apply_cursor_to_seat(&id, &state.state.config);
                 let oid = id.id();
                 state.seats.insert(oid, SeatProxyEntry::new(id));
             }
