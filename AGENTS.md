@@ -1,6 +1,6 @@
 # Stile — Agent Guidelines
 
-Read `docs/manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before substantial changes.
+Read `docs/manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before substantial changes. See `agent-environment.md` for local River and toolchain paths/flags.
 
 ## Constraints
 
