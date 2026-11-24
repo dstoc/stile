@@ -51,7 +51,7 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
     // Wait for slow subscriber request.
     let mut sub_client = None;
     for _ in 0..50 {
-        let reqs = srv.poll_requests("inst", 1);
+        let reqs = srv.poll_requests("inst", 1).requests;
         if let Some(r) = reqs.into_iter().next() {
             assert!(matches!(r.request.command, Command::Subscribe { .. }));
             sub_client = Some(r.client_id);
@@ -88,7 +88,7 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
     });
 
     for _ in 0..50 {
-        let reqs = srv.poll_requests("inst", 99);
+        let reqs = srv.poll_requests("inst", 99).requests;
         if let Some(r) = reqs.into_iter().next() {
             srv.send_response(
                 r.client_id,
@@ -120,7 +120,7 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
         }
     });
     for _ in 0..50 {
-        let reqs = srv.poll_requests("inst", 100);
+        let reqs = srv.poll_requests("inst", 100).requests;
         if let Some(r) = reqs.into_iter().next() {
             srv.send_response(
                 r.client_id,

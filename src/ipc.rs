@@ -5,6 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rustix::process::getuid;
 use serde_json::{Value, json};
@@ -50,7 +51,7 @@ pub fn default_server_socket_path(wayland_display: &str) -> Result<PathBuf, Stri
 
 pub struct IpcClientConn {
     pub id: u64,
-    pub stream: UnixStream,
+    pub stream: Arc<UnixStream>,
     read_buf: Vec<u8>,
     write_buf: VecDeque<Vec<u8>>,
     write_offset: usize,
@@ -63,7 +64,7 @@ impl IpcClientConn {
         stream.set_nonblocking(true)?;
         Ok(Self {
             id,
-            stream,
+            stream: Arc::new(stream),
             read_buf: Vec::new(),
             write_buf: VecDeque::new(),
             write_offset: 0,
@@ -85,7 +86,7 @@ impl IpcClientConn {
     pub fn flush_writes(&mut self) {
         while let Some(front) = self.write_buf.front() {
             let slice = &front[self.write_offset..];
-            match self.stream.write(slice) {
+            match (&*self.stream).write(slice) {
                 Ok(0) => {
                     self.closed = true;
                     return;
@@ -110,7 +111,7 @@ impl IpcClientConn {
         let mut lines = Vec::new();
         let mut tmp = [0u8; 4096];
         loop {
-            match self.stream.read(&mut tmp) {
+            match (&*self.stream).read(&mut tmp) {
                 Ok(0) => {
                     self.closed = true;
                     break;
@@ -160,9 +161,16 @@ pub struct IncomingRequest {
     pub request: RequestEnvelope,
 }
 
+#[derive(Debug)]
+pub struct PollBatch {
+    pub requests: Vec<IncomingRequest>,
+    pub accepted: Vec<(u64, Arc<UnixStream>)>,
+    pub closed: Vec<u64>,
+}
+
 pub struct IpcServer {
     pub socket_path: PathBuf,
-    pub listener: UnixListener,
+    pub listener: Arc<UnixListener>,
     pub clients: Vec<IpcClientConn>,
     next_client_id: u64,
 }
@@ -206,19 +214,21 @@ impl IpcServer {
 
         Ok(Self {
             socket_path,
-            listener,
+            listener: Arc::new(listener),
             clients: Vec::new(),
             next_client_id: 1,
         })
     }
 
-    pub fn accept_pending(&mut self) {
+    pub fn accept_pending(&mut self) -> Vec<(u64, Arc<UnixStream>)> {
+        let mut accepted = Vec::new();
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     let id = self.next_client_id;
                     self.next_client_id += 1;
                     if let Ok(conn) = IpcClientConn::new(id, stream) {
+                        accepted.push((id, Arc::clone(&conn.stream)));
                         self.clients.push(conn);
                     }
                 }
@@ -226,16 +236,17 @@ impl IpcServer {
                 Err(_) => break,
             }
         }
+        accepted
     }
 
-    pub fn poll_requests(&mut self, instance_id: &str, revision: u64) -> Vec<IncomingRequest> {
-        self.accept_pending();
-        let mut out = Vec::new();
+    pub fn poll_requests(&mut self, instance_id: &str, revision: u64) -> PollBatch {
+        let accepted = self.accept_pending();
+        let mut requests = Vec::new();
         for conn in &mut self.clients {
             for item in conn.read_lines() {
                 match item {
                     Ok(line) => match parse_request_line(&line) {
-                        Ok(req) => out.push(IncomingRequest {
+                        Ok(req) => requests.push(IncomingRequest {
                             client_id: conn.id,
                             request: req,
                         }),
@@ -259,8 +270,12 @@ impl IpcServer {
                 }
             }
         }
-        self.flush_and_prune();
-        out
+        let closed = self.flush_and_prune();
+        PollBatch {
+            requests,
+            accepted,
+            closed,
+        }
     }
 
     pub fn send_response(&mut self, client_id: u64, resp: &ResponseEnvelope) {
@@ -333,11 +348,16 @@ impl IpcServer {
         self.clients.retain(|c| !c.closed);
     }
 
-    pub fn flush_and_prune(&mut self) {
+    pub fn flush_and_prune(&mut self) -> Vec<u64> {
+        let mut removed = Vec::new();
         for conn in &mut self.clients {
             conn.flush_writes();
+            if conn.closed {
+                removed.push(conn.id);
+            }
         }
         self.clients.retain(|c| !c.closed);
+        removed
     }
 }
 

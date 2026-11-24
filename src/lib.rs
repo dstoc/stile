@@ -5,3 +5,4 @@ pub mod interaction;
 pub mod ipc;
 pub mod model;
 pub mod protocol;
+pub mod river;

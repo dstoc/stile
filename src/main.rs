@@ -43,8 +43,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        RootSubcommand::Run { .. } | RootSubcommand::BarAdapter { .. } => {
-            eprintln!("stile run / bar-adapter runtime will be wired in M2/M4");
+        RootSubcommand::Run { config, session } => {
+            if let Err(err) = stile::river::RiverApp::run(config, session) {
+                eprintln!("stile run failed: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        RootSubcommand::BarAdapter { .. } => {
+            eprintln!("stile bar-adapter will be wired in M4b");
             ExitCode::FAILURE
         }
         other => {
