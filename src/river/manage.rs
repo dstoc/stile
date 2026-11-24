@@ -109,6 +109,21 @@ impl RiverApp {
             self.state.add_output(mid, name, rect, rect);
         }
 
+        // Sync logical output position/dimensions changes after output configuration.
+        for out in self.outputs.values() {
+            if let (Some(mid), Some((x, y)), Some((w, h))) = (out.model_id, out.pos, out.dims) {
+                let r = Rect::new(x, y, w, h);
+                if self
+                    .state
+                    .outputs
+                    .get(&mid)
+                    .is_some_and(|o| o.full_rect != r)
+                {
+                    self.state.update_output_geometry(mid, r, r);
+                }
+            }
+        }
+
         let seat_ids: Vec<ObjectId> = self.seats.keys().cloned().collect();
         for sid in seat_ids {
             if !self.seats[&sid].bindings_configured {
@@ -496,6 +511,28 @@ impl RiverApp {
                     .ok_or(("not_found", format!("window '{target}' not found")))?;
                 self.windows[&oid].proxy.close();
                 Ok(json!({ "changed": true, "closed_requested": target }))
+            }
+            Command::OutputPower { mode, output } => {
+                let target_name = match output {
+                    Some(n) => n.clone(),
+                    None => self
+                        .state
+                        .focused_output
+                        .and_then(|oid| self.state.outputs.get(&oid))
+                        .map(|o| o.name.clone())
+                        .ok_or(("not_found", "no focused output".to_owned()))?,
+                };
+                let wl_global = self
+                    .wl_outputs
+                    .iter()
+                    .find(|(_, (_, n))| n.as_deref() == Some(target_name.as_str()))
+                    .map(|(&g, _)| g)
+                    .ok_or(("not_found", format!("output '{target_name}' not found")))?;
+                let changed = self
+                    .output_ctl
+                    .set_power(wl_global, *mode)
+                    .map_err(|e| ("unsupported", e))?;
+                Ok(json!({ "changed": changed, "output": target_name }))
             }
             _ => self
                 .state

@@ -45,6 +45,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for RiverApp {
             && interface == "wl_output"
         {
             let wl_out = registry.bind::<WlOutput, u32, Self>(name, version.min(4), qh, name);
+            state.output_ctl.bind_power_for_wl_output(name, &wl_out, qh);
             state.wl_outputs.entry(name).or_insert((wl_out, None));
         }
     }

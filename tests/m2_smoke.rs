@@ -142,6 +142,34 @@ fn m2_headless_stile_run_outputs_and_exit() {
     let arr = outputs["result"].as_array().unwrap();
     assert_eq!(arr.len(), 2);
 
+    // Batch configure HEADLESS-1 and HEADLESS-2 with negative coordinate normalization and transform.
+    let cfg_batch = serde_json::json!([
+        {"name": "HEADLESS-1", "transform": "180", "position": [-1280, 0], "scale": 1.0},
+        {"name": "HEADLESS-2", "transform": "normal", "position": [0, 0], "scale": 1.0}
+    ])
+    .to_string();
+    let cfg_res = sess.cli(&["outputs", "configure", "--json", &cfg_batch]);
+    assert!(
+        cfg_res["ok"].as_bool().unwrap(),
+        "configure failed: {cfg_res}"
+    );
+
+    let outputs_after = sess.cli(&["get", "outputs"]);
+    let h1 = outputs_after["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "HEADLESS-1")
+        .unwrap();
+    assert_eq!(h1["position"], serde_json::json!([0, 0]));
+    assert_eq!(h1["transform"], "180");
+
+    // Soft power off and back on.
+    let p_off = sess.cli(&["output", "power", "off", "HEADLESS-1"]);
+    assert!(p_off["ok"].as_bool().unwrap());
+    let p_on = sess.cli(&["output", "power", "on", "HEADLESS-1"]);
+    assert!(p_on["ok"].as_bool().unwrap());
+
     let ws_switch = sess.cli(&["workspace", "4"]);
     assert!(ws_switch["ok"].as_bool().unwrap());
 

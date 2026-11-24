@@ -28,10 +28,14 @@ use crate::protocol::river_window_management_v1::{
 };
 use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use crate::protocol::viewporter::wp_viewporter::WpViewporter;
+use crate::protocol::wlr_output_management::zwlr_output_manager_v1::ZwlrOutputManagerV1;
+use crate::protocol::wlr_output_power_management::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
+use output_ctl::OutputController;
 use preview::DropPreview;
 
 pub mod dispatch;
 pub mod manage;
+pub mod output_ctl;
 pub mod preview;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +197,7 @@ pub struct RiverApp {
     pub ipc: IpcServer,
     pub ipc_tokens: HashMap<u64, RegistrationToken>,
     pub wm: RiverWindowManagerV1,
+    pub output_ctl: OutputController,
     pub wl_outputs: HashMap<u32, (WlOutput, Option<String>)>,
     pub outputs: HashMap<ObjectId, OutputProxyEntry>,
     pub seats: HashMap<ObjectId, SeatProxyEntry>,
@@ -248,6 +253,7 @@ impl RiverApp {
 
         let mut caps = RuntimeCapabilities {
             river_wm_version: wm.version(),
+            xwayland_enabled: std::env::var_os("DISPLAY").is_some(),
             session_mode: match session_mode {
                 SessionMode::Desktop => "desktop".into(),
                 SessionMode::Nested => "nested".into(),
@@ -269,6 +275,17 @@ impl RiverApp {
             }
         });
 
+        let mut output_ctl = OutputController {
+            manager: globals
+                .bind::<ZwlrOutputManagerV1, _, _>(&qh, 1..=4, ())
+                .ok(),
+            power_manager: globals
+                .bind::<ZwlrOutputPowerManagerV1, _, _>(&qh, 1..=1, ())
+                .ok(),
+            startup_defaults_pending: !cfg.raw.outputs.is_empty(),
+            ..Default::default()
+        };
+
         let mut wl_outputs = HashMap::new();
         globals.contents().with_list(|list| {
             for g in list {
@@ -279,6 +296,7 @@ impl RiverApp {
                         &qh,
                         g.name,
                     );
+                    output_ctl.bind_power_for_wl_output(g.name, &out, &qh);
                     wl_outputs.insert(g.name, (out, None));
                 }
             }
@@ -328,6 +346,7 @@ impl RiverApp {
             ipc,
             ipc_tokens: HashMap::new(),
             wm,
+            output_ctl,
             wl_outputs,
             outputs: HashMap::new(),
             seats: HashMap::new(),
@@ -405,7 +424,10 @@ impl RiverApp {
         for req in batch.requests {
             match req.request.command {
                 Command::Get { what } => {
-                    let data = query_state_json(&self.state, what, &self.caps, &[]);
+                    let eff = self
+                        .output_ctl
+                        .effective_outputs(&self.wl_outputs, &self.state.outputs);
+                    let data = query_state_json(&self.state, what, &self.caps, &eff);
                     let resp = ResponseEnvelope::ok(
                         req.request.id,
                         &self.state.instance_id,
@@ -415,11 +437,14 @@ impl RiverApp {
                     self.ipc.send_response(req.client_id, &resp);
                 }
                 Command::Subscribe { topics } => {
+                    let eff = self
+                        .output_ctl
+                        .effective_outputs(&self.wl_outputs, &self.state.outputs);
                     let snap = query_state_json(
                         &self.state,
                         crate::command::QueryKind::State,
                         &self.caps,
-                        &[],
+                        &eff,
                     );
                     self.ipc.register_subscription(
                         req.client_id,
@@ -428,6 +453,60 @@ impl RiverApp {
                         self.state.revision,
                         snap,
                     );
+                }
+                Command::OutputConfigure { output } => {
+                    if self.state.locked {
+                        let resp = ResponseEnvelope::err(
+                            req.request.id,
+                            &self.state.instance_id,
+                            self.state.revision,
+                            "locked",
+                            "session is locked",
+                        );
+                        self.ipc.send_response(req.client_id, &resp);
+                    } else if let Err(msg) = self.output_ctl.start_configure(
+                        vec![output],
+                        Some((req.client_id, req.request.id)),
+                        true,
+                        self.caps.xwayland_enabled,
+                        &self.qh,
+                    ) {
+                        let resp = ResponseEnvelope::err(
+                            req.request.id,
+                            &self.state.instance_id,
+                            self.state.revision,
+                            "invalid_output_config",
+                            msg,
+                        );
+                        self.ipc.send_response(req.client_id, &resp);
+                    }
+                }
+                Command::OutputsConfigure { outputs } => {
+                    if self.state.locked {
+                        let resp = ResponseEnvelope::err(
+                            req.request.id,
+                            &self.state.instance_id,
+                            self.state.revision,
+                            "locked",
+                            "session is locked",
+                        );
+                        self.ipc.send_response(req.client_id, &resp);
+                    } else if let Err(msg) = self.output_ctl.start_configure(
+                        outputs,
+                        Some((req.client_id, req.request.id)),
+                        true,
+                        self.caps.xwayland_enabled,
+                        &self.qh,
+                    ) {
+                        let resp = ResponseEnvelope::err(
+                            req.request.id,
+                            &self.state.instance_id,
+                            self.state.revision,
+                            "invalid_output_config",
+                            msg,
+                        );
+                        self.ipc.send_response(req.client_id, &resp);
+                    }
                 }
                 cmd => {
                     self.pending_actions.push(PendingManageAction::Ipc {
