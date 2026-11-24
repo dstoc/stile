@@ -1,0 +1,149 @@
+use stile::command::{Command, IPC_PROTOCOL_VERSION, RequestEnvelope, WorkspaceTarget};
+use stile::config::{BTN_LEFT, BTN_RIGHT, MOD_MOD4, MOD_SHIFT, parse_and_validate};
+
+#[test]
+fn validates_proposal_excerpt_without_custom_hyper() {
+    let toml = r#"
+version = 1
+mod = "Super"
+
+[keyboard]
+warp = true
+xkb_options = "ctrl:nocaps"
+
+[mouse]
+focus_follows_mouse = true
+move = "Mod+LeftButton"
+resize = "Mod+RightButton"
+
+[cursor]
+theme = "Adwaita"
+size = 24
+
+[touchpad]
+tap = true
+natural_scroll = true
+tap_button_map = "lrm"
+click_method = "clickfinger"
+clickfinger_button_map = "lrm"
+
+[session]
+exec = [
+    ["systemctl", "--user", "start", "richclipd.service"],
+]
+exec_always = [
+    ["sh", "-c", "exec \"$HOME/.config/stile/display.sh\""],
+]
+
+[bindings.press]
+"Mod+h" = { command = { op = "focus", direction = "left" }, repeat = true }
+"Mod+Shift+h" = { command = { op = "move", direction = "left" }, repeat = true }
+"Mod+a" = { command = { op = "focus_parent" } }
+"Mod+s" = { command = { op = "split", axis = "toggle" } }
+"Mod+Shift+Space" = { command = { op = "floating", mode = "toggle" } }
+"Mod+Space" = { command = { op = "focus_layer", layer = "other" } }
+"Mod+minus" = { command = { op = "floats", mode = "toggle" } }
+"Mod+plus" = { command = { op = "outputs_swap_workspaces" } }
+"Mod+bracketright" = { command = { op = "workspace", target = "next-on-output" } }
+"Mod+bracketleft" = { command = { op = "workspace", target = "prev-on-output" } }
+"Mod+Shift+bracketright" = { command = { op = "move_to_workspace", target = "next-on-output" } }
+"Mod+Shift+bracketleft" = { command = { op = "move_to_workspace", target = "prev-on-output" } }
+"Mod+Ctrl+Shift+Up" = { command = { op = "workspace_move_to_output", direction = "up" } }
+"Mod+Shift+Escape" = { command = { op = "bindings_passthrough", mode = "toggle" }, warp = false }
+"Mod+Return" = { command = { op = "spawn", argv = ["kitty"] }, warp = false }
+"Mod+equal" = { command = { op = "spawn", argv = ["ut", "start"] }, warp = false }
+"Mod+3" = { command = { op = "workspace", target = 3 } }
+
+[bindings.release]
+"Mod+l" = { command = { op = "spawn", argv = ["killall", "-USR1", "swayidle"] }, warp = false }
+"Mod+equal" = { command = { op = "spawn", argv = ["ut", "stop"] }, warp = false, cleanup = true }
+
+[[window_rules]]
+app_id = "google-chrome"
+floating = true
+"#;
+
+    let cfg = parse_and_validate(toml).expect("valid config should pass");
+    assert_eq!(cfg.mod_mask, MOD_MOD4);
+    assert_eq!(cfg.move_binding.button, BTN_LEFT);
+    assert_eq!(cfg.resize_binding.button, BTN_RIGHT);
+    assert!(cfg.compiled_keymap.is_some());
+
+    let space = cfg
+        .press_bindings
+        .iter()
+        .find(|b| b.raw_chord == "Mod+Shift+Space")
+        .unwrap();
+    assert_eq!(space.chord.modifiers, MOD_MOD4 | MOD_SHIFT);
+    assert!(space.warp);
+
+    let ws3 = cfg
+        .press_bindings
+        .iter()
+        .find(|b| b.raw_chord == "Mod+3")
+        .unwrap();
+    assert_eq!(
+        ws3.command,
+        Command::Workspace {
+            target: WorkspaceTarget::Number(3)
+        }
+    );
+    assert_eq!(cfg.passthrough_chords.len(), 1);
+}
+
+#[test]
+fn rejects_unknown_fields_and_invalid_version() {
+    assert!(parse_and_validate("version = 2\n").is_err());
+    assert!(parse_and_validate("version = 1\nunknown_field = true\n").is_err());
+    assert!(
+        parse_and_validate(
+            "version = 1\n[bindings.press]\n\"Mod+x\" = { command = { op = \"focus_parent\", bogus = 1 } }\n"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rejects_duplicate_normalized_chords_and_bad_keysyms() {
+    let dup = r#"
+version = 1
+[bindings.press]
+"Mod+Shift+h" = { command = { op = "focus_parent" } }
+"Shift+Super+h" = { command = { op = "focus_child" } }
+"#;
+    assert!(parse_and_validate(dup).is_err());
+
+    let bad_sym = r#"
+version = 1
+[bindings.press]
+"Mod+DefinitelyNotAKeysym" = { command = { op = "focus_parent" } }
+"#;
+    assert!(parse_and_validate(bad_sym).is_err());
+}
+
+#[test]
+fn rejects_unpaired_cleanup_and_bad_xkb_options() {
+    let unpaired = r#"
+version = 1
+[bindings.release]
+"Mod+equal" = { command = { op = "spawn", argv = ["ut", "stop"] }, cleanup = true }
+"#;
+    assert!(parse_and_validate(unpaired).is_err());
+
+    let bad_xkb = r#"
+version = 1
+[keyboard]
+xkb_layout = "not_a_real_layout_xyz"
+"#;
+    assert!(parse_and_validate(bad_xkb).is_err());
+}
+
+#[test]
+fn ipc_request_envelope_rejects_unknown_fields() {
+    let good = r#"{"version":1,"id":7,"command":{"op":"focus","direction":"left"},"warp":true}"#;
+    let req: RequestEnvelope = serde_json::from_str(good).unwrap();
+    assert_eq!(req.version, IPC_PROTOCOL_VERSION);
+
+    let bad = r#"{"version":1,"id":7,"command":{"op":"focus","direction":"left"},"extra":1}"#;
+    assert!(serde_json::from_str::<RequestEnvelope>(bad).is_err());
+}
