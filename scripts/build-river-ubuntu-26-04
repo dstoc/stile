@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+OUT_DIR="${1:-./out}"
+RIVER_VERSION="${RIVER_VERSION:-v0.5.2}"
+
+mkdir -p "$OUT_DIR"
+
+exec podman run --rm -it \
+  -e "RIVER_VERSION=$RIVER_VERSION" \
+  -v "$OUT_DIR:/out:Z" \
+  ubuntu:26.04 bash -euxc '
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+
+    # Pre-configure tzdata without overwriting Podman'\''s /etc/localtime bind mount.
+    cd /tmp
+    apt-get download tzdata
+    dpkg --unpack tzdata_*.deb
+    printf "#!/bin/sh\nexit 0\n" > /var/lib/dpkg/info/tzdata.postinst
+    dpkg --configure tzdata
+    rm -f tzdata_*.deb
+
+    apt-get install -y --no-install-recommends \
+      build-essential pkg-config meson ninja-build git curl ca-certificates xz-utils \
+      libwayland-dev wayland-protocols libxkbcommon-dev libevdev-dev \
+      libinput-dev libpixman-1-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
+      libudev-dev libseat-dev libdisplay-info-dev libliftoff-dev hwdata \
+      liblcms2-dev libvulkan-dev glslang-tools \
+      libxcb-composite0-dev libxcb-dri3-dev libxcb-errors-dev libxcb-ewmh-dev \
+      libxcb-icccm4-dev libxcb-present-dev libxcb-render-util0-dev \
+      libxcb-res0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinput-dev \
+      xwayland scdoc
+
+    git clone --depth 1 --branch 0.20 https://gitlab.freedesktop.org/wlroots/wlroots.git /tmp/wlroots
+    meson setup /tmp/wlroots/build /tmp/wlroots \
+      --prefix=/out --libdir=lib --buildtype=release -Dxwayland=enabled
+    ninja -C /tmp/wlroots/build install
+
+    export PKG_CONFIG_PATH="/out/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+    ARCH=$(uname -m)
+    curl -fsSL "https://ziglang.org/download/0.17.1/zig-${ARCH}-linux-0.17.1.tar.xz" \
+      | tar -xJ -C /tmp
+    export PATH="/tmp/zig-${ARCH}-linux-0.17.1:$PATH"
+
+    git clone --depth 1 --branch "$RIVER_VERSION" https://codeberg.org/river/river.git /tmp/river
+    cd /tmp/river
+    zig build -Doptimize=ReleaseSafe -Dxwayland --prefix /out install
+  '
