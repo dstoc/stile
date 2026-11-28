@@ -52,7 +52,7 @@ pub struct LibinputDeviceEntry {
     pub tap_finger_count: i32,
     pub natural_scroll_supported: bool,
     pub click_methods_supported: u32,
-    pub props: [(Option<u32>, bool); 5],
+    pub props: [(Option<u32>, Option<u32>); 5],
 }
 
 impl LibinputDeviceEntry {
@@ -63,7 +63,7 @@ impl LibinputDeviceEntry {
             tap_finger_count: 0,
             natural_scroll_supported: false,
             click_methods_supported: 0,
-            props: [(None, false); 5],
+            props: [(None, None); 5],
         }
     }
 
@@ -230,15 +230,15 @@ impl InputController {
             }
             let (def, applied) = &mut dev.props[idx];
             let send = match want {
-                Some(v) => {
-                    *applied = true;
+                Some(v) if *applied != Some(v) => {
+                    *applied = Some(v);
                     Some(v)
                 }
-                None if *applied => {
-                    *applied = false;
+                None if applied.is_some() => {
+                    *applied = None;
                     *def
                 }
-                None => None,
+                _ => None,
             };
             if let Some(val) = send
                 && let Some(res) = send_libinput_prop(&dev.proxy, idx, val, qh)
@@ -516,9 +516,12 @@ impl Dispatch<RiverLibinputDeviceV1, ()> for RiverApp {
                 button_map: WEnum::Value(m),
             } => dev.props[P_CLICKFINGER_MAP].0 = Some(m as u32),
             E::Done => {
+                let first_done = !dev.done;
                 dev.done = true;
-                let cfg = state.state.config.clone();
-                state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
+                if first_done {
+                    let cfg = state.state.config.clone();
+                    state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
+                }
             }
             _ => {}
         }
