@@ -74,15 +74,6 @@ impl Direction {
     pub const fn is_positive(self) -> bool {
         matches!(self, Self::Right | Self::Down)
     }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Up => "up",
-            Self::Down => "down",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
@@ -146,7 +137,9 @@ pub enum PowerMode {
     Off,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WarpTarget {
     #[default]
@@ -441,10 +434,6 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::Get { .. } | Self::Subscribe { .. })
-    }
-
     pub fn is_allowed_when_locked(&self) -> bool {
         matches!(
             self,

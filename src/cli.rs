@@ -90,9 +90,15 @@ pub enum RootSubcommand {
         follow: bool,
     },
     /// Focus, power, or configure a single output.
-    Output(OutputArgs),
+    Output {
+        #[command(subcommand)]
+        cmd: OutputSubcommand,
+    },
     /// Swap visible workspaces or configure multiple outputs in one batch.
-    Outputs(OutputsArgs),
+    Outputs {
+        #[command(subcommand)]
+        cmd: OutputsSubcommand,
+    },
     /// Toggle, stash, or restore the global floating stash.
     Floats {
         #[arg(value_enum, default_value_t = FloatsOp::Toggle)]
@@ -164,12 +170,6 @@ pub struct WorkspaceArgs {
     pub direction: Option<Direction>,
 }
 
-#[derive(Debug, Args)]
-pub struct OutputArgs {
-    #[command(subcommand)]
-    pub cmd: OutputSubcommand,
-}
-
 #[derive(Debug, Subcommand)]
 pub enum OutputSubcommand {
     Focus {
@@ -183,12 +183,6 @@ pub enum OutputSubcommand {
         #[arg(long)]
         json: String,
     },
-}
-
-#[derive(Debug, Args)]
-pub struct OutputsArgs {
-    #[command(subcommand)]
-    pub cmd: OutputsSubcommand,
 }
 
 #[derive(Debug, Subcommand)]
@@ -205,8 +199,8 @@ pub enum OutputsSubcommand {
 #[derive(Debug, Subcommand)]
 pub enum CursorSubcommand {
     Warp {
-        #[arg(default_value = "focused")]
-        target: String,
+        #[arg(value_enum, default_value_t = WarpTarget::Focused)]
+        target: WarpTarget,
     },
 }
 
@@ -318,14 +312,14 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             target: target.parse()?,
             follow,
         },
-        RootSubcommand::Output(args) => match args.cmd {
+        RootSubcommand::Output { cmd } => match cmd {
             OutputSubcommand::Focus { direction } => Command::OutputFocus { direction },
             OutputSubcommand::Power { mode, output } => Command::OutputPower { mode, output },
             OutputSubcommand::Configure { json } => Command::OutputConfigure {
                 output: parse_json_arg(&json, "output")?,
             },
         },
-        RootSubcommand::Outputs(args) => match args.cmd {
+        RootSubcommand::Outputs { cmd } => match cmd {
             OutputsSubcommand::SwapWorkspaces { outputs } => {
                 let pair = match outputs.len() {
                     0 => None,
@@ -341,14 +335,7 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
         RootSubcommand::Floats { mode } => Command::Floats { mode },
         RootSubcommand::Cursor {
             cmd: CursorSubcommand::Warp { target },
-        } => {
-            if target != "focused" {
-                return Err(format!("unknown cursor warp target '{target}'"));
-            }
-            Command::CursorWarp {
-                target: WarpTarget::Focused,
-            }
-        }
+        } => Command::CursorWarp { target },
         RootSubcommand::Window {
             cmd: WindowSubcommand::Geometry { window, json },
         } => Command::WindowGeometry {
