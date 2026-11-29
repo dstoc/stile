@@ -101,7 +101,7 @@ impl Axis {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitOp {
     Horizontal,
@@ -120,7 +120,7 @@ pub enum ToggleMode {
     Off,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerTarget {
     Tiled,
@@ -249,6 +249,26 @@ impl Serialize for WorkspaceTarget {
     }
 }
 
+impl std::str::FromStr for WorkspaceTarget {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "next-on-output" | "next_on_output" => Ok(Self::NextOnOutput),
+            "prev-on-output" | "prev_on_output" => Ok(Self::PrevOnOutput),
+            _ => {
+                let n: u32 = s
+                    .parse()
+                    .map_err(|_| format!("invalid workspace target '{s}'"))?;
+                if n == 0 {
+                    return Err("workspace number must be >= 1".into());
+                }
+                Ok(Self::Number(n))
+            }
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for WorkspaceTarget {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
@@ -277,19 +297,7 @@ impl<'de> Deserialize<'de> for WorkspaceTarget {
             }
 
             fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-                match s {
-                    "next-on-output" | "next_on_output" => Ok(WorkspaceTarget::NextOnOutput),
-                    "prev-on-output" | "prev_on_output" => Ok(WorkspaceTarget::PrevOnOutput),
-                    _ => {
-                        let n: u32 = s
-                            .parse()
-                            .map_err(|_| E::custom(format!("invalid workspace target '{s}'")))?;
-                        if n == 0 {
-                            return Err(E::custom("workspace number must be >= 1"));
-                        }
-                        Ok(WorkspaceTarget::Number(n))
-                    }
-                }
+                s.parse().map_err(E::custom)
             }
         }
         deserializer.deserialize_any(Visitor)

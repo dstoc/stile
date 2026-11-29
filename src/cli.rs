@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::command::{
-    Axis, Command, Direction, DropEdge, FloatsOp, LayerTarget, OutputConfigPatch, PowerMode,
-    QueryKind, Rect, SplitOp, SubscribeTopic, ToggleMode, WarpTarget, WorkspaceTarget,
+    Axis, Command, Direction, DropEdge, FloatsOp, LayerTarget, PowerMode, QueryKind, SplitOp,
+    SubscribeTopic, ToggleMode, WarpTarget,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -251,32 +251,17 @@ struct PlaceInput {
     edge: DropEdge,
 }
 
-fn read_json_arg(arg: &str) -> Result<String, String> {
-    if arg == "-" {
-        let mut s = String::new();
+fn parse_json_arg<T: serde::de::DeserializeOwned>(arg: &str, label: &str) -> Result<T, String> {
+    let mut buf = String::new();
+    let text = if arg == "-" {
         io::stdin()
-            .read_to_string(&mut s)
+            .read_to_string(&mut buf)
             .map_err(|e| format!("failed to read JSON from stdin: {e}"))?;
-        Ok(s)
+        &buf
     } else {
-        Ok(arg.to_owned())
-    }
-}
-
-fn parse_ws_target(s: &str) -> Result<WorkspaceTarget, String> {
-    match s {
-        "next-on-output" | "next_on_output" => Ok(WorkspaceTarget::NextOnOutput),
-        "prev-on-output" | "prev_on_output" => Ok(WorkspaceTarget::PrevOnOutput),
-        _ => {
-            let n: u32 = s
-                .parse()
-                .map_err(|_| format!("invalid workspace target '{s}'"))?;
-            if n == 0 {
-                return Err("workspace number must be >= 1".into());
-            }
-            Ok(WorkspaceTarget::Number(n))
-        }
-    }
+        arg
+    };
+    serde_json::from_str(text).map_err(|e| format!("invalid {label} JSON: {e}"))
 }
 
 pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
@@ -287,44 +272,25 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 Command::FocusWindow { window }
             } else {
                 match args.target.as_deref() {
-                    Some("left") => Command::Focus {
-                        direction: Direction::Left,
-                    },
-                    Some("right") => Command::Focus {
-                        direction: Direction::Right,
-                    },
-                    Some("up") => Command::Focus {
-                        direction: Direction::Up,
-                    },
-                    Some("down") => Command::Focus {
-                        direction: Direction::Down,
-                    },
                     Some("parent") => Command::FocusParent {},
                     Some("child") => Command::FocusChild {},
-                    Some("layer") => {
-                        let layer = match args.extra.as_deref() {
-                            Some("tiled") => LayerTarget::Tiled,
-                            Some("floating") => LayerTarget::Floating,
-                            Some("other") => LayerTarget::Other,
-                            _ => return Err("focus layer requires tiled|floating|other".into()),
-                        };
-                        Command::FocusLayer { layer }
-                    }
-                    _ => return Err("invalid focus target".into()),
+                    Some("layer") => Command::FocusLayer {
+                        layer: args
+                            .extra
+                            .as_deref()
+                            .and_then(|s| LayerTarget::from_str(s, false).ok())
+                            .ok_or("focus layer requires tiled|floating|other")?,
+                    },
+                    Some(dir) => Command::Focus {
+                        direction: Direction::from_str(dir, false)
+                            .map_err(|_| "invalid focus target")?,
+                    },
+                    None => return Err("invalid focus target".into()),
                 }
             }
         }
         RootSubcommand::Move { direction } => Command::Move { direction },
         RootSubcommand::Split(args) => match args.action.as_str() {
-            "horizontal" => Command::Split {
-                axis: SplitOp::Horizontal,
-            },
-            "vertical" => Command::Split {
-                axis: SplitOp::Vertical,
-            },
-            "toggle" => Command::Split {
-                axis: SplitOp::Toggle,
-            },
             "next" => Command::SplitNext {
                 axis: args
                     .axis
@@ -335,7 +301,10 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 after: args.after.ok_or("split resize requires --after")?,
                 delta: args.delta.ok_or("split resize requires --delta")?,
             },
-            other => return Err(format!("unknown split subcommand '{other}'")),
+            other => Command::Split {
+                axis: SplitOp::from_str(other, false)
+                    .map_err(|_| format!("unknown split subcommand '{other}'"))?,
+            },
         },
         RootSubcommand::Floating { mode, window } => Command::Floating { mode, window },
         RootSubcommand::Fullscreen { mode, window } => Command::Fullscreen { mode, window },
@@ -348,23 +317,20 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 }
             } else {
                 Command::Workspace {
-                    target: parse_ws_target(&args.action)?,
+                    target: args.action.parse()?,
                 }
             }
         }
         RootSubcommand::MoveToWorkspace { target, follow } => Command::MoveToWorkspace {
-            target: parse_ws_target(&target)?,
+            target: target.parse()?,
             follow,
         },
         RootSubcommand::Output(args) => match args.cmd {
             OutputSubcommand::Focus { direction } => Command::OutputFocus { direction },
             OutputSubcommand::Power { mode, output } => Command::OutputPower { mode, output },
-            OutputSubcommand::Configure { json } => {
-                let text = read_json_arg(&json)?;
-                let output: OutputConfigPatch =
-                    serde_json::from_str(&text).map_err(|e| format!("invalid output JSON: {e}"))?;
-                Command::OutputConfigure { output }
-            }
+            OutputSubcommand::Configure { json } => Command::OutputConfigure {
+                output: parse_json_arg(&json, "output")?,
+            },
         },
         RootSubcommand::Outputs(args) => match args.cmd {
             OutputsSubcommand::SwapWorkspaces { outputs } => {
@@ -375,12 +341,9 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 };
                 Command::OutputsSwapWorkspaces { outputs: pair }
             }
-            OutputsSubcommand::Configure { json } => {
-                let text = read_json_arg(&json)?;
-                let outputs: Vec<OutputConfigPatch> = serde_json::from_str(&text)
-                    .map_err(|e| format!("invalid outputs JSON: {e}"))?;
-                Command::OutputsConfigure { outputs }
-            }
+            OutputsSubcommand::Configure { json } => Command::OutputsConfigure {
+                outputs: parse_json_arg(&json, "outputs")?,
+            },
         },
         RootSubcommand::Floats { mode } => Command::Floats { mode },
         RootSubcommand::Cursor {
@@ -395,26 +358,19 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
         }
         RootSubcommand::Window {
             cmd: WindowSubcommand::Geometry { window, json },
-        } => {
-            let text = read_json_arg(&json)?;
-            let rect: Rect =
-                serde_json::from_str(&text).map_err(|e| format!("invalid rect JSON: {e}"))?;
-            Command::WindowGeometry { window, rect }
-        }
+        } => Command::WindowGeometry {
+            window,
+            rect: parse_json_arg(&json, "rect")?,
+        },
         RootSubcommand::Place { json } => {
-            let text = read_json_arg(&json)?;
-            let p: PlaceInput =
-                serde_json::from_str(&text).map_err(|e| format!("invalid place JSON: {e}"))?;
+            let p: PlaceInput = parse_json_arg(&json, "place")?;
             Command::Place {
                 node: p.node,
                 target: p.target,
                 edge: p.edge,
             }
         }
-        RootSubcommand::Request { json } => {
-            let text = read_json_arg(&json)?;
-            serde_json::from_str(&text).map_err(|e| format!("invalid command JSON: {e}"))?
-        }
+        RootSubcommand::Request { json } => parse_json_arg(&json, "command")?,
         RootSubcommand::Subscribe { topics } => Command::Subscribe { topics },
         RootSubcommand::Bindings {
             cmd: BindingsSubcommand::Passthrough { mode },
