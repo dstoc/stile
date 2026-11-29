@@ -67,7 +67,6 @@ pub struct PendingOutputBatch {
     pub ipc_reply: Option<(u64, u64)>,
     pub patches: Vec<OutputConfigPatch>,
     pub testing: bool,
-    pub config_proxy: Option<ZwlrOutputConfigurationV1>,
     pub record_overrides: bool,
 }
 
@@ -267,7 +266,6 @@ impl OutputController {
             ipc_reply,
             patches,
             testing: true,
-            config_proxy: Some(cfg),
             record_overrides,
         });
         Ok(())
@@ -296,36 +294,29 @@ impl OutputController {
             size_est: (i32, i32),
         }
 
+        fn merge_opt<T>(
+            req: Option<&OutputConfigPatch>,
+            ov: Option<&OutputConfigPatch>,
+            get: impl Fn(&OutputConfigPatch) -> Option<T>,
+        ) -> Option<T> {
+            req.and_then(&get).or_else(|| ov.and_then(&get))
+        }
+
         let mut resolved = Vec::new();
         for head in self.heads.values() {
             let Some(name) = head.name.as_deref() else {
                 continue;
             };
-            let override_patch = self.session_overrides.get(name);
-            let req_patch = patch_map.get(name).copied();
-            let merged_enabled = req_patch
-                .and_then(|p| p.enabled)
-                .or_else(|| override_patch.and_then(|p| p.enabled))
-                .unwrap_or(head.enabled);
-            let pos = req_patch
-                .and_then(|p| p.position)
-                .or_else(|| override_patch.and_then(|p| p.position))
+            let ov = self.session_overrides.get(name);
+            let req = patch_map.get(name).copied();
+            let merged_enabled = merge_opt(req, ov, |p| p.enabled).unwrap_or(head.enabled);
+            let pos = merge_opt(req, ov, |p| p.position)
                 .map(|[x, y]| (x, y))
                 .unwrap_or(head.position);
-            let scale = req_patch
-                .and_then(|p| p.scale)
-                .or_else(|| override_patch.and_then(|p| p.scale))
-                .unwrap_or(head.scale);
-            let transform = req_patch
-                .and_then(|p| p.transform)
-                .or_else(|| override_patch.and_then(|p| p.transform))
-                .unwrap_or(head.transform);
-            let adaptive_sync = req_patch
-                .and_then(|p| p.adaptive_sync)
-                .or_else(|| override_patch.and_then(|p| p.adaptive_sync));
-            let mode_patch = req_patch
-                .and_then(|p| p.mode.clone())
-                .or_else(|| override_patch.and_then(|p| p.mode.clone()));
+            let scale = merge_opt(req, ov, |p| p.scale).unwrap_or(head.scale);
+            let transform = merge_opt(req, ov, |p| p.transform).unwrap_or(head.transform);
+            let adaptive_sync = merge_opt(req, ov, |p| p.adaptive_sync);
+            let mode_patch = merge_opt(req, ov, |p| p.mode.clone());
             let size_est = mode_patch
                 .as_ref()
                 .map(|m| (m.width, m.height))
@@ -584,7 +575,6 @@ river_dispatch!(
                         Ok(apply_cfg) => {
                             apply_cfg.apply();
                             batch.testing = false;
-                            batch.config_proxy = Some(apply_cfg);
                             state.output_ctl.pending_batch = Some(batch);
                         }
                         Err(msg) => {

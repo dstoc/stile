@@ -534,7 +534,6 @@ impl RiverApp {
                     }
                     w.last_clip = want_clip;
                 }
-                w.last_rect = Some(pres.rect);
             } else if w.shown {
                 w.proxy.hide();
                 w.shown = false;

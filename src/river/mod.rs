@@ -96,7 +96,6 @@ pub struct WindowProxyEntry {
     pub last_tiled_edges: Option<bool>,
     pub last_inform_fs: Option<bool>,
     pub last_native_fs: Option<ObjectId>,
-    pub last_rect: Option<Rect>,
     pub last_clip: Option<Rect>,
 }
 
@@ -121,7 +120,6 @@ impl WindowProxyEntry {
             last_tiled_edges: None,
             last_inform_fs: None,
             last_native_fs: None,
-            last_rect: None,
             last_clip: None,
         }
     }
