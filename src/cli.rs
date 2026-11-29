@@ -54,13 +54,6 @@ pub enum RootSubcommand {
         #[arg(long, value_enum, default_value_t = SessionMode::Desktop)]
         session: SessionMode,
     },
-    /// Run the hidden-Waybar modifier-watch adapter.
-    BarAdapter {
-        #[arg(long)]
-        pid: Option<u32>,
-        #[arg(long)]
-        unit: Option<String>,
-    },
     /// Query current window manager state as JSON.
     Get { what: QueryKind },
     /// Focus a direction, layer, parent, child, or explicit window ID.
@@ -377,9 +370,7 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
         } => Command::BindingsPassthrough { mode },
         RootSubcommand::Reload => Command::Reload {},
         RootSubcommand::Exit => Command::Exit {},
-        RootSubcommand::Run { .. }
-        | RootSubcommand::BarAdapter { .. }
-        | RootSubcommand::Config { .. } => {
+        RootSubcommand::Run { .. } | RootSubcommand::Config { .. } => {
             return Err("internal subcommand does not serialize to IPC Command".into());
         }
     })

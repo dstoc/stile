@@ -210,7 +210,7 @@ fn desktop_exec_once_and_exec_always_on_valid_reload_only() {
 }
 
 #[test]
-fn nested_skips_hooks_and_bar_adapter_sends_hide_signal() {
+fn nested_skips_hooks() {
     let dir = std::env::temp_dir().join(format!(
         "stile-nested-probe-{}-{}",
         std::process::id(),
@@ -240,43 +240,6 @@ fn nested_skips_hooks_and_bar_adapter_sends_hide_signal() {
     assert!(!exec_log.exists());
     assert!(!always_log.exists());
 
-    // Start dummy bar process trapping SIGUSR1/SIGUSR2.
-    let bar_ready = dir.join("bar.ready");
-    let bar_sig = dir.join("bar.sig");
-    let bar_cmd = format!(
-        "trap 'printf show >> {}' USR1; trap 'printf hide >> {}' USR2; echo 1 > {}; while :; do sleep 0.05; done",
-        bar_sig.display(),
-        bar_sig.display(),
-        bar_ready.display(),
-    );
-    let mut dummy_bar = Command::new("sh")
-        .args(["-c", &bar_cmd])
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !bar_ready.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let bar_pid = dummy_bar.id().to_string();
-
-    let stile_bin = env!("CARGO_BIN_EXE_stile");
-    let mut adapter = Command::new(stile_bin)
-        .args(["bar-adapter", "--pid", &bar_pid])
-        .env("XDG_RUNTIME_DIR", &h.runtime_dir)
-        .env("WAYLAND_DISPLAY", &h.wayland_display)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    wait_file_eq(&bar_sig, "hide");
-
-    let _ = dummy_bar.kill();
-    let _ = dummy_bar.wait();
-    let _ = adapter.kill();
-    let _ = adapter.wait();
     let (exit_ok, _) = h.cli(&["exit"]);
     assert!(exit_ok);
     let _ = fs::remove_dir_all(&dir);

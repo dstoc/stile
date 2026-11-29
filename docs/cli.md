@@ -1,6 +1,6 @@
 # CLI & IPC Reference
 
-Stile exposes a single `stile` binary combining the WM daemon, control CLI, offline config validator, and hidden-Waybar signal adapter. Control commands output single-line UTF-8 JSON and return exit code `0` when `ok: true` (`1` otherwise).
+Stile exposes a single `stile` binary combining the WM daemon, control CLI, and offline config validator. Control commands output single-line UTF-8 JSON and return exit code `0` when `ok: true` (`1` otherwise).
 
 ## Socket Discovery & Global Flags
 
@@ -15,7 +15,6 @@ Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYL
 
 - `stile run [--config <path>] [--session desktop|nested]` (default `desktop`)
 - `stile config check [--config <path>]` (exits `0` with JSON summary or `1` with `invalid_config`)
-- `stile bar-adapter (--pid <u32> | --unit <systemd-unit>)` (subscribes to `modifiers`, `lock`, `passthrough` and drives `SIGUSR1` show / `SIGUSR2` hide)
 
 ## Control Subcommands
 

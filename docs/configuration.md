@@ -48,7 +48,7 @@ Map `"Mod+Key"` chords to `{ command = { op = "...", ... }, warp = <bool>, repea
 
 ### Migrated Configuration & Intentional Omissions
 
-See [examples/config.toml](file:///home/user/stile/examples/config.toml), [examples/display.sh](file:///home/user/stile/examples/display.sh), [examples/stile-portals.conf](file:///home/user/stile/examples/stile-portals.conf), [examples/stile.desktop](file:///home/user/stile/examples/stile.desktop), and [examples/waybar/config.jsonc](file:///home/user/stile/examples/waybar/config.jsonc). In `examples/config.toml`, `Mod+l` is intentionally omitted from directional focus (`bindings.press`) to preserve the release-only `Mod+l` lock binding without conflict.
+See [examples/config.toml](file:///home/user/stile/examples/config.toml), [examples/display.sh](file:///home/user/stile/examples/display.sh), [examples/stile-portals.conf](file:///home/user/stile/examples/stile-portals.conf), and [examples/stile.desktop](file:///home/user/stile/examples/stile.desktop). In `examples/config.toml`, `Mod+l` is intentionally omitted from directional focus (`bindings.press`) to preserve the release-only `Mod+l` lock binding without conflict.
 
 ## `[[window_rules]]` & `[[outputs]]`
 

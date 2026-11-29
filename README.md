@@ -6,7 +6,7 @@ A Rust Wayland window manager client of River (`0.5.2`), separating pure layout/
 
 - Rust `1.98.1` (pinned via [rust-toolchain.toml](file:///home/user/stile/rust-toolchain.toml))
 - River `0.5.2` (`river_window_manager_v1` v6, `river_xkb_bindings_v1` v3, `river_layer_shell_v1` v1, `river_input_management_v1`, `river_xkb_config_v1`, `river_libinput_config_v1`)
-- Desktop tools per [examples/](file:///home/user/stile/examples): `kitty`, `fuzzel`, `swayidle`, `swaylock`, `swaync`, `richclip`, `grimshot`, `waybar`, `i3status`, `xdg-desktop-portal-wlr`, `systemd-logind` (>= 256 for `LidClosed` property notifications)
+- Desktop tools per [examples/](file:///home/user/stile/examples): `kitty`, `fuzzel`, `swayidle`, `swaylock`, `swaync`, `richclip`, `grimshot`, `xdg-desktop-portal-wlr`, `systemd-logind` (>= 256 for `LidClosed` property notifications)
 
 ## Build & Verify
 
@@ -17,7 +17,7 @@ cargo test
 cargo run -- config check --config examples/config.toml
 ```
 
-In this repository's local headless test setup (see [agent-environment.md](file:///home/user/stile/agent-environment.md)), integration tests spawn `/opt/tools/river-out/bin/river` (`WLR_BACKENDS=headless WLR_RENDERER=pixman`) across isolated temporary runtime directories. Hardware-specific workflows (physical laptop touchpad button maps, custom XKB symbol `custom:hyper` hardware key presses, live logind 256+ suspend/lid-switch events, portal screen-share dialogs, and Waybar desktop rendering) require live hardware qualification.
+In this repository's local headless test setup (see [agent-environment.md](file:///home/user/stile/agent-environment.md)), integration tests spawn `/opt/tools/river-out/bin/river` (`WLR_BACKENDS=headless WLR_RENDERER=pixman`) across isolated temporary runtime directories. Hardware-specific workflows (physical laptop touchpad button maps, custom XKB symbol `custom:hyper` hardware key presses, live logind 256+ suspend/lid-switch events, and portal screen-share dialogs) require live hardware qualification.
 
 ## Running
 

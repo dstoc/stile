@@ -9,15 +9,11 @@ use std::sync::mpsc;
 
 use calloop::channel::Sender;
 use futures_core::Stream;
-use rustix::process::{Pid, Signal as RustixSignal, kill_process};
-use serde_json::Value;
 use zbus::message::Type as MsgType;
 use zbus::{MatchRule, OwnedVariant};
 
 use crate::cli::SessionMode;
-use crate::command::SubscribeTopic;
 use crate::config::ValidatedConfig;
-use crate::ipc::{resolve_socket_path, subscribe_stream};
 use crate::model::query::RuntimeCapabilities;
 use crate::river::spawn_detached_cmd;
 
@@ -285,80 +281,4 @@ async fn read_lid_closed(conn: &zbus::Connection) -> Result<bool, String> {
     )
     .await?;
     bool::try_from(ov).map_err(|e| format!("LidClosed not bool: {e}"))
-}
-
-pub fn run_bar_adapter(
-    pid: Option<u32>,
-    unit: Option<String>,
-    socket: Option<PathBuf>,
-) -> Result<(), String> {
-    if pid.is_none() && unit.as_deref().is_none_or(str::is_empty) {
-        return Err("bar-adapter requires --pid or --unit".to_owned());
-    }
-    let sock = resolve_socket_path(socket.as_deref())?;
-    let topics = vec![
-        SubscribeTopic::Modifiers,
-        SubscribeTopic::Lock,
-        SubscribeTopic::Passthrough,
-    ];
-    let (mut mask, mut active, mut locked, mut pass) = (64u32, 0u32, false, false);
-    let mut last_sent: Option<(u32, bool)> = None;
-    subscribe_stream(&sock, topics, |line| {
-        let Ok(env) = serde_json::from_str::<Value>(line) else {
-            return true;
-        };
-        let Some(d) = env.get("data") else {
-            return true;
-        };
-        match env["event"].as_str() {
-            Some("snapshot") => {
-                mask = d["mod_mask"].as_u64().unwrap_or(64) as u32;
-                active = d["active_modifiers"].as_u64().unwrap_or(0) as u32;
-                locked = d["locked"].as_bool().unwrap_or(false);
-                pass = d["passthrough"].as_bool().unwrap_or(false);
-            }
-            Some("modifiers") => {
-                mask = d["mod_mask"].as_u64().map_or(mask, |m| m as u32);
-                active = d["active_modifiers"].as_u64().map_or(active, |a| a as u32);
-            }
-            Some("lock") => locked = d["locked"].as_bool().unwrap_or(locked),
-            Some("passthrough") => pass = d["passthrough"].as_bool().unwrap_or(pass),
-            _ => return true,
-        }
-        let want = (active & mask) != 0 && !locked && !pass;
-        let target = pid.or_else(|| unit.as_deref().and_then(query_unit_pid));
-        if let Some(p) = target.filter(|&p| p > 0)
-            && last_sent != Some((p, want))
-            && let Some(raw) = Pid::from_raw(p as i32)
-        {
-            let sig = if want {
-                RustixSignal::USR1
-            } else {
-                RustixSignal::USR2
-            };
-            match kill_process(raw, sig) {
-                Ok(()) => last_sent = Some((p, want)),
-                Err(_) if pid.is_some() => return false,
-                Err(_) => last_sent = None,
-            }
-        }
-        true
-    })
-}
-
-fn query_unit_pid(unit: &str) -> Option<u32> {
-    let out = Command::new("systemctl")
-        .args(["--user", "show", "-p", "MainPID", "--value", unit])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| {
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok()
-        })
-        .flatten()
-        .filter(|&p| p > 0)
 }
