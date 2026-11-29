@@ -138,6 +138,11 @@ pub enum RootSubcommand {
     },
     /// Reload configuration live.
     Reload,
+    /// Checkpoint layout state and re-exec Stile in place.
+    Restart {
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
     /// Exit the River Wayland session cleanly.
     Exit,
 }
@@ -343,6 +348,22 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             cmd: BindingsSubcommand::Passthrough { mode },
         } => Command::BindingsPassthrough { mode },
         RootSubcommand::Reload => Command::Reload {},
+        RootSubcommand::Restart { binary } => Command::Restart {
+            binary: binary
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        Err("binary path must not be empty".into())
+                    } else if p.is_absolute() {
+                        Ok(p)
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(p))
+                            .map_err(|e| format!("failed to resolve binary path: {e}"))
+                    }
+                })
+                .transpose()?
+                .map(|p| p.to_string_lossy().into_owned()),
+        },
         RootSubcommand::Exit => Command::Exit {},
         RootSubcommand::Run { .. } | RootSubcommand::Config { .. } => {
             return Err("internal subcommand does not serialize to IPC Command".into());

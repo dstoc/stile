@@ -279,6 +279,7 @@ impl DesktopState {
             Command::Close { .. }
             | Command::Spawn { .. }
             | Command::Reload {}
+            | Command::Restart { .. }
             | Command::Exit {}
             | Command::OutputPower { .. }
             | Command::OutputConfigure { .. }

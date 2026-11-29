@@ -45,6 +45,7 @@ Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYL
   - `stile request --json <json|->` (arbitrary tagged `Command` JSON, e.g. `{"op":"spawn","argv":[...]}`)
   - `stile subscribe [TOPIC...]` (topics: `focus`, `workspace`, `output`, `window`, `modifiers`, `lock`, `passthrough`, `config`; streams initial `snapshot` then ordered events)
   - `stile reload`
+  - `stile restart [--binary <path>]` (checkpoints workspaces, split trees, floats, stash, fullscreen, and focus, then re-execs in place without re-running `session.exec` or `session.exec_always`)
   - `stile exit`
 
 ## JSON Envelopes

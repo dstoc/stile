@@ -4,7 +4,7 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## Module Map
 
-- [src/model/](file:///home/user/stile/src/model/mod.rs) — Pure in-memory policy state (`DesktopState`), binary/n-ary split trees (`tree.rs`), workspace assignment and output hotplug parking (`workspaces.rs`), directional navigation/move/wrap (`navigation.rs`), floats and global stash (`floating.rs`), command/rule policy and warp scheduling (`policy.rs`), and JSON query formatting (`query.rs`).
+- [src/model/](file:///home/user/stile/src/model/mod.rs) — Pure in-memory policy state (`DesktopState`), binary/n-ary split trees (`tree.rs`), workspace assignment and output hotplug parking (`workspaces.rs`), directional navigation/move/wrap (`navigation.rs`), floats and global stash (`floating.rs`), command/rule policy and warp scheduling (`policy.rs`), JSON restart checkpoint/reconcile (`checkpoint.rs`), and JSON query formatting (`query.rs`).
 - [src/interaction.rs](file:///home/user/stile/src/interaction.rs) — Pointer move/resize grab state machine, tiled drag center/edge drop previews, and ancestor divider capture.
 - [src/river/](file:///home/user/stile/src/river/mod.rs) — Event loop (`calloop` + `calloop-wayland-source`) driving River Wayland protocols:
   - [dispatch.rs](file:///home/user/stile/src/river/dispatch.rs): Wayland registry, window/output/seat/pointer events.
@@ -30,6 +30,6 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## Code Size
 
-- Production Rust (`src/**/*.rs`): **23 files**, **8,768 code lines** (**9,441 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **895 physical lines**).
+- Production Rust (`src/**/*.rs`): **24 files**, **9,321 code lines** (**10,033 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **908 physical lines**).
 - Non-Rust production helper ([examples/display.sh](file:///home/user/stile/examples/display.sh)): **14 code lines** (**15 physical lines**).
-- Total counted production LOC: **8,782 code lines** (cap: 10,000; max file cap: 1,000).
+- Total counted production LOC: **9,335 code lines** (cap: 10,000; max file cap: 1,000).

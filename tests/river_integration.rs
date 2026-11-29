@@ -945,3 +945,129 @@ fn e2e_multi_output_layer_shell_reload_no_deadlock_and_slow_sub() {
     }
     panic!("river did not exit after `stile exit`");
 }
+
+#[test]
+fn e2e_restart_preserves_layout_and_skips_hooks() {
+    let probe_dir = std::env::temp_dir().join(format!(
+        "stile-restart-probe-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&probe_dir).unwrap();
+    let exec_log = probe_dir.join("exec.log");
+    let always_log = probe_dir.join("always.log");
+
+    let cfg = format!(
+        "version = 1\n[session]\nexec = [[\"sh\", \"-c\", \"printf x >> '{}'\"]]\nexec_always = [[\"sh\", \"-c\", \"printf a >> '{}'\"]]\n",
+        exec_log.display(),
+        always_log.display()
+    );
+    let mut env = E2eEnv::start("desktop", "2", &cfg);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if fs::read_to_string(&exec_log).ok().as_deref() == Some("x")
+            && fs::read_to_string(&always_log).ok().as_deref() == Some("a")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(&exec_log).ok().as_deref(), Some("x"));
+    assert_eq!(fs::read_to_string(&always_log).ok().as_deref(), Some("a"));
+
+    for title in ["t1", "t2", "t3", "flt", "stsh", "w2"] {
+        env.client
+            .as_mut()
+            .unwrap()
+            .spawn_window("app", title, None, None);
+    }
+    env.wait_windows_count(6);
+
+    let w2_id = env.win_by_title("w2")["id"].as_str().unwrap().to_owned();
+    env.cli(&["focus", "--window", &w2_id]);
+    env.cli(&["move-to-workspace", "2"]);
+
+    let stsh_id = env.win_by_title("stsh")["id"].as_str().unwrap().to_owned();
+    env.cli(&["floating", "on", "--window", &stsh_id]);
+    env.cli(&["floats", "stash"]);
+
+    let flt_id = env.win_by_title("flt")["id"].as_str().unwrap().to_owned();
+    env.cli(&["floating", "on", "--window", &flt_id]);
+    env.cli(&[
+        "window",
+        "geometry",
+        "--window",
+        &flt_id,
+        "--json",
+        r#"{"x":40,"y":60,"width":420,"height":300}"#,
+    ]);
+
+    let id1 = env.win_by_title("t1")["id"].as_str().unwrap().to_owned();
+    let id2 = env.win_by_title("t2")["id"].as_str().unwrap().to_owned();
+    let id3 = env.win_by_title("t3")["id"].as_str().unwrap().to_owned();
+    let tree_json = serde_json::json!({
+        "axis": "horizontal",
+        "children": [
+            { "window": &id1, "weight": 3.0 },
+            { "axis": "vertical", "weight": 1.0, "children": [
+                { "window": &id2 },
+                { "window": &id3 }
+            ]}
+        ]
+    })
+    .to_string();
+    env.cli(&["tree", "set", "--workspace", "1", "--json", &tree_json]);
+    env.cli(&["focus", "--window", &id2]);
+
+    let r1_before = env.win_by_title("t1")["requested_rect"].clone();
+    let r2_before = env.win_by_title("t2")["requested_rect"].clone();
+    let r3_before = env.win_by_title("t3")["requested_rect"].clone();
+    let flt_before = env.win_by_title("flt")["requested_rect"].clone();
+    let rev_before = env.cli(&["get", "state"])["result"]["revision"]
+        .as_u64()
+        .unwrap();
+
+    // Missing binary fails pre-check without interrupting active Stile.
+    let (bad_ok, bad_resp) = env.cli_raw(&["restart", "--binary", "/nonexistent/stile-bin"]);
+    assert!(!bad_ok);
+    assert_eq!(bad_resp["error"]["code"], "invalid_binary");
+
+    let upgraded = probe_dir.join("stile-upgraded");
+    fs::copy(env!("CARGO_BIN_EXE_stile"), &upgraded).unwrap();
+    fs::set_permissions(&upgraded, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let res = env.cli(&["restart", "--binary", &upgraded.to_string_lossy()]);
+    assert_eq!(res["result"]["restarting"], true);
+
+    let r_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let (true, v) = env.cli_raw(&["get", "state"])
+            && v["result"]["revision"]
+                .as_u64()
+                .is_some_and(|r| r > rev_before)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < r_deadline,
+            "timed out waiting for restarted stile"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(env.win_by_title("t1")["requested_rect"], r1_before);
+    assert_eq!(env.win_by_title("t2")["requested_rect"], r2_before);
+    assert_eq!(env.win_by_title("t3")["requested_rect"], r3_before);
+    assert_eq!(env.win_by_title("flt")["placement"], "floating");
+    assert_eq!(env.win_by_title("flt")["requested_rect"], flt_before);
+    assert_eq!(env.win_by_title("stsh")["placement"], "stashed");
+    assert_eq!(env.win_by_title("w2")["workspace"], 2);
+    assert_eq!(env.win_by_title("t2")["focused"], true);
+    assert_eq!(fs::read_to_string(&exec_log).ok().as_deref(), Some("x"));
+    assert_eq!(fs::read_to_string(&always_log).ok().as_deref(), Some("a"));
+
+    drop(env.client.take());
+    assert_eq!(env.cli(&["exit"])["ok"], true);
+    let _ = fs::remove_dir_all(&probe_dir);
+}

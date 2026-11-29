@@ -1,3 +1,4 @@
+pub mod checkpoint;
 pub mod floating;
 pub mod navigation;
 pub mod policy;
@@ -7,13 +8,16 @@ pub mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::command::{Axis, Point, Rect};
 use crate::config::ValidatedConfig;
 use tree::{NodeId, SplitTree, WindowId};
 
 pub type OutputId = u64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TilingAnchor {
     pub workspace: u32,
     pub sibling_window: Option<WindowId>,

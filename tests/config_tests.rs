@@ -197,4 +197,18 @@ fn tree_set_deserializes_weights_and_rejects_unknown_or_mixed_fields() {
 
     let mixed_leaf_and_split = r#"{"version":1,"id":10,"command":{"op":"tree_set","root":{"window":"w1","axis":"horizontal","children":[]}}}"#;
     assert!(serde_json::from_str::<RequestEnvelope>(mixed_leaf_and_split).is_err());
+
+    let r1: RequestEnvelope =
+        serde_json::from_str(r#"{"version":1,"id":11,"command":{"op":"restart"}}"#).unwrap();
+    assert_eq!(r1.command, Command::Restart { binary: None });
+    let r2: RequestEnvelope = serde_json::from_str(
+        r#"{"version":1,"id":12,"command":{"op":"restart","binary":"/usr/bin/stile"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        r2.command,
+        Command::Restart {
+            binary: Some("/usr/bin/stile".into()),
+        }
+    );
 }

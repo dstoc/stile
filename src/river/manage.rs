@@ -177,6 +177,12 @@ impl RiverApp {
             if !new_win_objs.is_empty() {
                 self.had_existing_windows_on_adopt = true;
             }
+            if let Some(cp) = self.pending_checkpoint.take() {
+                match self.state.restore_checkpoint(cp) {
+                    Ok(()) => self.restored_from_restart = true,
+                    Err(e) => tracing::warn!("failed to restore restart checkpoint: {e}"),
+                }
+            }
             self.state.pending_warp = None;
             self.initial_adopted = true;
         } else if !new_win_objs.is_empty() && !self.state.exclusive_layer_focus {
@@ -366,6 +372,10 @@ impl RiverApp {
                         self.wm.exit_session();
                         self.stopped = true;
                         self.loop_signal.stop();
+                    } else if let Command::Restart { binary } = command {
+                        if self.initiate_restart(client_id, req_id, binary) {
+                            return;
+                        }
                     } else {
                         let outcome = self.execute_manage_ipc(&command, warp);
                         self.pending_responses.push(PendingResponse {
@@ -486,7 +496,7 @@ impl RiverApp {
 
         self.wm.manage_finish();
 
-        if just_adopted {
+        if just_adopted && !self.restored_from_restart {
             self.session.run_startup_hooks(
                 &self.state.config,
                 self.had_existing_windows_on_adopt,
@@ -551,22 +561,25 @@ impl RiverApp {
         self.wm.render_finish();
 
         self.state.revision += 1;
-        let rev = self.state.revision;
-        let inst = self.state.instance_id.clone();
-
-        for pr in self.pending_responses.drain(..) {
-            let resp = match pr.outcome {
-                Ok(val) => ResponseEnvelope::ok(pr.req_id, &inst, rev, val),
-                Err((code, msg)) => ResponseEnvelope::err(pr.req_id, &inst, rev, code, msg),
-            };
-            self.ipc.send_response(pr.client_id, &resp);
-        }
+        self.flush_pending_responses();
 
         self.publish_changes();
 
         if self.state.pending_warp.is_some() {
             self.warp_ready_for_manage = true;
             self.wm.manage_dirty();
+        }
+    }
+
+    pub(crate) fn flush_pending_responses(&mut self) {
+        let rev = self.state.revision;
+        let inst = &self.state.instance_id;
+        for pr in self.pending_responses.drain(..) {
+            let resp = match pr.outcome {
+                Ok(val) => ResponseEnvelope::ok(pr.req_id, inst, rev, val),
+                Err((code, msg)) => ResponseEnvelope::err(pr.req_id, inst, rev, code, msg),
+            };
+            self.ipc.send_response(pr.client_id, &resp);
         }
     }
 
@@ -674,7 +687,7 @@ impl RiverApp {
             .is_ok()
     }
 
-    fn cancel_active_grab(&mut self) {
+    pub(crate) fn cancel_active_grab(&mut self) {
         if let Some((sid, grab)) = self.active_grab.take() {
             cancel_grab(&mut self.state, grab);
             if let Some(seat) = self.seats.get(&sid) {

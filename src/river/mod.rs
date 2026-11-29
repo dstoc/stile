@@ -23,6 +23,9 @@ use crate::config::{
 };
 use crate::interaction::{ActiveGrab, GestureKind};
 use crate::ipc::{IpcServer, default_server_socket_path};
+use crate::model::checkpoint::{
+    DesktopCheckpoint, checkpoint_path, take_checkpoint, write_checkpoint_atomic,
+};
 use crate::model::query::{RuntimeCapabilities, query_state_json};
 use crate::model::{DesktopState, OutputId};
 use crate::protocol::river_input_management_v1::river_input_manager_v1::RiverInputManagerV1;
@@ -252,6 +255,10 @@ pub struct RiverApp {
     pub(crate) next_temp_wid: u64,
     pub fatal_error: Option<String>,
     pub stopped: bool,
+    pub exec_path: Option<PathBuf>,
+    pub restart_binary: Option<PathBuf>,
+    pub(crate) pending_checkpoint: Option<DesktopCheckpoint>,
+    pub(crate) restored_from_restart: bool,
     pub(crate) initial_adopted: bool,
     pub(crate) had_existing_windows_on_adopt: bool,
     prev_focused_win: Option<String>,
@@ -264,6 +271,7 @@ pub struct RiverApp {
 
 impl RiverApp {
     pub fn run(config_path: Option<PathBuf>, session_mode: SessionMode) -> Result<(), String> {
+        let exec_path = resolve_launch_binary();
         let cfg = match &config_path {
             Some(p) => load_and_validate(p)?,
             None => match resolve_config_path(None) {
@@ -367,6 +375,17 @@ impl RiverApp {
 
         let socket_path = default_server_socket_path(&wayland_display)?;
         let ipc = IpcServer::bind(socket_path.clone())?;
+        let pending_checkpoint = match take_checkpoint(&checkpoint_path(&socket_path)) {
+            Some(Ok(cp)) => {
+                output_ctl.startup_defaults_pending = false;
+                Some(cp)
+            }
+            Some(Err(e)) => {
+                tracing::warn!("ignoring corrupt restart checkpoint: {e}");
+                None
+            }
+            None => None,
+        };
         let instance_id = format!("stile-{}", std::process::id());
         let state = DesktopState::new(instance_id, cfg);
         let preview = Some(DropPreview::new(&qh, &compositor, &spbm, &viewporter, &wm));
@@ -437,6 +456,10 @@ impl RiverApp {
             next_temp_wid: 1,
             fatal_error: None,
             stopped: false,
+            exec_path,
+            restart_binary: None,
+            pending_checkpoint,
+            restored_from_restart: false,
             initial_adopted: false,
             had_existing_windows_on_adopt: false,
             prev_focused_win: None,
@@ -475,7 +498,78 @@ impl RiverApp {
         if let Some(err) = app.fatal_error {
             return Err(err);
         }
+        if let Some(bin) = app.restart_binary.take() {
+            let mut args = vec![
+                "run".to_owned(),
+                "--session".to_owned(),
+                match app.session_mode {
+                    SessionMode::Desktop => "desktop",
+                    SessionMode::Nested => "nested",
+                }
+                .to_owned(),
+            ];
+            if let Some(cfg_path) = &app.config_path {
+                args.push("--config".to_owned());
+                args.push(cfg_path.to_string_lossy().into_owned());
+            }
+            drop(app);
+            drop(event_loop);
+            drop(conn);
+            let err = std::process::Command::new(&bin).args(&args).exec();
+            return Err(format!("failed to exec '{}': {err}", bin.display()));
+        }
         Ok(())
+    }
+
+    pub(crate) fn initiate_restart(
+        &mut self,
+        client_id: u64,
+        req_id: u64,
+        binary: Option<String>,
+    ) -> bool {
+        if self.state.locked {
+            self.send_ipc_err(client_id, req_id, "locked", "session is locked");
+            return false;
+        }
+        let Some(target) = binary.map(PathBuf::from).or_else(|| self.exec_path.clone()) else {
+            self.send_ipc_err(
+                client_id,
+                req_id,
+                "invalid_binary",
+                "could not resolve Stile executable path",
+            );
+            return false;
+        };
+        if let Err(msg) = validate_executable(&target) {
+            self.send_ipc_err(client_id, req_id, "invalid_binary", msg);
+            return false;
+        }
+
+        self.cancel_active_grab();
+        let cp = self.state.to_checkpoint();
+        if let Err(msg) = write_checkpoint_atomic(&checkpoint_path(&self.socket_path), &cp) {
+            self.send_ipc_err(client_id, req_id, "checkpoint_failed", msg);
+            return false;
+        }
+
+        let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
+        self.run_cleanup_bindings(cleanups);
+        self.flush_pending_responses();
+
+        let resp = ResponseEnvelope::ok(
+            req_id,
+            &self.state.instance_id,
+            self.state.revision,
+            json!({
+                "changed": true,
+                "restarting": true,
+                "binary": target.to_string_lossy(),
+            }),
+        );
+        self.ipc.send_response(client_id, &resp);
+        self.restart_binary = Some(target);
+        self.wm.stop();
+        true
     }
 
     fn register_ipc_client(&mut self, id: u64, stream: Arc<UnixStream>) {
@@ -722,5 +816,41 @@ pub(crate) fn spawn_detached_cmd(
         .spawn()
         .map_err(|e| format!("failed to spawn '{}': {e}", argv[0]))?;
     children.push(child);
+    Ok(())
+}
+
+fn resolve_launch_binary() -> Option<PathBuf> {
+    if let Some(arg0) = std::env::args_os().next() {
+        let p = PathBuf::from(&arg0);
+        if p.components().count() > 1 {
+            if let Ok(abs) =
+                std::env::current_dir().map(|cwd| if p.is_absolute() { p } else { cwd.join(p) })
+                && validate_executable(&abs).is_ok()
+            {
+                return Some(abs);
+            }
+        } else if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let cand = dir.join(&p);
+                if validate_executable(&cand).is_ok() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    std::env::current_exe().ok()
+}
+
+fn validate_executable(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("restart binary path is empty".into());
+    }
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK)
+        .map_err(|e| format!("'{}' is not executable: {e}", path.display()))?;
     Ok(())
 }

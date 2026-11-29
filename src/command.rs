@@ -446,6 +446,10 @@ pub enum Command {
         topics: Vec<SubscribeTopic>,
     },
     Reload {},
+    Restart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<String>,
+    },
     Exit {},
 }
 
@@ -469,6 +473,7 @@ impl Command {
                 | Self::OutputsConfigure { .. }
                 | Self::BindingsPassthrough { .. }
                 | Self::Reload {}
+                | Self::Restart { .. }
                 | Self::Exit {}
         )
     }
