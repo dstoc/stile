@@ -303,6 +303,73 @@ fn tree_set_strict_validation_is_atomic() {
 }
 
 #[test]
+fn same_axis_insertion_distributes_space_and_reverses_on_close() {
+    let mut s = setup_two_outputs();
+    s.add_window("a".into(), None, None, None);
+    s.add_window("b".into(), None, None, None);
+    s.add_window("c".into(), None, None, None);
+
+    let area = Rect::new(0, 0, 1920, 1080);
+    let rects = s.workspaces[&1].tree.compute_layout(area);
+    assert_eq!(rects.len(), 3);
+    for (_, r) in &rects {
+        assert_eq!(r.width, 640);
+    }
+
+    // Remove c and set custom 70% / 30% weights on [a, b].
+    s.remove_window("c");
+    s.apply_command(
+        &Command::TreeSet {
+            workspace: Some(1),
+            root: TreeNodeSpec::Split {
+                axis: Axis::Horizontal,
+                children: vec![
+                    TreeNodeSpec::Leaf {
+                        window: "a".into(),
+                        weight: Some(7.0),
+                    },
+                    TreeNodeSpec::Leaf {
+                        window: "b".into(),
+                        weight: Some(3.0),
+                    },
+                ],
+                weight: None,
+            },
+        },
+        None,
+        false,
+    )
+    .unwrap();
+
+    let by_win = |st: &DesktopState| -> std::collections::BTreeMap<_, _> {
+        st.workspaces[&1]
+            .tree
+            .compute_layout(area)
+            .into_iter()
+            .collect()
+    };
+    let custom = by_win(&s);
+    assert_eq!(custom["a"].width, 1344);
+    assert_eq!(custom["b"].width, 576);
+
+    // Focus b and open c: c gets 1/3 (640 px) while a and b retain their 7:3 ratio.
+    s.apply_command(&Command::FocusWindow { window: "b".into() }, None, false)
+        .unwrap();
+    s.add_window("c".into(), None, None, None);
+    let with_c = by_win(&s);
+    assert_eq!(with_c["a"].width, 896);
+    assert_eq!(with_c["b"].width, 384);
+    assert_eq!(with_c["c"].width, 640);
+
+    // Closing c restores exact 70% / 30% proportions.
+    s.remove_window("c");
+    let restored = by_win(&s);
+    assert_eq!(restored["a"].width, 1344);
+    assert_eq!(restored["b"].width, 576);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
 fn accumulating_stash_across_workspaces_and_stashed_transient() {
     let mut s = setup_two_outputs();
     s.add_window("f1".into(), Some("google-chrome".into()), None, None);

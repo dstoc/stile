@@ -156,7 +156,8 @@ impl SplitTree {
 
     /// Insert a new tiled leaf `(leaf_id, window)` beside `target`.
     /// If `target`'s parent exists with `parent.axis == axis` and `!force_new_split`,
-    /// split `target`'s weight 50/50 in place; otherwise wrap `target` and `leaf_id` in a new split.
+    /// insert beside `target` with the average sibling weight (so all existing siblings yield
+    /// space proportionally); otherwise wrap `target` and `leaf_id` in a new split.
     pub fn insert_leaf_beside(
         &mut self,
         target: NodeId,
@@ -198,13 +199,12 @@ impl SplitTree {
                 .iter()
                 .position(|c| c.node == target)
                 .expect("parent child link missing");
-            let half = children[idx].weight * 0.5;
-            children[idx].weight = half;
+            let avg = children.iter().map(|c| c.weight).sum::<f64>() / (children.len() as f64);
             children.insert(
                 if after { idx + 1 } else { idx },
                 SplitChild {
                     node: leaf_id,
-                    weight: half,
+                    weight: avg,
                 },
             );
             return Ok(leaf_id);
