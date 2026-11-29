@@ -30,6 +30,6 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## Code Size
 
-- Production Rust (`src/**/*.rs`): **23 files**, **9,348 code lines** (**10,050 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **897 physical lines**).
+- Production Rust (`src/**/*.rs`): **23 files**, **8,847 code lines** (**9,521 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **897 physical lines**).
 - Non-Rust production helper ([examples/display.sh](file:///home/user/stile/examples/display.sh)): **14 code lines** (**15 physical lines**).
-- Total counted production LOC: **9,362 code lines** (cap: 10,000; max file cap: 1,000).
+- Total counted production LOC: **8,861 code lines** (cap: 10,000; max file cap: 1,000).

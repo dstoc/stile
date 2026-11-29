@@ -38,4 +38,4 @@ stile run --session nested --config examples/config.toml
 - [Architecture](file:///home/user/stile/docs/architecture.md)
 - [Configuration Reference](file:///home/user/stile/docs/configuration.md)
 - [CLI & IPC Reference](file:///home/user/stile/docs/cli.md)
-- Measured production size: **9,596** Rust code lines across 23 files (**10,294** physical lines; largest handwritten file: 849 physical lines) plus **14** code lines in [examples/display.sh](file:///home/user/stile/examples/display.sh) = **9,610 total production code lines** (cap: 10,000; per-file cap: 1,000).
+- Measured production size: **8,847** Rust code lines across 23 files (**9,521** physical lines; largest handwritten file: 897 physical lines) plus **14** code lines in [examples/display.sh](file:///home/user/stile/examples/display.sh) = **8,861 total production code lines** (cap: 10,000; per-file cap: 1,000).
