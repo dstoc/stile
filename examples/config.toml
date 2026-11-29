@@ -36,7 +36,6 @@ exec_always = [
     ["sh", "-c", "exec \"$HOME/.config/stile/display.sh\""],
     ["systemctl", "--user", "restart", "swayidle.service"],
 ]
-lock = ["killall", "-USR1", "swayidle"]
 
 [bindings.press]
 # Directional focus (arrow keys + h/j/k; Mod+l intentionally omitted in favor of release lock)

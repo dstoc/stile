@@ -179,8 +179,6 @@ pub struct SessionConfig {
     pub exec: Vec<Vec<String>>,
     #[serde(default)]
     pub exec_always: Vec<Vec<String>>,
-    #[serde(default)]
-    pub lock: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,9 +302,6 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
 
     validate_argv_list("session.exec", &raw.session.exec)?;
     validate_argv_list("session.exec_always", &raw.session.exec_always)?;
-    if let Some(lock) = &raw.session.lock {
-        validate_argv("session.lock", lock)?;
-    }
 
     for (idx, rule) in raw.window_rules.iter().enumerate() {
         if rule.app_id.trim().is_empty() {

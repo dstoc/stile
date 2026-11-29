@@ -15,13 +15,13 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
   - [preview.rs](file:///home/user/stile/src/river/preview.rs): Compositor-positioned single-pixel drop-preview shell surface.
 - [src/ipc.rs](file:///home/user/stile/src/ipc.rs) — Local Unix stream socket (`0700` dir / `0600` socket), `256 KiB` request cap, ordered revisioned `subscribe` streams with `64`-message bounded outbound queue dropping slow subscribers.
 - [src/config.rs](file:///home/user/stile/src/config.rs), [src/command.rs](file:///home/user/stile/src/command.rs), [src/cli.rs](file:///home/user/stile/src/cli.rs) — Strict `version = 1` TOML parser/validator, typed `Command` model shared by TOML bindings and JSON IPC, and `clap` CLI.
-- [src/session.rs](file:///home/user/stile/src/session.rs) — Desktop vs. nested startup/reload hooks, activation environment import, and `zbus` system-bus logind `LidClosed` / `PrepareForSleep` bridge.
+- [src/session.rs](file:///home/user/stile/src/session.rs) — Desktop vs. nested startup/reload hooks and activation environment import.
 
 ## Sequencing & Session Boundaries
 
 - Window management mutations run inside River's manage phase (`on_manage_start` -> `manage_finish`) and surface geometry/stacking/visibility/clipping commit during render (`on_render_start` -> `render_finish`). IPC reads (`get`, `subscribe`) answer immediately outside manage; output configuration runs asynchronously via `zwlr_output_manager_v1` `test` then `apply`.
-- `SessionMode::Nested` skips global D-Bus/systemd environment import, the logind lid bridge, `session.exec`, and `session.exec_always`.
-- When locked (`SessionLocked`), Stile drains armed `cleanup = true` release bindings once, cancels active grabs/repeats, disables normal key/pointer bindings, and restricts IPC to read queries and narrow output-power wake/lid actions.
+- `SessionMode::Nested` skips global D-Bus/systemd environment import, `session.exec`, and `session.exec_always`.
+- When locked (`SessionLocked`), Stile drains armed `cleanup = true` release bindings once, cancels active grabs/repeats, disables normal key/pointer bindings, and restricts IPC to read queries and narrow output-power wake actions.
 
 ## River 0.5.2 Baseline Limitations
 

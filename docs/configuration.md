@@ -34,7 +34,6 @@ Executed asynchronously with direct `execve` semantics (array argv, no implicit 
 
 - `exec` (`Vec<Vec<String>>`): Runs once on initial desktop startup (guarded by `!had_existing_windows` and a per-Wayland-session `exec.ran` marker; never replayed on reload, re-adoption, or `--session nested`).
 - `exec_always` (`Vec<Vec<String>>`): Runs on desktop startup and every successful `reload` (never on failed reload or `--session nested`).
-- `lock` (`Option<Vec<String>>`): Command spawned on logind `LidClosed` events.
 
 ## `[bindings.press]` & `[bindings.release]`
 

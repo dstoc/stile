@@ -17,9 +17,7 @@ use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 use crate::cli::SessionMode;
-use crate::command::{
-    Command, Point, PowerMode, Rect, ResponseEnvelope, SubscribeTopic, ToggleMode,
-};
+use crate::command::{Command, Point, Rect, ResponseEnvelope, SubscribeTopic, ToggleMode};
 use crate::config::{
     PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
 };
@@ -41,7 +39,7 @@ use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpS
 use crate::protocol::viewporter::wp_viewporter::WpViewporter;
 use crate::protocol::wlr_output_management::zwlr_output_manager_v1::ZwlrOutputManagerV1;
 use crate::protocol::wlr_output_power_management::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
-use crate::session::{LidEvent, SessionController};
+use crate::session::SessionController;
 use bindings::{BindingsController, LayerShellController};
 use input_ctl::InputController;
 use output_ctl::OutputController;
@@ -378,16 +376,7 @@ impl RiverApp {
         let loop_handle = event_loop.handle();
         let loop_signal = event_loop.get_signal();
 
-        let mut session = SessionController::new(session_mode, socket_path.clone());
-        let (lid_tx, lid_rx) = calloop::channel::channel::<LidEvent>();
-        session.init_capabilities(&mut caps, lid_tx);
-        loop_handle
-            .insert_source(lid_rx, |evt, _, app| {
-                if let calloop::channel::Event::Msg(ev) = evt {
-                    app.handle_lid_event(ev);
-                }
-            })
-            .map_err(|e| format!("failed to register lid channel source: {e}"))?;
+        let session = SessionController::new(session_mode, socket_path.clone());
 
         loop_handle
             .insert_source(
@@ -593,30 +582,6 @@ impl RiverApp {
             &self.state.config,
             &mut self.children,
         )
-    }
-
-    pub(crate) fn handle_lid_event(&mut self, ev: LidEvent) {
-        match ev {
-            LidEvent::Capability { available, detail } => {
-                self.caps.logind_lid_available = available;
-                self.caps.logind_lid_detail = detail;
-            }
-            LidEvent::Closed => {
-                let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-                self.run_cleanup_bindings(cleanups);
-                if let Some(argv) = self.state.config.raw.session.lock.clone()
-                    && let Err(e) = self.spawn_detached(&argv)
-                {
-                    tracing::warn!("lid lock command failed: {e}");
-                }
-            }
-            LidEvent::Opened => {
-                let globals: Vec<u32> = self.wl_outputs.keys().copied().collect();
-                for g in globals {
-                    let _ = self.output_ctl.set_power(g, PowerMode::On);
-                }
-            }
-        }
     }
 
     pub(crate) fn run_cleanup_bindings(&mut self, cleanups: Vec<ResolvedKeyBinding>) {

@@ -15,8 +15,6 @@ pub struct RuntimeCapabilities {
     pub output_manager_version: u32,
     pub output_power_version: u32,
     pub xwayland_enabled: bool,
-    pub logind_lid_available: bool,
-    pub logind_lid_detail: String,
     pub shortcuts_inhibit_available: bool,
     pub session_mode: String,
 }
@@ -209,8 +207,6 @@ pub fn query_state_json(
             "zwlr_output_manager_v1": caps.output_manager_version,
             "zwlr_output_power_manager_v1": caps.output_power_version,
             "xwayland": caps.xwayland_enabled,
-            "logind_lid": caps.logind_lid_available,
-            "logind_lid_detail": caps.logind_lid_detail,
             "shortcuts_inhibit": caps.shortcuts_inhibit_available,
             "session_mode": caps.session_mode,
         }),

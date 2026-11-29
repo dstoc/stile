@@ -179,7 +179,6 @@ fn desktop_exec_once_and_exec_always_on_valid_reload_only() {
     let (ok, caps) = h.cli(&["get", "capabilities"]);
     assert!(ok);
     assert_eq!(caps["result"]["session_mode"], "desktop");
-    assert_eq!(caps["result"]["logind_lid"], false);
 
     // Invalid reload must NOT run exec_always.
     fs::write(&h.cfg_path, "version = 42\n").unwrap();
@@ -230,10 +229,6 @@ fn nested_skips_hooks() {
     let (ok, caps) = h.cli(&["get", "capabilities"]);
     assert!(ok);
     assert_eq!(caps["result"]["session_mode"], "nested");
-    assert_eq!(
-        caps["result"]["logind_lid_detail"],
-        "disabled in nested session"
-    );
     let (ok_r, _) = h.cli(&["reload"]);
     assert!(ok_r);
     thread::sleep(Duration::from_millis(80));

@@ -1,35 +1,17 @@
-use std::collections::HashMap;
 use std::env;
 use std::fs::OpenOptions;
-use std::future::poll_fn;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-
-use calloop::channel::Sender;
-use futures_core::Stream;
-use zbus::message::Type as MsgType;
-use zbus::{MatchRule, OwnedVariant};
 
 use crate::cli::SessionMode;
 use crate::config::ValidatedConfig;
-use crate::model::query::RuntimeCapabilities;
 use crate::river::spawn_detached_cmd;
-
-#[derive(Debug, Clone)]
-pub enum LidEvent {
-    Closed,
-    Opened,
-    Capability { available: bool, detail: String },
-}
 
 pub struct SessionController {
     mode: SessionMode,
     socket_path: PathBuf,
     activation_imported: bool,
     startup_hooks_ran: bool,
-    lid_reload_tx: Option<mpsc::Sender<()>>,
 }
 
 impl SessionController {
@@ -39,28 +21,7 @@ impl SessionController {
             socket_path,
             activation_imported: false,
             startup_hooks_ran: false,
-            lid_reload_tx: None,
         }
-    }
-
-    pub fn init_capabilities(&mut self, caps: &mut RuntimeCapabilities, lid_tx: Sender<LidEvent>) {
-        if self.mode == SessionMode::Nested {
-            caps.logind_lid_available = false;
-            caps.logind_lid_detail = "disabled in nested session".to_owned();
-            return;
-        }
-        let (reload_tx, reload_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            zbus::block_on(async move {
-                if let Err(detail) = run_lid_worker(&lid_tx, reload_rx).await {
-                    let _ = lid_tx.send(LidEvent::Capability {
-                        available: false,
-                        detail,
-                    });
-                }
-            });
-        });
-        self.lid_reload_tx = Some(reload_tx);
     }
 
     pub fn import_activation_env(&mut self, cfg: &ValidatedConfig, children: &mut Vec<Child>) {
@@ -142,9 +103,6 @@ impl SessionController {
             return;
         }
         self.spawn_list(&cfg.raw.session.exec_always, cfg, children);
-        if let Some(tx) = &self.lid_reload_tx {
-            let _ = tx.send(());
-        }
     }
 
     fn spawn_list(&self, list: &[Vec<String>], cfg: &ValidatedConfig, children: &mut Vec<Child>) {
@@ -154,131 +112,4 @@ impl SessionController {
             }
         }
     }
-}
-
-fn send_lid(tx: &Sender<LidEvent>, closed: bool) {
-    let ev = if closed {
-        LidEvent::Closed
-    } else {
-        LidEvent::Opened
-    };
-    let _ = tx.send(ev);
-}
-
-async fn run_lid_worker(
-    tx: &Sender<LidEvent>,
-    reload_rx: mpsc::Receiver<()>,
-) -> Result<(), String> {
-    let conn = zbus::Connection::system()
-        .await
-        .map_err(|e| format!("system D-Bus unavailable: {e}"))?;
-    let rule = MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .sender("org.freedesktop.login1")
-        .path("/org/freedesktop/login1")
-        .build()
-        .map_err(|e| format!("invalid match rule: {e}"))?;
-    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None)
-        .await
-        .map_err(|e| format!("failed to subscribe to logind signals: {e}"))?;
-
-    if let Ok(ver_val) = read_dbus_prop(
-        &conn,
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-        "Version",
-    )
-    .await
-        && let Ok(ver) = String::try_from(ver_val)
-    {
-        let major: String = ver.chars().take_while(char::is_ascii_digit).collect();
-        if major.parse::<u32>().is_ok_and(|v| v < 256) {
-            return Err(format!(
-                "systemd-logind {major} < 256 lacks LidClosed notifications"
-            ));
-        }
-    }
-
-    let initial = read_lid_closed(&conn).await?;
-    let _ = tx.send(LidEvent::Capability {
-        available: true,
-        detail: "logind LidClosed active".to_owned(),
-    });
-    let (tx_r, conn_r) = (tx.clone(), conn.clone());
-    std::thread::spawn(move || {
-        while reload_rx.recv().is_ok() {
-            if let Ok(c) = zbus::block_on(read_lid_closed(&conn_r)) {
-                send_lid(&tx_r, c);
-            }
-        }
-    });
-    let mut last = Some(initial);
-    if initial {
-        send_lid(tx, true);
-    }
-
-    while let Some(res) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
-        let Ok(msg) = res else { continue };
-        match msg.header().member().map(|m| m.as_str()) {
-            Some("PropertiesChanged") => {
-                if let Ok((iface, chg, _)) =
-                    msg.body()
-                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
-                    && iface == "org.freedesktop.login1.Manager"
-                    && let Some(val) = chg.get("LidClosed")
-                    && let Ok(c) = bool::try_from(val)
-                    && last != Some(c)
-                {
-                    last = Some(c);
-                    send_lid(tx, c);
-                }
-            }
-            Some("PrepareForSleep") => {
-                if let Ok(false) = msg.body().deserialize::<bool>()
-                    && let Ok(c) = read_lid_closed(&conn).await
-                {
-                    last = Some(c);
-                    send_lid(tx, c);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-async fn read_dbus_prop(
-    conn: &zbus::Connection,
-    dest: &str,
-    path: &str,
-    iface: &str,
-    prop: &str,
-) -> Result<OwnedVariant, String> {
-    let reply = conn
-        .call_method(
-            Some(dest),
-            path,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(iface, prop),
-        )
-        .await
-        .map_err(|e| format!("D-Bus {iface}.{prop} failed: {e}"))?;
-    reply
-        .body()
-        .deserialize::<OwnedVariant>()
-        .map_err(|e| format!("invalid {prop} value: {e}"))
-}
-
-async fn read_lid_closed(conn: &zbus::Connection) -> Result<bool, String> {
-    let ov = read_dbus_prop(
-        conn,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-        "LidClosed",
-    )
-    .await?;
-    bool::try_from(ov).map_err(|e| format!("LidClosed not bool: {e}"))
 }
