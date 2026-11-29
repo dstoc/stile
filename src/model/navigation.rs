@@ -49,29 +49,37 @@ impl DesktopState {
         Ok(changed)
     }
 
+    fn pick_workspace_mru(&self, ws_num: u32, floating_filter: Option<bool>) -> Option<WindowId> {
+        let ws = self.workspaces.get(&ws_num)?;
+        let eligible = |w: &WindowId| {
+            self.is_window_eligible_for_focus(w)
+                && floating_filter.is_none_or(|f| self.windows[w].is_floating() == f)
+        };
+        ws.focus_history
+            .iter()
+            .rev()
+            .find(|w| eligible(w))
+            .cloned()
+            .or_else(|| {
+                (floating_filter != Some(false))
+                    .then(|| ws.floats.iter().rev().find(|w| eligible(w)).cloned())
+                    .flatten()
+            })
+            .or_else(|| {
+                (floating_filter != Some(true))
+                    .then(|| {
+                        ws.tree
+                            .leaves()
+                            .into_iter()
+                            .map(|(_, w)| w)
+                            .find(|w| eligible(w))
+                    })
+                    .flatten()
+            })
+    }
+
     pub(crate) fn focus_workspace_mru(&mut self, ws_num: u32) {
-        let candidate = self.workspaces.get(&ws_num).and_then(|ws| {
-            ws.focus_history
-                .iter()
-                .rev()
-                .find(|w| self.is_window_eligible_for_focus(w))
-                .cloned()
-                .or_else(|| {
-                    ws.floats
-                        .iter()
-                        .rev()
-                        .find(|w| self.is_window_eligible_for_focus(w))
-                        .cloned()
-                })
-                .or_else(|| {
-                    ws.tree
-                        .leaves()
-                        .into_iter()
-                        .map(|(_, w)| w)
-                        .find(|w| self.is_window_eligible_for_focus(w))
-                })
-        });
-        if let Some(wid) = candidate {
+        if let Some(wid) = self.pick_workspace_mru(ws_num, None) {
             self.focus_window_direct(&wid);
         } else {
             self.focused_window = None;
@@ -148,31 +156,7 @@ impl DesktopState {
         if want_float == cur_is_float && self.focused_window.is_some() {
             return false;
         }
-        let ws = &self.workspaces[&ws_num];
-        let target = ws
-            .focus_history
-            .iter()
-            .rev()
-            .find(|w| {
-                self.windows[*w].is_floating() == want_float && self.is_window_eligible_for_focus(w)
-            })
-            .cloned()
-            .or_else(|| {
-                if want_float {
-                    ws.floats
-                        .iter()
-                        .rev()
-                        .find(|w| self.is_window_eligible_for_focus(w))
-                        .cloned()
-                } else {
-                    ws.tree
-                        .leaves()
-                        .into_iter()
-                        .map(|(_, w)| w)
-                        .find(|w| self.is_window_eligible_for_focus(w))
-                }
-            });
-        let Some(wid) = target else {
+        let Some(wid) = self.pick_workspace_mru(ws_num, Some(want_float)) else {
             return false;
         };
         self.focus_window_direct(&wid);
@@ -446,26 +430,30 @@ impl DesktopState {
         self.attach_beside_in_ws(dst_ws, target, axis, after, false, sub)?;
 
         if src_ws != dst_ws {
-            for wid in moved_wins {
-                if let Some(rec) = self.windows.get_mut(&wid)
-                    && let Placement::Tiled { node: nid, .. } = rec.placement
-                {
-                    rec.placement = Placement::Tiled {
-                        workspace: dst_ws,
-                        node: nid,
-                    };
-                }
-                if let Some(ws) = self.workspaces.get_mut(&src_ws) {
-                    ws.focus_history.retain(|w| w != &wid);
-                }
-                if let Some(ws) = self.workspaces.get_mut(&dst_ws) {
-                    ws.focus_history.push(wid);
-                }
-            }
+            self.rehome_tiled_windows(moved_wins, src_ws, dst_ws);
             self.repair_focus_after_change();
             self.prune_empty_workspaces();
         }
         Ok(true)
+    }
+
+    fn rehome_tiled_windows(&mut self, moved_wins: Vec<WindowId>, src_ws: u32, dst_ws: u32) {
+        for wid in moved_wins {
+            if let Some(rec) = self.windows.get_mut(&wid)
+                && let Placement::Tiled { node: nid, .. } = rec.placement
+            {
+                rec.placement = Placement::Tiled {
+                    workspace: dst_ws,
+                    node: nid,
+                };
+            }
+            if let Some(ws) = self.workspaces.get_mut(&src_ws) {
+                ws.focus_history.retain(|w| w != &wid);
+            }
+            if let Some(ws) = self.workspaces.get_mut(&dst_ws) {
+                ws.focus_history.push(wid);
+            }
+        }
     }
 
     pub(crate) fn move_tiled_subtree_to_workspace(
@@ -492,22 +480,7 @@ impl DesktopState {
             self.workspaces.get_mut(&dest_ws).unwrap().tree = sub;
         }
 
-        for wid in moved_wins {
-            if let Some(rec) = self.windows.get_mut(&wid)
-                && let Placement::Tiled { node: nid, .. } = rec.placement
-            {
-                rec.placement = Placement::Tiled {
-                    workspace: dest_ws,
-                    node: nid,
-                };
-            }
-            if let Some(ws) = self.workspaces.get_mut(&src_ws) {
-                ws.focus_history.retain(|w| w != &wid);
-            }
-            if let Some(ws) = self.workspaces.get_mut(&dest_ws) {
-                ws.focus_history.push(wid);
-            }
-        }
+        self.rehome_tiled_windows(moved_wins, src_ws, dest_ws);
         Ok(())
     }
 
@@ -535,12 +508,8 @@ impl DesktopState {
             });
 
         let Some(split_id) = target_split else {
-            let next = match op {
-                SplitOp::Horizontal => Axis::Horizontal,
-                SplitOp::Vertical => Axis::Vertical,
-                SplitOp::Toggle => self.next_split_axis.unwrap_or(Axis::Horizontal).toggled(),
-            };
-            self.next_split_axis = Some(next);
+            let cur = self.next_split_axis.unwrap_or(Axis::Horizontal);
+            self.next_split_axis = Some(apply_split_op(op, cur));
             return true;
         };
 
@@ -556,11 +525,7 @@ impl DesktopState {
         else {
             return false;
         };
-        let new_axis = match op {
-            SplitOp::Horizontal => Axis::Horizontal,
-            SplitOp::Vertical => Axis::Vertical,
-            SplitOp::Toggle => axis.toggled(),
-        };
+        let new_axis = apply_split_op(op, *axis);
         if *axis == new_axis {
             return false;
         }
@@ -595,5 +560,13 @@ impl DesktopState {
             .iter()
             .find(|(_, ws)| ws.tree.nodes.contains_key(&nid))
             .map(|(&n, _)| n)
+    }
+}
+
+fn apply_split_op(op: SplitOp, current: Axis) -> Axis {
+    match op {
+        SplitOp::Horizontal => Axis::Horizontal,
+        SplitOp::Vertical => Axis::Vertical,
+        SplitOp::Toggle => current.toggled(),
     }
 }

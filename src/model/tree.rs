@@ -57,13 +57,7 @@ impl SplitTree {
     }
 
     pub fn first_leaf(&self) -> Option<NodeId> {
-        let mut cur = self.root?;
-        loop {
-            match &self.nodes.get(&cur)?.kind {
-                NodeKind::Leaf { .. } => return Some(cur),
-                NodeKind::Split { children, .. } => cur = children.first()?.node,
-            }
-        }
+        self.root.and_then(|r| self.first_leaf_under(r))
     }
 
     pub fn first_leaf_under(&self, start: NodeId) -> Option<NodeId> {
@@ -394,10 +388,10 @@ impl SplitTree {
         delta_px: i32,
         parent_rect: Rect,
     ) -> Result<bool, String> {
-        let Some(parent) = self.nodes.get_mut(&parent_id) else {
+        let Some(parent) = self.nodes.get(&parent_id) else {
             return Err(format!("split node {} not found", parent_id.0));
         };
-        let NodeKind::Split { axis, children } = &mut parent.kind else {
+        let NodeKind::Split { children, .. } = &parent.kind else {
             return Err(format!("node {} is not a split", parent_id.0));
         };
         let idx = children
@@ -412,30 +406,15 @@ impl SplitTree {
         if idx + 1 >= children.len() {
             return Err("specified child has no following sibling divider".into());
         }
-
-        let span = match axis {
-            Axis::Horizontal => parent_rect.width,
-            Axis::Vertical => parent_rect.height,
+        let snap = DividerSnapshot {
+            parent: parent_id,
+            after_child,
+            initial_w1: children[idx].weight,
+            initial_w2: children[idx + 1].weight,
+            initial_sum_w: children.iter().map(|c| c.weight).sum(),
+            parent_rect,
         };
-        if span <= 0 {
-            return Ok(false);
-        }
-
-        let sum_w: f64 = children.iter().map(|c| c.weight).sum();
-        let w1 = children[idx].weight;
-        let w2 = children[idx + 1].weight;
-        let pair_w = w1 + w2;
-        let min_w = (pair_w * 0.02).max(1e-6).min(pair_w * 0.45);
-        let delta_w = (delta_px as f64) * sum_w / (span as f64);
-        let new_w1 = (w1 + delta_w).clamp(min_w, pair_w - min_w);
-        let new_w2 = pair_w - new_w1;
-
-        if (new_w1 - w1).abs() < 1e-12 {
-            return Ok(false);
-        }
-        children[idx].weight = new_w1;
-        children[idx + 1].weight = new_w2;
-        Ok(true)
+        self.set_divider_from_snapshot(&snap, delta_px)
     }
 
     pub fn set_divider_from_snapshot(
@@ -467,6 +446,9 @@ impl SplitTree {
         let delta_w = (delta_px as f64) * snap.initial_sum_w / (span as f64);
         let new_w1 = (snap.initial_w1 + delta_w).clamp(min_w, pair_w - min_w);
         let new_w2 = pair_w - new_w1;
+        if (new_w1 - children[idx].weight).abs() < 1e-12 {
+            return Ok(false);
+        }
         children[idx].weight = new_w1;
         children[idx + 1].weight = new_w2;
         Ok(true)
