@@ -1,3 +1,5 @@
+mod common;
+
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,
     WorkspaceTarget,
@@ -37,7 +39,7 @@ floating = true
         false,
     )
     .unwrap();
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     s
 }
 
@@ -55,7 +57,7 @@ fn selection_vs_focus_and_subtree_move() {
     )
     .unwrap();
     s.add_window("w3".into(), None, None, None);
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 
     // Focus w3 -> parent is vertical split [w2, w3].
     assert_eq!(s.focused_window.as_deref(), Some("w3"));
@@ -80,7 +82,7 @@ fn selection_vs_focus_and_subtree_move() {
         false,
     )
     .unwrap();
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     assert_eq!(s.windows["w1"].workspace(), Some(1));
     assert_eq!(s.windows["w2"].workspace(), Some(5));
     assert_eq!(s.windows["w3"].workspace(), Some(5));
@@ -117,7 +119,7 @@ fn selection_vs_focus_and_subtree_move() {
     .unwrap();
     assert!(s.windows["w3"].is_floating());
     assert!(!s.windows["w2"].is_floating());
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -157,7 +159,7 @@ fn nested_resize_keeps_boundaries_and_reverses_cleanly() {
         assert!((r.1.width - initial_layout[i].1.width).abs() <= 1);
         assert!((r.1.height - initial_layout[i].1.height).abs() <= 1);
     }
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -220,7 +222,7 @@ fn accumulating_stash_across_workspaces_and_stashed_transient() {
     assert!(s.stash.is_empty());
     assert_eq!(s.workspaces[&3].floats, vec!["f1", "d1", "f2"]);
     assert_eq!(s.focused_window.as_deref(), Some("f2"));
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -260,7 +262,7 @@ fn directional_focus_wrapping_and_monitor_swap_warp() {
     );
     let warp_pt = s.take_ready_warp_target().unwrap();
     assert_eq!(warp_pt, Rect::new(1920, 0, 1280, 1024).center());
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -370,7 +372,7 @@ fn fullscreen_transient_dialog_demotes_and_restores() {
     assert_eq!(main3.native_fullscreen_output, Some(1));
     assert!(main3.inform_fullscreen);
     assert_eq!(s.focused_window.as_deref(), Some("main"));
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -389,13 +391,13 @@ fn output_hotplug_park_and_return() {
 
     // Unplug DP-2 -> ws 2 evacuates to DP-1.
     s.remove_output(2);
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     assert_eq!(s.windows["b"].workspace(), Some(2));
     assert_eq!(s.workspaces[&2].assigned_output, Some(1));
 
     // Unplug DP-1 -> 0 outputs remaining, workspaces parked.
     s.remove_output(1);
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     assert!(s.outputs.is_empty());
     assert!(s.workspaces.contains_key(&1));
     assert!(s.workspaces.contains_key(&2));
@@ -413,7 +415,7 @@ fn output_hotplug_park_and_return() {
         Rect::new(1920, 0, 1280, 1024),
         Rect::new(1920, 0, 1280, 1024),
     );
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     assert!(s.windows.contains_key("a"));
     assert!(s.windows.contains_key("b"));
 }
@@ -581,7 +583,7 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                 }
             }
         }
-        s.check_invariants()
+        common::check_invariants(&s)
             .unwrap_or_else(|e| panic!("invariant failed at step {step} (op {op}): {e}"));
         let _ = s.compute_frame_plan();
     }
@@ -659,7 +661,7 @@ fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
     .unwrap();
     assert_eq!(s.focused_window.as_deref(), Some("f2"));
     assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -757,5 +759,5 @@ floating = true
     assert_eq!(s.windows["child_hidden"].workspace(), Some(3));
     assert!(s.pending_warp.is_none());
 
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }

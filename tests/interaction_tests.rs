@@ -1,3 +1,5 @@
+mod common;
+
 use stile::command::{Axis, Command, DropEdge, Point, Rect, WorkspaceTarget};
 use stile::config::ValidatedConfig;
 use stile::interaction::{
@@ -56,7 +58,7 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     }
 
     assert!(finish_grab(&mut s, grab));
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     let layout = s.workspaces[&1]
         .tree
         .compute_layout(Rect::new(0, 0, 1920, 1080));
@@ -67,7 +69,7 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     let mut grab2 = begin_grab(&s, "b", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
     assert!(update_grab(&mut s, &mut grab2, 1240, 500));
     assert!(finish_grab(&mut s, grab2));
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     let layout2 = s.workspaces[&1]
         .tree
         .compute_layout(Rect::new(0, 0, 1920, 1080));
@@ -85,7 +87,7 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
     let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 300 }, None).unwrap();
     assert!(update_grab(&mut s, &mut grab, 1900, 0));
     assert!(finish_grab(&mut s, grab));
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
     assert_eq!(
         s.windows["a"].workspace(),
         Some(s.outputs[&2].visible_workspace)
@@ -99,7 +101,7 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
     assert!(!update_grab(&mut s, &mut grab2, 100, 100));
     cancel_grab(&mut s, grab2);
     assert!(!s.windows.contains_key("c"));
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -152,7 +154,7 @@ fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
             .compute_layout(Rect::new(0, 0, 1920, 1080)),
         initial
     );
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
@@ -206,5 +208,5 @@ fn float_move_and_resize_from_chosen_corner() {
         )
     );
     let _ = finish_grab(&mut s, rgrab);
-    s.check_invariants().unwrap();
+    common::check_invariants(&s).unwrap();
 }

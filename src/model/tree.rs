@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::command::{Axis, Rect};
 
@@ -470,70 +470,6 @@ impl SplitTree {
         children[idx].weight = new_w1;
         children[idx + 1].weight = new_w2;
         Ok(true)
-    }
-
-    pub fn check_invariants(&self) -> Result<BTreeSet<WindowId>, String> {
-        let mut seen_windows = BTreeSet::new();
-        let Some(root) = self.root else {
-            if !self.nodes.is_empty() {
-                return Err("empty root with non-empty nodes map".into());
-            }
-            return Ok(seen_windows);
-        };
-        let mut visited = BTreeSet::new();
-        self.check_node(root, None, &mut visited, &mut seen_windows)?;
-        if visited.len() != self.nodes.len() {
-            return Err("unreachable orphan nodes in SplitTree".into());
-        }
-        Ok(seen_windows)
-    }
-
-    fn check_node(
-        &self,
-        id: NodeId,
-        expected_parent: Option<NodeId>,
-        visited: &mut BTreeSet<NodeId>,
-        seen_windows: &mut BTreeSet<WindowId>,
-    ) -> Result<(), String> {
-        if !visited.insert(id) {
-            return Err(format!("cycle detected at node {}", id.0));
-        }
-        let node = self
-            .nodes
-            .get(&id)
-            .ok_or_else(|| format!("missing node {}", id.0))?;
-        if node.id != id {
-            return Err(format!("node key/id mismatch at {}", id.0));
-        }
-        if node.parent != expected_parent {
-            return Err(format!("parent link mismatch at {}", id.0));
-        }
-        match &node.kind {
-            NodeKind::Leaf { window } => {
-                if !seen_windows.insert(window.clone()) {
-                    return Err(format!("duplicate window '{window}' in tree"));
-                }
-            }
-            NodeKind::Split { children, .. } => {
-                if children.len() < 2 {
-                    return Err(format!(
-                        "split {} has {} children (expected >= 2)",
-                        id.0,
-                        children.len()
-                    ));
-                }
-                for ch in children {
-                    if !ch.weight.is_finite() || ch.weight <= 0.0 {
-                        return Err(format!(
-                            "invalid non-positive/non-finite weight on {}",
-                            id.0
-                        ));
-                    }
-                    self.check_node(ch.node, Some(id), visited, seen_windows)?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 
