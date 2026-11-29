@@ -18,6 +18,7 @@ resize = "Mod+RightButton"
 [cursor]
 theme = "Adwaita"
 size = 24
+warp_on_new_window = true
 
 [touchpad]
 tap = true

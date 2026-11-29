@@ -124,6 +124,8 @@ pub struct CursorConfig {
     pub theme: Option<String>,
     #[serde(default = "default_cursor_size")]
     pub size: u32,
+    #[serde(default)]
+    pub warp_on_new_window: bool,
 }
 
 fn default_cursor_size() -> u32 {
@@ -135,6 +137,7 @@ impl Default for CursorConfig {
         Self {
             theme: None,
             size: default_cursor_size(),
+            warp_on_new_window: false,
         }
     }
 }

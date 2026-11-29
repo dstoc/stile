@@ -661,3 +661,101 @@ fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
     assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
     s.check_invariants().unwrap();
 }
+
+#[test]
+fn warp_on_new_window_schedules_only_when_enabled_and_visible_focused() {
+    // 1. Default config leaves warp_on_new_window disabled.
+    let mut s = setup_two_outputs();
+    assert!(!s.config.raw.cursor.warp_on_new_window);
+    s.add_window("w_default".into(), None, None, None);
+    assert!(s.pending_warp.is_none());
+
+    // 2. Enable cursor.warp_on_new_window via parsed config.
+    let cfg = parse_and_validate(
+        r#"
+version = 1
+[cursor]
+warp_on_new_window = true
+[[window_rules]]
+app_id = "google-chrome"
+floating = true
+"#,
+    )
+    .unwrap();
+    s.config = cfg;
+
+    // Visible tiled window schedules warp to its tiled center.
+    s.add_window("t1".into(), None, None, None);
+    assert_eq!(
+        s.pending_warp.as_ref().map(|w| &w.goal),
+        Some(&WarpGoal::FocusedWindow)
+    );
+    let plan = s.compute_frame_plan();
+    let t1_rect = plan.windows.iter().find(|w| w.window == "t1").unwrap().rect;
+    assert_eq!(s.take_ready_warp_target(), Some(t1_rect.center()));
+
+    // Visible floating window schedules warp to its float rect center.
+    s.add_window("f1".into(), Some("google-chrome".into()), None, None);
+    assert_eq!(
+        s.pending_warp.as_ref().map(|w| &w.goal),
+        Some(&WarpGoal::FocusedWindow)
+    );
+    let f1_rect = s.windows["f1"].float_rect.unwrap();
+    assert_eq!(s.take_ready_warp_target(), Some(f1_rect.center()));
+
+    // Suppressed when locked, exclusive_layer_focus, or grab_active.
+    s.locked = true;
+    s.add_window("t_locked".into(), None, None, None);
+    assert!(s.pending_warp.is_none());
+    s.locked = false;
+
+    s.exclusive_layer_focus = true;
+    s.add_window("t_layer".into(), None, None, None);
+    assert!(s.pending_warp.is_none());
+    s.exclusive_layer_focus = false;
+
+    s.grab_active = true;
+    s.add_window("t_grab".into(), None, None, None);
+    assert!(s.pending_warp.is_none());
+    s.grab_active = false;
+
+    // Transient child of stashed parent is stashed without warping.
+    s.apply_command(
+        &Command::Floats {
+            mode: FloatsOp::Stash,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(s.windows["f1"].is_stashed());
+    s.pending_warp = None;
+    s.add_window("child_stashed".into(), None, None, Some("f1".into()));
+    assert!(s.windows["child_stashed"].is_stashed());
+    assert!(s.pending_warp.is_none());
+
+    // Transient child whose parent lives on an invisible workspace does not warp.
+    s.apply_command(
+        &Command::FocusWindow {
+            window: "t1".into(),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.apply_command(
+        &Command::MoveToWorkspace {
+            target: WorkspaceTarget::Number(3),
+            follow: false,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.pending_warp = None;
+    s.add_window("child_hidden".into(), None, None, Some("t1".into()));
+    assert_eq!(s.windows["child_hidden"].workspace(), Some(3));
+    assert!(s.pending_warp.is_none());
+
+    s.check_invariants().unwrap();
+}

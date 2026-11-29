@@ -100,6 +100,9 @@ impl DesktopState {
         {
             self.exit_unrelated_fullscreen_if_needed(target_ws, &id);
             self.focus_window_direct(&id);
+            if self.config.raw.cursor.warp_on_new_window {
+                self.schedule_focused_window_warp();
+            }
         } else {
             self.workspaces
                 .get_mut(&target_ws)
@@ -372,6 +375,15 @@ impl DesktopState {
             return true;
         }
         false
+    }
+
+    /// Schedule a delayed warp to the currently focused window when eligible.
+    pub fn schedule_focused_window_warp(&mut self) {
+        if !self.locked && !self.grab_active && !self.exclusive_layer_focus {
+            self.pending_warp = Some(PendingWarp {
+                goal: WarpGoal::FocusedWindow,
+            });
+        }
     }
 
     pub fn handle_window_interaction(&mut self, wid: &str) -> bool {

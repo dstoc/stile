@@ -161,6 +161,7 @@ impl RiverApp {
             w.model_id = Some(wid);
             w.registered = true;
         }
+        let mut added_wids = Vec::with_capacity(new_win_objs.len());
         for oid in &new_win_objs {
             let (wid, app_id, title, parent_obj) = {
                 let w = self.windows.get_mut(oid).unwrap();
@@ -172,6 +173,7 @@ impl RiverApp {
                 )
             };
             let parent_wid = parent_obj.and_then(|p| self.windows.get(&p)?.model_id.clone());
+            added_wids.push(wid.clone());
             self.state.add_window(wid, app_id, title, parent_wid);
         }
         let just_adopted = !self.initial_adopted;
@@ -179,9 +181,26 @@ impl RiverApp {
             if !new_win_objs.is_empty() {
                 self.had_existing_windows_on_adopt = true;
             }
+            self.state.pending_warp = None;
             self.initial_adopted = true;
         } else if !new_win_objs.is_empty() && !self.state.exclusive_layer_focus {
             self.layer_shell.clear_non_exclusive_defer();
+        }
+
+        let new_window_warp_candidate = if !just_adopted
+            && self.state.config.raw.cursor.warp_on_new_window
+            && !self.state.grab_active
+            && self.state.pending_warp.is_some()
+        {
+            self.state
+                .focused_window
+                .clone()
+                .filter(|fw| added_wids.iter().any(|w| w == fw))
+        } else {
+            None
+        };
+        if new_window_warp_candidate.is_some() {
+            self.warp_ready_for_manage = false;
         }
 
         let existing_objs: Vec<ObjectId> = self
@@ -214,6 +233,7 @@ impl RiverApp {
         }
 
         let seat_ids: Vec<ObjectId> = self.seats.keys().cloned().collect();
+        let mut any_window_interaction = false;
         for sid in seat_ids {
             let (pos, entered_obj, left, changed, interacted, delta, released) = {
                 let s = self.seats.get_mut(&sid).unwrap();
@@ -240,6 +260,7 @@ impl RiverApp {
             if let Some(iw_obj) = interacted
                 && let Some(iw) = self.windows.get(&iw_obj).and_then(|w| w.model_id.clone())
             {
+                any_window_interaction = true;
                 if !self.state.exclusive_layer_focus {
                     self.layer_shell.clear_non_exclusive_defer();
                 }
@@ -256,6 +277,16 @@ impl RiverApp {
                 self.state.grab_active = false;
                 self.end_active_pointer_ops();
             }
+        }
+
+        // River piggybacks prior within-window pointer motion onto this manage cycle; keep the
+        // new-window warp unless an explicit window interaction also arrived.
+        if let Some(target_wid) = new_window_warp_candidate
+            && !any_window_interaction
+            && self.state.focused_window.as_deref() == Some(target_wid.as_str())
+            && self.state.pending_warp.is_none()
+        {
+            self.state.schedule_focused_window_warp();
         }
 
         if let Some(kind) = self.pending_pointer_press.take()

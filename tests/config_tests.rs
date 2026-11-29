@@ -65,6 +65,7 @@ floating = true
 
     let cfg = parse_and_validate(toml).expect("valid config should pass");
     assert_eq!(cfg.mod_mask, MOD_MOD4);
+    assert!(!cfg.raw.cursor.warp_on_new_window);
     assert_eq!(cfg.move_binding.button, BTN_LEFT);
     assert_eq!(cfg.resize_binding.button, BTN_RIGHT);
     assert!(cfg.compiled_keymap.is_some());
@@ -146,4 +147,10 @@ fn ipc_request_envelope_rejects_unknown_fields() {
 
     let bad = r#"{"version":1,"id":7,"command":{"op":"focus","direction":"left"},"extra":1}"#;
     assert!(serde_json::from_str::<RequestEnvelope>(bad).is_err());
+}
+
+#[test]
+fn parses_cursor_warp_on_new_window_option() {
+    let cfg = parse_and_validate("version = 1\n[cursor]\nwarp_on_new_window = true\n").unwrap();
+    assert!(cfg.raw.cursor.warp_on_new_window);
 }
