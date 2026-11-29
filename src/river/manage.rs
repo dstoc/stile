@@ -41,7 +41,7 @@ impl RiverApp {
                     if self
                         .active_grab
                         .as_ref()
-                        .is_some_and(|g| g.target_window() == wid)
+                        .is_some_and(|(_, g)| g.target_window() == wid)
                     {
                         self.cancel_active_grab();
                     }
@@ -82,12 +82,8 @@ impl RiverApp {
             self.run_cleanup_bindings(cleanups);
             self.input_ctl.cursor_applied.remove(&sid);
             if let Some(mut seat) = self.seats.remove(&sid) {
-                if seat.op_active {
-                    if let Some(grab) = self.active_grab.take() {
-                        cancel_grab(&mut self.state, grab);
-                        self.state.grab_active = false;
-                    }
-                    seat.op_active = false;
+                if self.active_grab.as_ref().is_some_and(|(s, _)| s == &sid) {
+                    self.cancel_active_grab();
                 }
                 if let Some(pb) = seat.move_binding.take() {
                     pb.destroy();
@@ -267,15 +263,24 @@ impl RiverApp {
                 self.state.handle_window_interaction(&iw);
             }
             if let Some((dx, dy)) = delta
-                && let Some(grab) = &mut self.active_grab
+                && let Some((gsid, grab)) = &mut self.active_grab
+                && gsid == &sid
                 && !update_grab(&mut self.state, grab, dx, dy)
             {
                 self.cancel_active_grab();
             }
-            if released && let Some(grab) = self.active_grab.take() {
+            if released
+                && self
+                    .active_grab
+                    .as_ref()
+                    .is_some_and(|(gsid, _)| gsid == &sid)
+                && let Some((gsid, grab)) = self.active_grab.take()
+            {
                 finish_grab(&mut self.state, grab);
                 self.state.grab_active = false;
-                self.end_active_pointer_ops();
+                if let Some(seat) = self.seats.get(&gsid) {
+                    seat.proxy.op_end();
+                }
             }
         }
 
@@ -536,7 +541,10 @@ impl RiverApp {
             }
         }
 
-        let preview_rect = self.active_grab.as_ref().and_then(|g| g.preview_rect());
+        let preview_rect = self
+            .active_grab
+            .as_ref()
+            .and_then(|(_, g)| g.preview_rect());
         if let Some(pv) = &mut self.preview {
             pv.sync_in_render(preview_rect);
         }
@@ -668,11 +676,13 @@ impl RiverApp {
     }
 
     fn cancel_active_grab(&mut self) {
-        if let Some(grab) = self.active_grab.take() {
+        if let Some((sid, grab)) = self.active_grab.take() {
             cancel_grab(&mut self.state, grab);
+            if let Some(seat) = self.seats.get(&sid) {
+                seat.proxy.op_end();
+            }
         }
         self.state.grab_active = false;
-        self.end_active_pointer_ops();
     }
 
     fn binding_slot_mut(
@@ -858,19 +868,9 @@ impl RiverApp {
         if let Some(grab) = begin_grab(&self.state, wid, kind, ptr, edges) {
             self.state.handle_window_interaction(wid);
             self.state.grab_active = true;
-            self.active_grab = Some(grab);
-            if let Some(seat) = self.seats.get_mut(&seat_obj) {
+            self.active_grab = Some((seat_obj.clone(), grab));
+            if let Some(seat) = self.seats.get(&seat_obj) {
                 seat.proxy.op_start_pointer();
-                seat.op_active = true;
-            }
-        }
-    }
-
-    fn end_active_pointer_ops(&mut self) {
-        for seat in self.seats.values_mut() {
-            if seat.op_active {
-                seat.proxy.op_end();
-                seat.op_active = false;
             }
         }
     }
