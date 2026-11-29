@@ -18,8 +18,14 @@ pub struct CapturedDivider {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DropTarget {
-    Node { target_node: NodeId, edge: DropEdge },
-    EmptyOutput { output_id: OutputId },
+    Node {
+        target_ws: u32,
+        target_node: NodeId,
+        edge: DropEdge,
+    },
+    EmptyOutput {
+        output_id: OutputId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -332,8 +338,12 @@ pub fn finish_grab(state: &mut DesktopState, grab: ActiveGrab) -> bool {
                 return false;
             }
             match dt {
-                DropTarget::Node { target_node, edge } => state
-                    .place_node_beside(source_node, target_node, edge)
+                DropTarget::Node {
+                    target_ws,
+                    target_node,
+                    edge,
+                } => state
+                    .place_leaf_beside(src_ws, source_node, target_ws, target_node, edge)
                     .unwrap_or(false),
                 DropTarget::EmptyOutput { output_id } => {
                     let Some(out) = state.outputs.get(&output_id) else {
@@ -341,7 +351,7 @@ pub fn finish_grab(state: &mut DesktopState, grab: ActiveGrab) -> bool {
                     };
                     let dest_ws = out.visible_workspace;
                     if state
-                        .move_tiled_subtree_to_workspace(src_ws, source_node, dest_ws)
+                        .move_tiled_leaf_to_workspace(src_ws, source_node, dest_ws)
                         .is_ok()
                     {
                         state.focused_output = Some(output_id);
@@ -393,7 +403,8 @@ fn compute_drop_target(
     else {
         return (None, None);
     };
-    let Some(ws) = state.workspaces.get(&out.visible_workspace) else {
+    let target_ws = out.visible_workspace;
+    let Some(ws) = state.workspaces.get(&target_ws) else {
         return (None, None);
     };
     if ws.tree.is_empty() {
@@ -416,6 +427,7 @@ fn compute_drop_target(
             let preview = edge_preview_rect(r, edge);
             return (
                 Some(DropTarget::Node {
+                    target_ws,
                     target_node: nid,
                     edge,
                 }),

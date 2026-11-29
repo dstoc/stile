@@ -20,14 +20,14 @@ Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYL
 
 - **Queries (`stile get <what>`)**: `state`, `windows`, `workspaces`, `outputs`, `tree`, `focused`, `floats`, `config`, `capabilities`.
 - **Window & Tree**:
-  - `stile focus left|right|up|down|parent|child|layer <tiled|floating|other>` or `stile focus --window <id>`
+  - `stile focus left|right|up|down|layer <tiled|floating|other>` or `stile focus --window <id>`
   - `stile move left|right|up|down`
-  - `stile split horizontal|vertical|toggle`, `stile split next <horizontal|vertical>`, `stile split resize --node <id> --after <id> --delta <i32>`
+  - `stile split horizontal|vertical|toggle`, `stile split next <horizontal|vertical>`
   - `stile floating [toggle|on|off] [--window <id>]`
   - `stile fullscreen [toggle|on|off] [--window <id>]`
   - `stile close [--window <id>]`
   - `stile window geometry --window <id> --json <json|->`
-  - `stile place --json <json|->` (`{"node":u64,"target":u64,"edge":"center|left|right|top|bottom"}`)
+  - `stile tree set [--workspace <num>] --json <json|->` (atomic replacement matching `stile get tree` schema using leaf `window` IDs and optional positive finite `weight`s; requires exact set of tiled windows on the target workspace)
 - **Workspaces & Floats**:
   - `stile workspace <num|next-on-output|prev-on-output>`
   - `stile workspace move-to-output [OUTPUT] [--direction left|right|up|down]`

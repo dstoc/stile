@@ -47,7 +47,7 @@ exec_always = [
 "Mod+j" = { command = { op = "focus", direction = "down" }, repeat = true }
 "Mod+k" = { command = { op = "focus", direction = "up" }, repeat = true }
 
-# Directional container/window movement
+# Directional window movement
 "Mod+Shift+Left" = { command = { op = "move", direction = "left" }, repeat = true }
 "Mod+Shift+Down" = { command = { op = "move", direction = "down" }, repeat = true }
 "Mod+Shift+Up" = { command = { op = "move", direction = "up" }, repeat = true }
@@ -57,9 +57,7 @@ exec_always = [
 "Mod+Shift+k" = { command = { op = "move", direction = "up" }, repeat = true }
 "Mod+Shift+l" = { command = { op = "move", direction = "right" }, repeat = true }
 
-# Container selection, splits, floating, fullscreen, stash, close
-"Mod+a" = { command = { op = "focus_parent" } }
-"Mod+z" = { command = { op = "focus_child" } }
+# Splits, floating, fullscreen, stash, close
 "Mod+s" = { command = { op = "split", axis = "toggle" } }
 "Mod+b" = { command = { op = "split_next", axis = "horizontal" } }
 "Mod+v" = { command = { op = "split_next", axis = "vertical" } }
@@ -82,7 +80,7 @@ exec_always = [
 "Mod+9" = { command = { op = "workspace", target = 9 } }
 "Mod+0" = { command = { op = "workspace", target = 10 } }
 
-# Move window/subtree to workspace 1-10
+# Move window to workspace 1-10
 "Mod+Shift+1" = { command = { op = "move_to_workspace", target = 1 } }
 "Mod+Shift+2" = { command = { op = "move_to_workspace", target = 2 } }
 "Mod+Shift+3" = { command = { op = "move_to_workspace", target = 3 } }

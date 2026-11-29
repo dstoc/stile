@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::command::{Axis, OutputTransform, QueryKind};
-use crate::model::tree::{NodeId, NodeKind, SplitTree};
+use crate::command::{OutputTransform, QueryKind};
 use crate::model::{DesktopState, Placement, WindowRecord};
 
 #[derive(Debug, Clone, Default)]
@@ -58,7 +57,6 @@ pub fn query_state_json(
             "focused_output": state.focused_output.and_then(|id| state.outputs.get(&id)).map(|o| &o.name),
             "focused_workspace": state.focused_workspace_num(),
             "focused_window": state.focused_window,
-            "selected_node": state.selected_node.map(|n| n.0),
             "next_split_axis": state.next_split_axis,
             "window_count": state.windows.len(),
             "stash_count": state.stash.len(),
@@ -148,13 +146,12 @@ pub fn query_state_json(
                     json!({
                         "workspace": ws.number,
                         "output": ws.assigned_output.and_then(|oid| state.outputs.get(&oid)).map(|o| &o.name),
-                        "root": ws.tree.root.map(|r| tree_node_json(&ws.tree, r)),
+                        "root": ws.tree.to_spec(),
                         "floats": ws.floats,
                     })
                 })
                 .collect();
             json!({
-                "selected_node": state.selected_node.map(|n| n.0),
                 "focused_window": state.focused_window,
                 "workspaces": ws_trees,
             })
@@ -168,7 +165,6 @@ pub fn query_state_json(
                 "output": state.focused_output.and_then(|id| state.outputs.get(&id)).map(|o| &o.name),
                 "workspace": state.focused_workspace_num(),
                 "window": fwin.map(|w| window_json(w, allocs.get(&w.id).copied(), state)),
-                "selected_node": state.selected_node.map(|n| n.0),
             })
         }
         QueryKind::Floats => {
@@ -218,10 +214,10 @@ fn window_json(
     pres: Option<&crate::model::DesiredWindowPresentation>,
     state: &DesktopState,
 ) -> Value {
-    let (placement_kind, node_id) = match w.placement {
-        Placement::Tiled { node, .. } => ("tiled", Some(node.0)),
-        Placement::Floating { .. } => ("floating", None),
-        Placement::Stashed => ("stashed", None),
+    let placement_kind = match w.placement {
+        Placement::Tiled { .. } => "tiled",
+        Placement::Floating { .. } => "floating",
+        Placement::Stashed => "stashed",
     };
     json!({
         "id": w.id,
@@ -230,9 +226,7 @@ fn window_json(
         "parent": w.parent,
         "workspace": w.workspace(),
         "placement": placement_kind,
-        "node": node_id,
         "focused": state.focused_window.as_ref() == Some(&w.id),
-        "selected": node_id.is_some_and(|nid| state.selected_node == Some(NodeId(nid))),
         "visible": pres.is_some_and(|p| p.visible),
         "requested_rect": pres.map(|p| p.rect),
         "observed_dimensions": w.observed_dimensions.map(|(width, height)| json!({ "width": width, "height": height })),
@@ -240,26 +234,4 @@ fn window_json(
         "fullscreen": w.desired_fullscreen,
         "native_fullscreen": pres.is_some_and(|p| p.native_fullscreen_output.is_some()),
     })
-}
-
-fn tree_node_json(tree: &SplitTree, id: NodeId) -> Value {
-    let Some(node) = tree.nodes.get(&id) else {
-        return Value::Null;
-    };
-    match &node.kind {
-        NodeKind::Leaf { window } => json!({
-            "id": id.0,
-            "type": "leaf",
-            "window": window,
-        }),
-        NodeKind::Split { axis, children } => json!({
-            "id": id.0,
-            "type": "split",
-            "axis": match axis { Axis::Horizontal => "horizontal", Axis::Vertical => "vertical" },
-            "children": children.iter().map(|ch| json!({
-                "weight": ch.weight,
-                "node": tree_node_json(tree, ch.node),
-            })).collect::<Vec<_>>(),
-        }),
-    }
 }

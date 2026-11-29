@@ -129,7 +129,6 @@ impl DesktopState {
                 }
             }
             self.focused_window = None;
-            self.selected_node = None;
         }
 
         self.repair_focus_after_change();
@@ -246,7 +245,7 @@ impl DesktopState {
         Ok(true)
     }
 
-    pub fn move_selected_to_workspace(
+    pub fn move_focused_to_workspace(
         &mut self,
         target: WorkspaceTarget,
         follow: bool,
@@ -276,14 +275,8 @@ impl DesktopState {
         };
 
         match self.windows[&fwin].placement {
-            Placement::Tiled { .. } => {
-                let sel = self.selected_node.unwrap_or_else(|| {
-                    let Placement::Tiled { node, .. } = self.windows[&fwin].placement else {
-                        unreachable!()
-                    };
-                    node
-                });
-                self.move_tiled_subtree_to_workspace(src_ws, sel, dest_num)?;
+            Placement::Tiled { node, .. } => {
+                self.move_tiled_leaf_to_workspace(src_ws, node, dest_num)?;
             }
             Placement::Floating { .. } => {
                 self.move_floating_family_to_workspace(&fwin, src_ws, dest_num, dest_oid)?;

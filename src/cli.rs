@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::command::{
-    Axis, Command, Direction, DropEdge, FloatsOp, LayerTarget, PowerMode, QueryKind, SplitOp,
-    SubscribeTopic, ToggleMode, WarpTarget,
+    Axis, Command, Direction, FloatsOp, LayerTarget, PowerMode, QueryKind, SplitOp, SubscribeTopic,
+    ToggleMode, TreeNodeSpec, WarpTarget,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -56,11 +56,11 @@ pub enum RootSubcommand {
     },
     /// Query current window manager state as JSON.
     Get { what: QueryKind },
-    /// Focus a direction, layer, parent, child, or explicit window ID.
+    /// Focus a direction, layer, or explicit window ID.
     Focus(FocusArgs),
-    /// Move the selected tiled subtree or focused floating window in a direction.
+    /// Move the focused window in a direction.
     Move { direction: Direction },
-    /// Manage split orientation or resize split dividers.
+    /// Manage split orientation.
     Split(SplitArgs),
     /// Control floating state.
     Floating {
@@ -83,7 +83,7 @@ pub enum RootSubcommand {
     },
     /// Switch workspaces or move the current workspace to another output.
     Workspace(WorkspaceArgs),
-    /// Move the selected container or floating window to a workspace.
+    /// Move the focused window to a workspace.
     MoveToWorkspace {
         target: String,
         #[arg(long)]
@@ -114,10 +114,10 @@ pub enum RootSubcommand {
         #[command(subcommand)]
         cmd: WindowSubcommand,
     },
-    /// Place a node beside a target node.
-    Place {
-        #[arg(long)]
-        json: String,
+    /// Replace a workspace's tiled layout tree atomically from JSON.
+    Tree {
+        #[command(subcommand)]
+        cmd: TreeSubcommand,
     },
     /// Execute a raw JSON command object.
     Request {
@@ -154,12 +154,6 @@ pub struct FocusArgs {
 pub struct SplitArgs {
     pub action: String,
     pub axis: Option<Axis>,
-    #[arg(long)]
-    pub node: Option<u64>,
-    #[arg(long)]
-    pub after: Option<u64>,
-    #[arg(long, allow_hyphen_values = true)]
-    pub delta: Option<i32>,
 }
 
 #[derive(Debug, Args)]
@@ -230,12 +224,14 @@ pub enum ConfigSubcommand {
     },
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlaceInput {
-    node: u64,
-    target: u64,
-    edge: DropEdge,
+#[derive(Debug, Subcommand)]
+pub enum TreeSubcommand {
+    Set {
+        #[arg(long)]
+        workspace: Option<u32>,
+        #[arg(long)]
+        json: String,
+    },
 }
 
 fn parse_json_arg<T: serde::de::DeserializeOwned>(arg: &str, label: &str) -> Result<T, String> {
@@ -259,8 +255,6 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 Command::FocusWindow { window }
             } else {
                 match args.target.as_deref() {
-                    Some("parent") => Command::FocusParent {},
-                    Some("child") => Command::FocusChild {},
                     Some("layer") => Command::FocusLayer {
                         layer: args
                             .extra
@@ -282,11 +276,6 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 axis: args
                     .axis
                     .ok_or("split next requires horizontal or vertical")?,
-            },
-            "resize" => Command::SplitResize {
-                node: args.node.ok_or("split resize requires --node")?,
-                after: args.after.ok_or("split resize requires --after")?,
-                delta: args.delta.ok_or("split resize requires --delta")?,
             },
             other => Command::Split {
                 axis: SplitOp::from_str(other, false)
@@ -342,13 +331,11 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             window,
             rect: parse_json_arg(&json, "rect")?,
         },
-        RootSubcommand::Place { json } => {
-            let p: PlaceInput = parse_json_arg(&json, "place")?;
-            Command::Place {
-                node: p.node,
-                target: p.target,
-                edge: p.edge,
-            }
+        RootSubcommand::Tree {
+            cmd: TreeSubcommand::Set { workspace, json },
+        } => {
+            let root: TreeNodeSpec = parse_json_arg(&json, "tree")?;
+            Command::TreeSet { workspace, root }
         }
         RootSubcommand::Request { json } => parse_json_arg(&json, "command")?,
         RootSubcommand::Subscribe { topics } => Command::Subscribe { topics },

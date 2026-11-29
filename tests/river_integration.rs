@@ -642,37 +642,31 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
     assert_eq!(w2["visible"], true);
     let r1_before = w1["requested_rect"]["width"].as_i64().unwrap();
 
-    // Navigation & container selection
+    // Navigation & split toggle
     env.cli(&["focus", "left"]);
     assert!(env.win_by_title("term-1")["focused"].as_bool().unwrap());
     env.cli(&["focus", "left"]); // wraps to term-2
     assert!(env.win_by_title("term-2")["focused"].as_bool().unwrap());
     env.cli(&["split", "toggle"]);
-    env.cli(&["focus", "parent"]);
-    assert!(env.cli(&["get", "state"])["result"]["selected_node"].is_u64());
-    env.cli(&["focus", "child"]);
-    env.cli(&["split", "toggle"]); // return to horizontal split so widths resize
-
-    // Divider resize + move
-    let tree = env.cli(&["get", "tree"])["result"].clone();
-    let split_id = tree["workspaces"][0]["root"]["id"].as_u64().unwrap();
-    let n1 = w1["node"].as_u64().unwrap();
-    env.cli(&[
-        "split",
-        "resize",
-        "--node",
-        &split_id.to_string(),
-        "--after",
-        &n1.to_string(),
-        "--delta",
-        "50",
-    ]);
     assert!(
         env.win_by_title("term-1")["requested_rect"]["width"]
             .as_i64()
             .unwrap()
             > r1_before
     );
+    env.cli(&["split", "toggle"]); // return to horizontal split
+
+    // Public JSON exposes window IDs without internal NodeId / selected_node fields
+    assert!(
+        env.cli(&["get", "state"])["result"]
+            .get("selected_node")
+            .is_none()
+    );
+    let tree = env.cli(&["get", "tree"])["result"].clone();
+    assert!(tree.get("selected_node").is_none());
+    assert!(tree["workspaces"][0]["root"].get("id").is_none());
+    assert!(w1.get("node").is_none() && w1.get("selected").is_none());
+
     env.cli(&["move", "left"]);
 
     // Oversized refusing window stays bounded within usable area without stalling
@@ -683,9 +677,50 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
     env.wait_windows_count(3);
     let ow = env.win_by_title("oversized");
     assert!(ow["requested_rect"]["width"].as_i64().unwrap() <= 1280);
-    let n3 = ow["node"].as_u64().unwrap();
-    let place_json = serde_json::json!({"node": n3, "target": n1, "edge": "bottom"}).to_string();
-    env.cli(&["place", "--json", &place_json]);
+
+    // Declarative atomic tree rearrangement via `stile tree set`
+    let id1 = w1["id"].as_str().unwrap().to_owned();
+    let id2 = w2["id"].as_str().unwrap().to_owned();
+    let id3 = ow["id"].as_str().unwrap().to_owned();
+    let bad_tree = serde_json::json!({
+        "axis": "horizontal",
+        "children": [{ "window": &id1 }, { "window": &id2 }],
+    })
+    .to_string();
+    let (bad_ok, bad_resp) = env.cli_raw(&["tree", "set", "--workspace", "1", "--json", &bad_tree]);
+    assert!(!bad_ok && bad_resp["ok"] == false);
+    assert_eq!(
+        env.win_by_title("oversized")["requested_rect"],
+        ow["requested_rect"]
+    );
+
+    let new_tree = serde_json::json!({
+        "axis": "horizontal",
+        "children": [
+            { "window": &id1, "weight": 3.0 },
+            { "axis": "vertical", "weight": 1.0, "children": [
+                { "window": &id3 },
+                { "window": &id2 }
+            ]}
+        ]
+    })
+    .to_string();
+    let set_resp = env.cli(&["tree", "set", "--workspace", "1", "--json", &new_tree]);
+    assert_eq!(set_resp["result"]["changed"], true);
+    assert_eq!(
+        env.win_by_title("term-1")["requested_rect"]["width"]
+            .as_i64()
+            .unwrap(),
+        960
+    );
+    assert!(
+        env.win_by_title("oversized")["requested_rect"]["y"]
+            .as_i64()
+            .unwrap()
+            < env.win_by_title("term-2")["requested_rect"]["y"]
+                .as_i64()
+                .unwrap()
+    );
 
     // google-chrome window rule -> starts floating
     env.client

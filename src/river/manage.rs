@@ -880,8 +880,6 @@ fn cmd_clears_layer_defer(cmd: &Command) -> bool {
         cmd,
         Command::Focus { .. }
             | Command::FocusWindow { .. }
-            | Command::FocusParent {}
-            | Command::FocusChild {}
             | Command::FocusLayer { .. }
             | Command::Move { .. }
             | Command::Workspace { .. }

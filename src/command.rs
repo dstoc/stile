@@ -146,8 +146,7 @@ pub enum WarpTarget {
     Focused,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropEdge {
     Center,
     Left,
@@ -324,6 +323,30 @@ pub struct OutputConfigPatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TreeNodeSpec {
+    Leaf {
+        window: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<f64>,
+    },
+    Split {
+        axis: Axis,
+        children: Vec<TreeNodeSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<f64>,
+    },
+}
+
+impl TreeNodeSpec {
+    pub fn weight(&self) -> Option<f64> {
+        match self {
+            Self::Leaf { weight, .. } | Self::Split { weight, .. } => *weight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Get {
@@ -335,8 +358,6 @@ pub enum Command {
     FocusWindow {
         window: String,
     },
-    FocusParent {},
-    FocusChild {},
     FocusLayer {
         layer: LayerTarget,
     },
@@ -348,11 +369,6 @@ pub enum Command {
     },
     SplitNext {
         axis: Axis,
-    },
-    SplitResize {
-        node: u64,
-        after: u64,
-        delta: i32,
     },
     Floating {
         #[serde(default)]
@@ -414,10 +430,10 @@ pub enum Command {
         window: String,
         rect: Rect,
     },
-    Place {
-        node: u64,
-        target: u64,
-        edge: DropEdge,
+    TreeSet {
+        #[serde(default)]
+        workspace: Option<u32>,
+        root: TreeNodeSpec,
     },
     BindingsPassthrough {
         #[serde(default)]

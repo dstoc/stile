@@ -1,4 +1,6 @@
-use stile::command::{Command, IPC_PROTOCOL_VERSION, RequestEnvelope, WorkspaceTarget};
+use stile::command::{
+    Axis, Command, IPC_PROTOCOL_VERSION, RequestEnvelope, TreeNodeSpec, WorkspaceTarget,
+};
 use stile::config::{BTN_LEFT, BTN_RIGHT, MOD_MOD4, MOD_SHIFT, parse_and_validate};
 
 #[test]
@@ -38,7 +40,6 @@ exec_always = [
 [bindings.press]
 "Mod+h" = { command = { op = "focus", direction = "left" }, repeat = true }
 "Mod+Shift+h" = { command = { op = "move", direction = "left" }, repeat = true }
-"Mod+a" = { command = { op = "focus_parent" } }
 "Mod+s" = { command = { op = "split", axis = "toggle" } }
 "Mod+Shift+Space" = { command = { op = "floating", mode = "toggle" } }
 "Mod+Space" = { command = { op = "focus_layer", layer = "other" } }
@@ -98,7 +99,7 @@ fn rejects_unknown_fields_and_invalid_version() {
     assert!(parse_and_validate("version = 1\nunknown_field = true\n").is_err());
     assert!(
         parse_and_validate(
-            "version = 1\n[bindings.press]\n\"Mod+x\" = { command = { op = \"focus_parent\", bogus = 1 } }\n"
+            "version = 1\n[bindings.press]\n\"Mod+x\" = { command = { op = \"split\", bogus = 1 } }\n"
         )
         .is_err()
     );
@@ -109,15 +110,15 @@ fn rejects_duplicate_normalized_chords_and_bad_keysyms() {
     let dup = r#"
 version = 1
 [bindings.press]
-"Mod+Shift+h" = { command = { op = "focus_parent" } }
-"Shift+Super+h" = { command = { op = "focus_child" } }
+"Mod+Shift+h" = { command = { op = "split", axis = "toggle" } }
+"Shift+Super+h" = { command = { op = "focus", direction = "left" } }
 "#;
     assert!(parse_and_validate(dup).is_err());
 
     let bad_sym = r#"
 version = 1
 [bindings.press]
-"Mod+DefinitelyNotAKeysym" = { command = { op = "focus_parent" } }
+"Mod+DefinitelyNotAKeysym" = { command = { op = "split", axis = "toggle" } }
 "#;
     assert!(parse_and_validate(bad_sym).is_err());
 }
@@ -153,4 +154,47 @@ fn ipc_request_envelope_rejects_unknown_fields() {
 fn parses_cursor_warp_on_new_window_option() {
     let cfg = parse_and_validate("version = 1\n[cursor]\nwarp_on_new_window = true\n").unwrap();
     assert!(cfg.raw.cursor.warp_on_new_window);
+}
+
+#[test]
+fn tree_set_deserializes_weights_and_rejects_unknown_or_mixed_fields() {
+    let good = r#"{"version":1,"id":8,"command":{"op":"tree_set","workspace":2,"root":{"axis":"horizontal","children":[{"window":"w1","weight":2},{"axis":"vertical","weight":0.5,"children":[{"window":"w2"},{"window":"w3"}]}]}}}"#;
+    let req: RequestEnvelope = serde_json::from_str(good).unwrap();
+    assert_eq!(
+        req.command,
+        Command::TreeSet {
+            workspace: Some(2),
+            root: TreeNodeSpec::Split {
+                axis: Axis::Horizontal,
+                children: vec![
+                    TreeNodeSpec::Leaf {
+                        window: "w1".into(),
+                        weight: Some(2.0),
+                    },
+                    TreeNodeSpec::Split {
+                        axis: Axis::Vertical,
+                        children: vec![
+                            TreeNodeSpec::Leaf {
+                                window: "w2".into(),
+                                weight: None,
+                            },
+                            TreeNodeSpec::Leaf {
+                                window: "w3".into(),
+                                weight: None,
+                            },
+                        ],
+                        weight: Some(0.5),
+                    },
+                ],
+                weight: None,
+            },
+        }
+    );
+
+    let unknown_field =
+        r#"{"version":1,"id":9,"command":{"op":"tree_set","root":{"window":"w1","bogus":1}}}"#;
+    assert!(serde_json::from_str::<RequestEnvelope>(unknown_field).is_err());
+
+    let mixed_leaf_and_split = r#"{"version":1,"id":10,"command":{"op":"tree_set","root":{"window":"w1","axis":"horizontal","children":[]}}}"#;
+    assert!(serde_json::from_str::<RequestEnvelope>(mixed_leaf_and_split).is_err());
 }

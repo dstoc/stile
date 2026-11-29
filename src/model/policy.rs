@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use crate::command::{Axis, Command, Point, Rect, ToggleMode, WarpTarget};
-use crate::model::tree::{NodeId, NodeKind, SplitTree, WindowId};
+use crate::model::tree::{NodeId, NodeKind, WindowId};
 use crate::model::workspaces::centered_float_rect;
 use crate::model::{
     DesiredFramePlan, DesiredWindowPresentation, DesktopState, OutputId, PendingWarp, Placement,
@@ -168,11 +168,10 @@ impl DesktopState {
             Placement::Tiled { workspace, node } => {
                 if let Some(ws) = self.workspaces.get_mut(&workspace) {
                     ws.focus_history.retain(|w| w != id);
-                    if let Ok((_, fallback)) = ws.tree.detach_subtree(node)
+                    if ws.tree.remove_leaf(node).is_ok()
                         && self.focused_window.as_deref() == Some(id)
                     {
                         self.focused_window = None;
-                        self.selected_node = fallback;
                     }
                 }
             }
@@ -187,7 +186,6 @@ impl DesktopState {
 
         if self.focused_window.as_deref() == Some(id) {
             self.focused_window = None;
-            self.selected_node = None;
         }
         if let Some(pw) = &self.pending_warp
             && pw.goal == WarpGoal::FocusedWindow
@@ -219,17 +217,12 @@ impl DesktopState {
         let mut changed = match cmd {
             Command::Focus { direction } => self.focus_direction(*direction),
             Command::FocusWindow { window } => self.focus_window_by_id(window)?,
-            Command::FocusParent {} => self.focus_parent(),
-            Command::FocusChild {} => self.focus_child(),
             Command::FocusLayer { layer } => self.focus_layer(*layer),
             Command::Move { direction } => self.move_direction(*direction)?,
             Command::Split { axis } => self.split_op(*axis),
             Command::SplitNext { axis } => {
                 self.next_split_axis = Some(*axis);
                 true
-            }
-            Command::SplitResize { node, after, delta } => {
-                self.resize_split_node(NodeId(*node), NodeId(*after), *delta)?
             }
             Command::Floating { mode, window } => {
                 let target = window
@@ -247,7 +240,7 @@ impl DesktopState {
             }
             Command::Workspace { target } => self.switch_workspace(*target)?,
             Command::MoveToWorkspace { target, follow } => {
-                self.move_selected_to_workspace(*target, *follow)?
+                self.move_focused_to_workspace(*target, *follow)?
             }
             Command::WorkspaceMoveToOutput { output, direction } => {
                 self.move_workspace_to_output(output.as_deref(), *direction)?
@@ -272,9 +265,7 @@ impl DesktopState {
                 });
             }
             Command::WindowGeometry { window, rect } => self.set_window_geometry(window, *rect)?,
-            Command::Place { node, target, edge } => {
-                self.place_node_beside(NodeId(*node), NodeId(*target), *edge)?
-            }
+            Command::TreeSet { workspace, root } => self.set_workspace_tree(*workspace, root)?,
             Command::BindingsPassthrough { mode } => {
                 let next = match mode {
                     ToggleMode::Toggle => !self.passthrough,
@@ -722,21 +713,19 @@ impl DesktopState {
         let axis = forced_axis.or(parent_axis).unwrap_or(Axis::Horizontal);
         let force_new = forced_axis.is_some();
 
-        let mut sub = SplitTree::default();
-        sub.insert_root_leaf(nid, wid);
-        self.attach_beside_in_ws(ws_num, target, axis, true, force_new, sub)
+        self.insert_leaf_beside_in_ws(ws_num, target, axis, true, force_new, (nid, wid))
             .expect("target leaf must exist");
         nid
     }
 
-    pub(crate) fn attach_beside_in_ws(
+    pub(crate) fn insert_leaf_beside_in_ws(
         &mut self,
         ws_num: u32,
         target: NodeId,
         axis: Axis,
         after: bool,
         force_new: bool,
-        sub: SplitTree,
+        leaf: (NodeId, WindowId),
     ) -> Result<NodeId, String> {
         let mut next_id = self.next_node_id;
         let mut alloc = || {
@@ -749,7 +738,7 @@ impl DesktopState {
             .get_mut(&ws_num)
             .ok_or("workspace missing")?
             .tree
-            .attach_subtree_beside(target, axis, after, force_new, sub, &mut alloc);
+            .insert_leaf_beside(target, axis, after, force_new, leaf, &mut alloc);
         self.next_node_id = next_id;
         res
     }
@@ -762,9 +751,7 @@ impl DesktopState {
     ) -> Result<NodeId, String> {
         let nid = self.alloc_node_id();
         if let Some((target_id, axis)) = target {
-            let mut sub = SplitTree::default();
-            sub.insert_root_leaf(nid, wid);
-            self.attach_beside_in_ws(ws_num, target_id, axis, true, false, sub)?;
+            self.insert_leaf_beside_in_ws(ws_num, target_id, axis, true, false, (nid, wid))?;
         } else {
             self.workspaces
                 .get_mut(&ws_num)

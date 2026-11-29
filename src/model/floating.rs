@@ -86,7 +86,7 @@ impl DesktopState {
                 NodeKind::Split { axis, .. } => Some(*axis),
                 _ => None,
             });
-            let (_, fallback) = tree.detach_subtree(node)?;
+            let (_, fallback) = tree.remove_leaf(node)?;
             let sibling_window = fallback.and_then(|fid| {
                 self.workspaces[&ws_num]
                     .tree
@@ -118,9 +118,6 @@ impl DesktopState {
                 sibling_window,
                 axis: parent_axis,
             });
-            if self.focused_window.as_deref() == Some(wid) {
-                self.selected_node = None;
-            }
         } else {
             self.workspaces
                 .get_mut(&ws_num)
@@ -155,9 +152,6 @@ impl DesktopState {
                 workspace: ws_num,
                 node: nid,
             };
-            if self.focused_window.as_deref() == Some(wid) {
-                self.selected_node = Some(nid);
-            }
         }
         Ok(true)
     }
@@ -297,7 +291,6 @@ impl DesktopState {
             mrec.desired_fullscreen = false;
             if self.focused_window.as_deref() == Some(target.as_str()) {
                 self.focused_window = None;
-                self.selected_node = None;
             }
             if !self.stash.contains(&target) {
                 self.stash.push(target);

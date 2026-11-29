@@ -135,25 +135,6 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
         }
     }
 
-    if let Some(snode) = state.selected_node {
-        let fwin = state
-            .focused_window
-            .as_ref()
-            .ok_or("selected_node is Some while focused_window is None")?;
-        let rec = &state.windows[fwin];
-        match rec.placement {
-            Placement::Tiled { workspace, node } => {
-                let ws = &state.workspaces[&workspace];
-                if !ws.tree.is_ancestor(snode, node) {
-                    return Err(
-                        "selected_node is not an ancestor of (or equal to) focused_window".into(),
-                    );
-                }
-            }
-            _ => return Err("selected_node is Some while focused_window is not tiled".into()),
-        }
-    }
-
     Ok(())
 }
 

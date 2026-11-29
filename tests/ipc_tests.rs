@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use stile::command::{
-    Command, EventEnvelope, IPC_PROTOCOL_VERSION, ResponseEnvelope, SubscribeTopic,
+    Command, EventEnvelope, IPC_PROTOCOL_VERSION, ResponseEnvelope, SplitOp, SubscribeTopic,
 };
 use stile::ipc::{IpcServer, MAX_OUTBOUND_MESSAGES, parse_request_line, send_request};
 
@@ -112,7 +112,9 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
                 &stile::command::RequestEnvelope {
                     version: IPC_PROTOCOL_VERSION,
                     id: 7,
-                    command: Command::FocusParent {},
+                    command: Command::Split {
+                        axis: SplitOp::Toggle,
+                    },
                     warp: None,
                 },
             )

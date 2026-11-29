@@ -2,11 +2,10 @@ mod common;
 
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,
-    WorkspaceTarget,
+    TreeNodeSpec, WorkspaceTarget,
 };
 use stile::config::parse_and_validate;
-use stile::model::tree::NodeKind;
-use stile::model::{DesktopState, Placement, WarpGoal};
+use stile::model::{DesktopState, WarpGoal};
 
 fn setup_two_outputs() -> DesktopState {
     let cfg = parse_and_validate(
@@ -44,7 +43,7 @@ floating = true
 }
 
 #[test]
-fn selection_vs_focus_and_subtree_move() {
+fn leaf_move_to_workspace_and_adjacent_split_swap() {
     let mut s = setup_two_outputs();
     s.add_window("w1".into(), None, None, None);
     s.add_window("w2".into(), None, None, None);
@@ -59,20 +58,43 @@ fn selection_vs_focus_and_subtree_move() {
     s.add_window("w3".into(), None, None, None);
     common::check_invariants(&s).unwrap();
 
-    // Focus w3 -> parent is vertical split [w2, w3].
-    assert_eq!(s.focused_window.as_deref(), Some("w3"));
-    let leaf_node = s.selected_node.unwrap();
+    // H[w1, V[w2, w3]]: moving focused w1 right swaps it with adjacent split V[w2, w3].
+    s.apply_command(
+        &Command::FocusWindow {
+            window: "w1".into(),
+        },
+        None,
+        false,
+    )
+    .unwrap();
     assert!(
-        s.apply_command(&Command::FocusParent {}, None, false)
-            .unwrap()
-            .changed
+        s.apply_command(
+            &Command::Move {
+                direction: Direction::Right,
+            },
+            None,
+            false,
+        )
+        .unwrap()
+        .changed
     );
-    let parent_node = s.selected_node.unwrap();
-    assert_ne!(parent_node, leaf_node);
-    // Focus stays on descendant leaf w3!
-    assert_eq!(s.focused_window.as_deref(), Some("w3"));
+    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
+        .tree
+        .compute_layout(Rect::new(0, 0, 1920, 1080))
+        .into_iter()
+        .collect();
+    assert!(rects["w2"].x < rects["w1"].x && rects["w3"].x < rects["w1"].x);
+    assert_eq!(rects["w2"].x, rects["w3"].x);
 
-    // Move selected parent subtree [w2, w3] to workspace 5: both move together!
+    // MoveToWorkspace moves only the focused leaf (w3), leaving w1 and w2 on ws 1.
+    s.apply_command(
+        &Command::FocusWindow {
+            window: "w3".into(),
+        },
+        None,
+        false,
+    )
+    .unwrap();
     s.apply_command(
         &Command::MoveToWorkspace {
             target: WorkspaceTarget::Number(5),
@@ -84,10 +106,10 @@ fn selection_vs_focus_and_subtree_move() {
     .unwrap();
     common::check_invariants(&s).unwrap();
     assert_eq!(s.windows["w1"].workspace(), Some(1));
-    assert_eq!(s.windows["w2"].workspace(), Some(5));
+    assert_eq!(s.windows["w2"].workspace(), Some(1));
     assert_eq!(s.windows["w3"].workspace(), Some(5));
 
-    // Switch to ws 5, verify focus_parent -> focus_child returns toward w3, and floating applies to leaf.
+    // Switch to ws 5 and verify floating toggle works on the moved leaf.
     s.apply_command(
         &Command::Workspace {
             target: WorkspaceTarget::Number(5),
@@ -96,18 +118,7 @@ fn selection_vs_focus_and_subtree_move() {
         false,
     )
     .unwrap();
-    assert!(
-        s.apply_command(&Command::FocusParent {}, None, false)
-            .unwrap()
-            .changed
-    );
-    assert!(
-        s.apply_command(&Command::FocusChild {}, None, false)
-            .unwrap()
-            .changed
-    );
     assert_eq!(s.focused_window.as_deref(), Some("w3"));
-
     s.apply_command(
         &Command::Floating {
             mode: ToggleMode::Toggle,
@@ -118,47 +129,176 @@ fn selection_vs_focus_and_subtree_move() {
     )
     .unwrap();
     assert!(s.windows["w3"].is_floating());
-    assert!(!s.windows["w2"].is_floating());
     common::check_invariants(&s).unwrap();
 }
 
 #[test]
-fn nested_resize_keeps_boundaries_and_reverses_cleanly() {
+fn tree_set_reorganizes_rebalances_and_roundtrips() {
     let mut s = setup_two_outputs();
     s.add_window("a".into(), None, None, None);
     s.add_window("b".into(), None, None, None);
+    s.add_window("c".into(), None, None, None);
+
+    // Roundtripping the current spec is an idempotent no-op.
+    let spec = s.workspaces[&1].tree.to_spec().unwrap();
+    assert!(
+        !s.apply_command(
+            &Command::TreeSet {
+                workspace: Some(1),
+                root: spec,
+            },
+            None,
+            false,
+        )
+        .unwrap()
+        .changed
+    );
+
+    // Reorganize into H[V[c(1), a(2)] (default weight 1.0), b(3.0)] => 25% / 75% horizontally.
+    let next = TreeNodeSpec::Split {
+        axis: Axis::Horizontal,
+        children: vec![
+            TreeNodeSpec::Split {
+                axis: Axis::Vertical,
+                children: vec![
+                    TreeNodeSpec::Leaf {
+                        window: "c".into(),
+                        weight: Some(1.0),
+                    },
+                    TreeNodeSpec::Leaf {
+                        window: "a".into(),
+                        weight: Some(2.0),
+                    },
+                ],
+                weight: None,
+            },
+            TreeNodeSpec::Leaf {
+                window: "b".into(),
+                weight: Some(3.0),
+            },
+        ],
+        weight: None,
+    };
+    assert!(
+        s.apply_command(
+            &Command::TreeSet {
+                workspace: None,
+                root: next,
+            },
+            None,
+            false,
+        )
+        .unwrap()
+        .changed
+    );
+    common::check_invariants(&s).unwrap();
+
+    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
+        .tree
+        .compute_layout(Rect::new(0, 0, 1920, 1080))
+        .into_iter()
+        .collect();
+    assert_eq!(rects["c"], Rect::new(0, 0, 480, 360));
+    assert_eq!(rects["a"], Rect::new(0, 360, 480, 720));
+    assert_eq!(rects["b"], Rect::new(480, 0, 1440, 1080));
+}
+
+#[test]
+fn tree_set_strict_validation_is_atomic() {
+    let mut s = setup_two_outputs();
+    s.add_window("a".into(), None, None, None);
+    s.add_window("b".into(), None, None, None);
+    s.add_window("c".into(), None, None, None);
+    s.add_window("f1".into(), Some("google-chrome".into()), None, None);
     s.apply_command(
-        &Command::SplitNext {
-            axis: Axis::Vertical,
+        &Command::Workspace {
+            target: WorkspaceTarget::Number(2),
         },
         None,
         false,
     )
     .unwrap();
-    s.add_window("c".into(), None, None, None);
+    s.add_window("other".into(), None, None, None);
 
-    let ws1 = &s.workspaces[&1];
-    let root_id = ws1.tree.root.unwrap();
-    let NodeKind::Split { children, .. } = &ws1.tree.nodes[&root_id].kind else {
-        panic!("expected root horizontal split");
+    let before = s.workspaces[&1].tree.clone();
+    let leaf = |w: &str, weight: Option<f64>| TreeNodeSpec::Leaf {
+        window: w.into(),
+        weight,
     };
-    let left_child = children[0].node;
-    let initial_layout = ws1.tree.compute_layout(Rect::new(0, 0, 1920, 1080));
+    let split = |children: Vec<TreeNodeSpec>, weight: Option<f64>| TreeNodeSpec::Split {
+        axis: Axis::Horizontal,
+        children,
+        weight,
+    };
 
-    s.resize_split_node(root_id, left_child, 200).unwrap();
-    let resized_layout = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    assert_eq!(resized_layout[0].1.width, initial_layout[0].1.width + 200);
+    let bad_specs = [
+        // Missing tiled window "c"
+        split(vec![leaf("a", None), leaf("b", None)], None),
+        // Duplicate "a"
+        split(
+            vec![
+                leaf("a", None),
+                leaf("a", None),
+                leaf("b", None),
+                leaf("c", None),
+            ],
+            None,
+        ),
+        // Unknown window
+        split(
+            vec![leaf("a", None), leaf("b", None), leaf("ghost", None)],
+            None,
+        ),
+        // Floating window on same workspace
+        split(
+            vec![
+                leaf("a", None),
+                leaf("b", None),
+                leaf("c", None),
+                leaf("f1", None),
+            ],
+            None,
+        ),
+        // Tiled window from workspace 2
+        split(
+            vec![
+                leaf("a", None),
+                leaf("b", None),
+                leaf("c", None),
+                leaf("other", None),
+            ],
+            None,
+        ),
+        // Single-child split
+        split(vec![leaf("a", None)], None),
+        // Zero, negative, and NaN weights (including on root)
+        split(
+            vec![leaf("a", Some(0.0)), leaf("b", None), leaf("c", None)],
+            None,
+        ),
+        split(
+            vec![leaf("a", Some(-1.0)), leaf("b", None), leaf("c", None)],
+            None,
+        ),
+        split(
+            vec![leaf("a", Some(f64::NAN)), leaf("b", None), leaf("c", None)],
+            None,
+        ),
+        split(
+            vec![leaf("a", None), leaf("b", None), leaf("c", None)],
+            Some(-1.0),
+        ),
+    ];
 
-    s.resize_split_node(root_id, left_child, -200).unwrap();
-    let restored_layout = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    for (i, r) in restored_layout.iter().enumerate() {
-        assert!((r.1.width - initial_layout[i].1.width).abs() <= 1);
-        assert!((r.1.height - initial_layout[i].1.height).abs() <= 1);
+    for root in bad_specs {
+        assert!(
+            s.set_workspace_tree(Some(1), &root).is_err(),
+            "expected invalid tree {root:?} to be rejected"
+        );
+        assert_eq!(s.workspaces[&1].tree, before);
     }
+    assert!(s.set_workspace_tree(Some(99), &leaf("a", None)).is_err());
+    assert_eq!(s.workspaces[&1].tree, before);
     common::check_invariants(&s).unwrap();
 }
 
@@ -487,10 +627,73 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                 );
             }
             7 => {
-                let _ = s.apply_command(&Command::FocusParent {}, None, false);
+                let axis = if next_rand().is_multiple_of(2) {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                };
+                let _ = s.apply_command(&Command::SplitNext { axis }, None, false);
             }
-            8 => {
-                let _ = s.apply_command(&Command::FocusChild {}, None, false);
+            8 | 16 => {
+                if let Some(ws_num) = s.focused_workspace_num() {
+                    let mut leaves: Vec<String> = s.workspaces[&ws_num]
+                        .tree
+                        .leaves()
+                        .into_iter()
+                        .map(|(_, w)| w)
+                        .collect();
+                    if !leaves.is_empty() {
+                        for i in (1..leaves.len()).rev() {
+                            let j = (next_rand() as usize) % (i + 1);
+                            leaves.swap(i, j);
+                        }
+                        let weights = [0.5, 1.0, 2.0];
+                        let mut leaf_specs: Vec<TreeNodeSpec> = leaves
+                            .into_iter()
+                            .map(|w| TreeNodeSpec::Leaf {
+                                window: w,
+                                weight: Some(weights[(next_rand() as usize) % weights.len()]),
+                            })
+                            .collect();
+                        let root = if leaf_specs.len() == 1 {
+                            leaf_specs.pop().unwrap()
+                        } else if leaf_specs.len() >= 3 && next_rand().is_multiple_of(2) {
+                            let first = leaf_specs.remove(0);
+                            TreeNodeSpec::Split {
+                                axis: Axis::Horizontal,
+                                children: vec![
+                                    first,
+                                    TreeNodeSpec::Split {
+                                        axis: Axis::Vertical,
+                                        children: leaf_specs,
+                                        weight: Some(1.5),
+                                    },
+                                ],
+                                weight: None,
+                            }
+                        } else {
+                            let axis = if next_rand().is_multiple_of(2) {
+                                Axis::Horizontal
+                            } else {
+                                Axis::Vertical
+                            };
+                            TreeNodeSpec::Split {
+                                axis,
+                                children: leaf_specs,
+                                weight: None,
+                            }
+                        };
+                        s.apply_command(
+                            &Command::TreeSet {
+                                workspace: Some(ws_num),
+                                root,
+                            },
+                            None,
+                            false,
+                        )
+                        .unwrap();
+                    }
+                }
             }
             9 => {
                 let _ = s.apply_command(
@@ -557,18 +760,6 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                     None,
                     false,
                 );
-            }
-            16 => {
-                if let Some(Placement::Tiled { workspace, .. }) =
-                    s.focused_window.as_ref().map(|w| &s.windows[w].placement)
-                    && let Some(root) = s.workspaces[workspace].tree.root
-                    && let NodeKind::Split { children, .. } =
-                        &s.workspaces[workspace].tree.nodes[&root].kind
-                {
-                    let ch = children[0].node;
-                    let delta = ((next_rand() % 80) as i32) - 40;
-                    let _ = s.resize_split_node(root, ch, delta);
-                }
             }
             _ => {
                 if s.outputs.contains_key(&2) {
