@@ -567,6 +567,24 @@ impl RiverApp {
                 .map_err(|e| ("spawn_failed", e)),
             Command::Reload {} => self.reload_config().map_err(|e| ("invalid_config", e)),
             Command::OutputPower { mode, output } => {
+                if output.as_deref() == Some("*") {
+                    let globals: Vec<u32> = self.wl_outputs.keys().copied().collect();
+                    if globals.is_empty() {
+                        return Err(("not_found", "no outputs available".to_owned()));
+                    }
+                    let mut changed = false;
+                    let mut updated = Vec::new();
+                    for g in globals {
+                        changed |= self
+                            .output_ctl
+                            .set_power(g, *mode)
+                            .map_err(|e| ("unsupported", e))?;
+                        if let Some((_, Some(name))) = self.wl_outputs.get(&g) {
+                            updated.push(name.clone());
+                        }
+                    }
+                    return Ok(json!({ "changed": changed, "outputs": updated }));
+                }
                 let target_name = match output {
                     Some(n) => n.clone(),
                     None => self

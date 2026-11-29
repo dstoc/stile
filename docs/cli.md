@@ -36,7 +36,7 @@ Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYL
   - `stile floats [toggle|stash|restore]`
 - **Outputs**:
   - `stile output focus left|right|up|down`
-  - `stile output power on|off [OUTPUT]`
+  - `stile output power on|off [OUTPUT|*]`
   - `stile output configure --json <json|->` (single `OutputConfigPatch`)
   - `stile outputs configure --json <json|->` (batch array of `OutputConfigPatch`)
   - `stile outputs swap-workspaces [OUT1 OUT2]` (accepts 0 or 2 output names)
