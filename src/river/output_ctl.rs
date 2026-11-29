@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 use wayland_client::backend::ObjectId;
@@ -194,28 +194,7 @@ impl OutputController {
             return Err("another output configuration transaction is already in flight".into());
         }
 
-        let mut seen = BTreeSet::new();
-        for p in &patches {
-            if !seen.insert(p.name.as_str()) {
-                return Err(format!(
-                    "duplicate output '{}' in configuration batch",
-                    p.name
-                ));
-            }
-            if let Some(s) = p.scale
-                && (!s.is_finite() || s <= 0.0)
-            {
-                return Err(format!("output '{}': invalid scale {s}", p.name));
-            }
-            if let Some(m) = &p.mode
-                && (m.width <= 0 || m.height <= 0 || m.refresh_mhz <= 0)
-            {
-                return Err(format!(
-                    "output '{}': mode dimensions/refresh must be > 0",
-                    p.name
-                ));
-            }
-        }
+        crate::config::validate_output_patches(&patches)?;
 
         // Validate against currently known heads.
         let head_by_name: HashMap<&str, &WlrHeadInfo> = self

@@ -250,23 +250,15 @@ impl IpcServer {
                             client_id: conn.id,
                             request: req,
                         }),
-                        Err((req_id, code, msg)) => {
-                            let resp =
-                                ResponseEnvelope::err(req_id, instance_id, revision, code, msg);
-                            if let Ok(mut bytes) = serde_json::to_vec(&resp) {
-                                bytes.push(b'\n');
-                                conn.enqueue_line(bytes);
-                            }
-                        }
+                        Err((req_id, code, msg)) => enqueue_json(
+                            conn,
+                            &ResponseEnvelope::err(req_id, instance_id, revision, code, msg),
+                        ),
                     },
-                    Err(msg) => {
-                        let resp =
-                            ResponseEnvelope::err(0, instance_id, revision, "invalid_request", msg);
-                        if let Ok(mut bytes) = serde_json::to_vec(&resp) {
-                            bytes.push(b'\n');
-                            conn.enqueue_line(bytes);
-                        }
-                    }
+                    Err(msg) => enqueue_json(
+                        conn,
+                        &ResponseEnvelope::err(0, instance_id, revision, "invalid_request", msg),
+                    ),
                 }
             }
         }
@@ -279,12 +271,8 @@ impl IpcServer {
     }
 
     pub fn send_response(&mut self, client_id: u64, resp: &ResponseEnvelope) {
-        let Ok(mut bytes) = serde_json::to_vec(resp) else {
-            return;
-        };
-        bytes.push(b'\n');
         if let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) {
-            conn.enqueue_line(bytes);
+            enqueue_json(conn, resp);
             conn.flush_writes();
         }
         self.clients.retain(|c| !c.closed);
@@ -301,20 +289,18 @@ impl IpcServer {
         let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) else {
             return;
         };
-        let topic_set: BTreeSet<SubscribeTopic> = topics.into_iter().collect();
-        conn.subscribed = Some(topic_set);
-        let env = EventEnvelope {
-            version: IPC_PROTOCOL_VERSION,
-            instance: instance_id.to_owned(),
-            revision,
-            event: "snapshot".to_owned(),
-            data: snapshot,
-        };
-        if let Ok(mut bytes) = serde_json::to_vec(&env) {
-            bytes.push(b'\n');
-            conn.enqueue_line(bytes);
-            conn.flush_writes();
-        }
+        conn.subscribed = Some(topics.into_iter().collect());
+        enqueue_json(
+            conn,
+            &EventEnvelope {
+                version: IPC_PROTOCOL_VERSION,
+                instance: instance_id.to_owned(),
+                revision,
+                event: "snapshot".to_owned(),
+                data: snapshot,
+            },
+        );
+        conn.flush_writes();
         self.clients.retain(|c| !c.closed);
     }
 
@@ -399,7 +385,17 @@ pub fn parse_request_line(line: &str) -> Result<RequestEnvelope, (u64, &'static 
     Ok(req)
 }
 
-pub fn send_request(socket: &Path, req: &RequestEnvelope) -> Result<ResponseEnvelope, String> {
+fn enqueue_json(conn: &mut IpcClientConn, val: &impl serde::Serialize) {
+    if let Ok(mut bytes) = serde_json::to_vec(val) {
+        bytes.push(b'\n');
+        conn.enqueue_line(bytes);
+    }
+}
+
+fn connect_and_write(
+    socket: &Path,
+    req: &RequestEnvelope,
+) -> Result<BufReader<UnixStream>, String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("failed to connect to {}: {e}", socket.display()))?;
     let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
@@ -408,8 +404,11 @@ pub fn send_request(socket: &Path, req: &RequestEnvelope) -> Result<ResponseEnve
         .write_all(&line)
         .map_err(|e| format!("failed to write request: {e}"))?;
     stream.flush().map_err(|e| e.to_string())?;
+    Ok(BufReader::new(stream))
+}
 
-    let mut reader = BufReader::new(stream);
+pub fn send_request(socket: &Path, req: &RequestEnvelope) -> Result<ResponseEnvelope, String> {
+    let mut reader = connect_and_write(socket, req)?;
     let mut resp_line = String::new();
     let n = reader
         .read_line(&mut resp_line)
@@ -425,22 +424,13 @@ pub fn subscribe_stream(
     topics: Vec<SubscribeTopic>,
     mut on_line: impl FnMut(&str) -> bool,
 ) -> Result<(), String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("failed to connect to {}: {e}", socket.display()))?;
     let req = RequestEnvelope {
         version: IPC_PROTOCOL_VERSION,
         id: 1,
         command: Command::Subscribe { topics },
         warp: None,
     };
-    let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
-        .map_err(|e| format!("failed to write subscribe request: {e}"))?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut reader = BufReader::new(stream);
+    let mut reader = connect_and_write(socket, &req)?;
     let mut buf = String::new();
     loop {
         buf.clear();

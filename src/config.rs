@@ -309,7 +309,7 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         }
     }
 
-    validate_outputs(&raw.outputs)?;
+    validate_output_patches(&raw.outputs)?;
 
     let move_binding = parse_pointer_chord(&raw.mouse.r#move, mod_mask)
         .map_err(|e| format!("mouse.move '{}': {e}", raw.mouse.r#move))?;
@@ -319,68 +319,20 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         return Err("mouse.move and mouse.resize must not share the same chord".into());
     }
 
-    let mut press_bindings = Vec::with_capacity(raw.bindings.press.len());
-    let mut press_chords = BTreeSet::new();
-    for (raw_chord, spec) in &raw.bindings.press {
-        if spec.cleanup {
-            return Err(format!(
-                "bindings.press['{raw_chord}']: cleanup = true is only valid on release bindings"
-            ));
-        }
-        spec.command
-            .validates_non_empty_argv()
-            .map_err(|e| format!("bindings.press['{raw_chord}']: {e}"))?;
-        let chord = parse_key_chord(raw_chord, mod_mask)
-            .map_err(|e| format!("bindings.press['{raw_chord}']: {e}"))?;
-        if !press_chords.insert((chord.modifiers, chord.keysym)) {
-            return Err(format!(
-                "duplicate normalized press binding chord '{raw_chord}'"
-            ));
-        }
-        let warp = resolve_binding_warp(&spec.command, spec.warp, raw.keyboard.warp);
-        press_bindings.push(ResolvedKeyBinding {
-            raw_chord: raw_chord.clone(),
-            chord,
-            command: spec.command.clone(),
-            warp,
-            repeat: spec.repeat,
-            cleanup: false,
-        });
-    }
-
-    let mut release_bindings = Vec::with_capacity(raw.bindings.release.len());
-    let mut release_chords = BTreeSet::new();
-    for (raw_chord, spec) in &raw.bindings.release {
-        if spec.repeat {
-            return Err(format!(
-                "bindings.release['{raw_chord}']: repeat = true is not valid on release bindings"
-            ));
-        }
-        spec.command
-            .validates_non_empty_argv()
-            .map_err(|e| format!("bindings.release['{raw_chord}']: {e}"))?;
-        let chord = parse_key_chord(raw_chord, mod_mask)
-            .map_err(|e| format!("bindings.release['{raw_chord}']: {e}"))?;
-        if !release_chords.insert((chord.modifiers, chord.keysym)) {
-            return Err(format!(
-                "duplicate normalized release binding chord '{raw_chord}'"
-            ));
-        }
-        if spec.cleanup && !press_chords.contains(&(chord.modifiers, chord.keysym)) {
-            return Err(format!(
-                "bindings.release['{raw_chord}']: cleanup = true requires a paired press binding"
-            ));
-        }
-        let warp = resolve_binding_warp(&spec.command, spec.warp, raw.keyboard.warp);
-        release_bindings.push(ResolvedKeyBinding {
-            raw_chord: raw_chord.clone(),
-            chord,
-            command: spec.command.clone(),
-            warp,
-            repeat: false,
-            cleanup: spec.cleanup,
-        });
-    }
+    let (press_bindings, press_chords) = validate_binding_table(
+        "press",
+        &raw.bindings.press,
+        mod_mask,
+        raw.keyboard.warp,
+        None,
+    )?;
+    let (release_bindings, _) = validate_binding_table(
+        "release",
+        &raw.bindings.release,
+        mod_mask,
+        raw.keyboard.warp,
+        Some(&press_chords),
+    )?;
 
     let mut passthrough_chords = Vec::new();
     if let Some(explicit) = &raw.bindings.passthrough_chord {
@@ -412,11 +364,61 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
     })
 }
 
-fn resolve_binding_warp(command: &Command, explicit: Option<bool>, keyboard_warp: bool) -> bool {
-    match explicit {
-        Some(w) => w,
-        None => keyboard_warp && command.default_keyboard_warp(),
+type ChordSet = BTreeSet<(u32, u32)>;
+
+fn validate_binding_table(
+    kind: &str,
+    table: &BTreeMap<String, BindingSpec>,
+    mod_mask: u32,
+    keyboard_warp: bool,
+    press_chords: Option<&ChordSet>,
+) -> Result<(Vec<ResolvedKeyBinding>, ChordSet), String> {
+    let is_release = press_chords.is_some();
+    let mut resolved = Vec::with_capacity(table.len());
+    let mut chords = BTreeSet::new();
+    for (raw_chord, spec) in table {
+        if !is_release && spec.cleanup {
+            return Err(format!(
+                "bindings.{kind}['{raw_chord}']: cleanup = true is only valid on release bindings"
+            ));
+        }
+        if is_release && spec.repeat {
+            return Err(format!(
+                "bindings.{kind}['{raw_chord}']: repeat = true is not valid on release bindings"
+            ));
+        }
+        spec.command
+            .validates_non_empty_argv()
+            .map_err(|e| format!("bindings.{kind}['{raw_chord}']: {e}"))?;
+        let chord = parse_key_chord(raw_chord, mod_mask)
+            .map_err(|e| format!("bindings.{kind}['{raw_chord}']: {e}"))?;
+        if !chords.insert((chord.modifiers, chord.keysym)) {
+            return Err(format!(
+                "duplicate normalized {kind} binding chord '{raw_chord}'"
+            ));
+        }
+        if let Some(pc) = press_chords
+            && spec.cleanup
+            && !pc.contains(&(chord.modifiers, chord.keysym))
+        {
+            return Err(format!(
+                "bindings.{kind}['{raw_chord}']: cleanup = true requires a paired press binding"
+            ));
+        }
+        let warp = match spec.warp {
+            Some(w) => w,
+            None => keyboard_warp && spec.command.default_keyboard_warp(),
+        };
+        resolved.push(ResolvedKeyBinding {
+            raw_chord: raw_chord.clone(),
+            chord,
+            command: spec.command.clone(),
+            warp,
+            repeat: spec.repeat,
+            cleanup: spec.cleanup,
+        });
     }
+    Ok((resolved, chords))
 }
 
 fn validate_argv_list(field: &str, list: &[Vec<String>]) -> Result<(), String> {
@@ -433,7 +435,7 @@ fn validate_argv(field: &str, argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_outputs(outputs: &[OutputConfigPatch]) -> Result<(), String> {
+pub(crate) fn validate_output_patches(outputs: &[OutputConfigPatch]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for out in outputs {
         if out.name.trim().is_empty() {
@@ -498,15 +500,21 @@ fn parse_modifiers(parts: &[&str], mod_mask: u32) -> Result<u32, String> {
     Ok(mask)
 }
 
-pub fn parse_key_chord(raw: &str, mod_mask: u32) -> Result<KeyChord, String> {
+fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
     let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
     if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-        return Err("empty key chord component".into());
+        return Err("empty chord component".into());
     }
-    let (key_part, mod_parts) = parts.split_last().unwrap();
-    let modifiers = parse_modifiers(mod_parts, mod_mask)?;
-    let keysym = resolve_keysym(key_part)?;
-    Ok(KeyChord { modifiers, keysym })
+    let (&last, mod_parts) = parts.split_last().unwrap();
+    Ok((parse_modifiers(mod_parts, mod_mask)?, last))
+}
+
+pub fn parse_key_chord(raw: &str, mod_mask: u32) -> Result<KeyChord, String> {
+    let (modifiers, key_part) = split_chord(raw, mod_mask)?;
+    Ok(KeyChord {
+        modifiers,
+        keysym: resolve_keysym(key_part)?,
+    })
 }
 
 pub fn resolve_keysym(name: &str) -> Result<u32, String> {
@@ -526,12 +534,7 @@ pub fn resolve_keysym(name: &str) -> Result<u32, String> {
 }
 
 pub fn parse_pointer_chord(raw: &str, mod_mask: u32) -> Result<PointerChord, String> {
-    let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-        return Err("empty pointer chord component".into());
-    }
-    let (btn_part, mod_parts) = parts.split_last().unwrap();
-    let modifiers = parse_modifiers(mod_parts, mod_mask)?;
+    let (modifiers, btn_part) = split_chord(raw, mod_mask)?;
     let button = match btn_part.to_ascii_lowercase().as_str() {
         "leftbutton" | "buttonleft" | "btn_left" | "left" => BTN_LEFT,
         "rightbutton" | "buttonright" | "btn_right" | "right" => BTN_RIGHT,
