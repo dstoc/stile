@@ -4,7 +4,7 @@ use std::time::Duration;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use wayland_client::backend::ObjectId;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Proxy, QueueHandle, WEnum};
 use xkbcommon::xkb;
 
 use crate::command::{Command, Rect};
@@ -435,15 +435,10 @@ pub fn is_passthrough_chord(cfg: &ValidatedConfig, chord: &KeyChord) -> bool {
     cfg.passthrough_chords.iter().any(|c| c == chord)
 }
 
-impl Dispatch<RiverLayerShellOutputV1, ObjectId> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverLayerShellOutputV1,
-        event: river_layer_shell_output_v1::Event,
-        oid: &ObjectId,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+river_dispatch!(
+    RiverLayerShellOutputV1,
+    ObjectId,
+    |state, _p, event, oid, _qh| {
         if let river_layer_shell_output_v1::Event::NonExclusiveArea {
             x,
             y,
@@ -460,17 +455,12 @@ impl Dispatch<RiverLayerShellOutputV1, ObjectId> for RiverApp {
             });
         }
     }
-}
+);
 
-impl Dispatch<RiverLayerShellSeatV1, ObjectId> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverLayerShellSeatV1,
-        event: river_layer_shell_seat_v1::Event,
-        sid: &ObjectId,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+river_dispatch!(
+    RiverLayerShellSeatV1,
+    ObjectId,
+    |state, _p, event, sid, _qh| {
         use river_layer_shell_seat_v1::Event as E;
         let Some(entry) = state.layer_shell.seats.get_mut(sid) else {
             return;
@@ -482,17 +472,12 @@ impl Dispatch<RiverLayerShellSeatV1, ObjectId> for RiverApp {
         };
         state.state.exclusive_layer_focus = state.layer_shell.any_exclusive();
     }
-}
+);
 
-impl Dispatch<RiverXkbBindingsSeatV1, ObjectId> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverXkbBindingsSeatV1,
-        event: river_xkb_bindings_seat_v1::Event,
-        _sid: &ObjectId,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+river_dispatch!(
+    RiverXkbBindingsSeatV1,
+    ObjectId,
+    |state, _p, event, _sid, _qh| {
         if let river_xkb_bindings_seat_v1::Event::ModifiersUpdate {
             new: WEnum::Value(new_mods),
             ..
@@ -506,18 +491,14 @@ impl Dispatch<RiverXkbBindingsSeatV1, ObjectId> for RiverApp {
                 });
         }
     }
-}
+);
 
-impl Dispatch<RiverXkbBindingV1, (ObjectId, KeyChord)> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverXkbBindingV1,
-        event: river_xkb_binding_v1::Event,
-        (seat_id, chord): &(ObjectId, KeyChord),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+river_dispatch!(
+    RiverXkbBindingV1,
+    (ObjectId, KeyChord),
+    |state, _p, event, data, _qh| {
         use river_xkb_binding_v1::Event as E;
+        let (seat_id, chord) = data;
         let (sid, ch) = (seat_id.clone(), chord.clone());
         let ev = match event {
             E::Pressed => PendingKeyEvent::Pressed {
@@ -535,7 +516,7 @@ impl Dispatch<RiverXkbBindingV1, (ObjectId, KeyChord)> for RiverApp {
         };
         state.bindings.pending_events.push(ev);
     }
-}
+);
 
 wayland_client::delegate_noop!(RiverApp: ignore RiverLayerShellV1);
 wayland_client::delegate_noop!(RiverApp: ignore RiverXkbBindingsV1);

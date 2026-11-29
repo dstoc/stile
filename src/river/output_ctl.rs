@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::{Value, json};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_output::Transform;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Proxy, QueueHandle, WEnum};
 
 use crate::command::{OutputConfigPatch, OutputTransform, PowerMode, ResponseEnvelope};
 use crate::model::query::EffectiveOutputInfo;
@@ -436,170 +436,134 @@ pub fn from_wl_transform(t: Transform) -> OutputTransform {
     }
 }
 
-impl Dispatch<ZwlrOutputManagerV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _proxy: &ZwlrOutputManagerV1,
-        event: zwlr_output_manager_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_output_manager_v1::Event::Head { head } => {
-                state
-                    .output_ctl
-                    .heads
-                    .insert(head.id(), WlrHeadInfo::new(head));
-            }
-            zwlr_output_manager_v1::Event::Done { serial } => {
-                state.output_ctl.serial = Some(serial);
-                if state.output_ctl.startup_defaults_pending
-                    && !state.state.config.raw.outputs.is_empty()
-                    && state.output_ctl.pending_batch.is_none()
-                {
-                    state.output_ctl.startup_defaults_pending = false;
-                    let patches = state.state.config.raw.outputs.clone();
-                    let _ = state.output_ctl.start_configure(
-                        patches,
-                        None,
-                        false,
-                        state.caps.xwayland_enabled,
-                        &state.qh,
-                    );
-                }
-            }
-            _ => {}
+river_dispatch!(ZwlrOutputManagerV1, (), |state, _p, event, _d, _qh| {
+    match event {
+        zwlr_output_manager_v1::Event::Head { head } => {
+            state
+                .output_ctl
+                .heads
+                .insert(head.id(), WlrHeadInfo::new(head));
         }
-    }
-
-    wayland_client::event_created_child!(RiverApp, ZwlrOutputManagerV1, [
-        zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
-    ]);
-}
-
-impl Dispatch<ZwlrOutputHeadV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &ZwlrOutputHeadV1,
-        event: zwlr_output_head_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        let hid = proxy.id();
-        if let zwlr_output_head_v1::Event::Finished = event {
-            if let Some(h) = state.output_ctl.heads.remove(&hid) {
-                for mid in h.modes.keys() {
-                    state.output_ctl.mode_to_head.remove(mid);
-                }
-                if h.proxy.version() >= 3 {
-                    h.proxy.release();
-                }
-            }
-            return;
-        }
-
-        let Some(head) = state.output_ctl.heads.get_mut(&hid) else {
-            return;
-        };
-        match event {
-            zwlr_output_head_v1::Event::Name { name } => head.name = Some(name),
-            zwlr_output_head_v1::Event::Description { description } => {
-                head.description = Some(description);
-            }
-            zwlr_output_head_v1::Event::Mode { mode } => {
-                let mid = mode.id();
-                head.modes.insert(
-                    mid.clone(),
-                    WlrModeInfo {
-                        proxy: mode,
-                        width: 0,
-                        height: 0,
-                        refresh_mhz: 0,
-                        preferred: false,
-                    },
+        zwlr_output_manager_v1::Event::Done { serial } => {
+            state.output_ctl.serial = Some(serial);
+            if state.output_ctl.startup_defaults_pending
+                && !state.state.config.raw.outputs.is_empty()
+                && state.output_ctl.pending_batch.is_none()
+            {
+                state.output_ctl.startup_defaults_pending = false;
+                let patches = state.state.config.raw.outputs.clone();
+                let _ = state.output_ctl.start_configure(
+                    patches,
+                    None,
+                    false,
+                    state.caps.xwayland_enabled,
+                    &state.qh,
                 );
-                state.output_ctl.mode_to_head.insert(mid, hid);
             }
-            zwlr_output_head_v1::Event::Enabled { enabled } => head.enabled = enabled != 0,
-            zwlr_output_head_v1::Event::CurrentMode { mode } => head.current_mode = Some(mode.id()),
-            zwlr_output_head_v1::Event::Position { x, y } => head.position = (x, y),
-            zwlr_output_head_v1::Event::Transform {
-                transform: WEnum::Value(t),
-            } => {
-                head.transform = from_wl_transform(t);
-            }
-            zwlr_output_head_v1::Event::Scale { scale } => head.scale = scale,
-            zwlr_output_head_v1::Event::AdaptiveSync {
-                state: WEnum::Value(s),
-            } => {
-                head.adaptive_sync = matches!(s, AdaptiveSyncState::Enabled);
-            }
-            _ => {}
         }
+        _ => {}
+    }
+}, children: [
+    zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+]);
+
+river_dispatch!(ZwlrOutputHeadV1, (), |state, proxy, event, _d, _qh| {
+    let hid = proxy.id();
+    if let zwlr_output_head_v1::Event::Finished = event {
+        if let Some(h) = state.output_ctl.heads.remove(&hid) {
+            for mid in h.modes.keys() {
+                state.output_ctl.mode_to_head.remove(mid);
+            }
+            if h.proxy.version() >= 3 {
+                h.proxy.release();
+            }
+        }
+        return;
     }
 
-    wayland_client::event_created_child!(RiverApp, ZwlrOutputHeadV1, [
-        zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
-    ]);
-}
-
-impl Dispatch<ZwlrOutputModeV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &ZwlrOutputModeV1,
-        event: zwlr_output_mode_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        let mid = proxy.id();
-        let Some(hid) = state.output_ctl.mode_to_head.get(&mid).cloned() else {
-            return;
-        };
-        let Some(head) = state.output_ctl.heads.get_mut(&hid) else {
-            return;
-        };
-        match event {
-            zwlr_output_mode_v1::Event::Size { width, height } => {
-                if let Some(m) = head.modes.get_mut(&mid) {
-                    m.width = width;
-                    m.height = height;
-                }
-            }
-            zwlr_output_mode_v1::Event::Refresh { refresh } => {
-                if let Some(m) = head.modes.get_mut(&mid) {
-                    m.refresh_mhz = refresh;
-                }
-            }
-            zwlr_output_mode_v1::Event::Preferred => {
-                if let Some(m) = head.modes.get_mut(&mid) {
-                    m.preferred = true;
-                }
-            }
-            zwlr_output_mode_v1::Event::Finished => {
-                state.output_ctl.mode_to_head.remove(&mid);
-                if let Some(m) = head.modes.remove(&mid)
-                    && m.proxy.version() >= 3
-                {
-                    m.proxy.release();
-                }
-            }
-            _ => {}
+    let Some(head) = state.output_ctl.heads.get_mut(&hid) else {
+        return;
+    };
+    match event {
+        zwlr_output_head_v1::Event::Name { name } => head.name = Some(name),
+        zwlr_output_head_v1::Event::Description { description } => {
+            head.description = Some(description);
         }
+        zwlr_output_head_v1::Event::Mode { mode } => {
+            let mid = mode.id();
+            head.modes.insert(
+                mid.clone(),
+                WlrModeInfo {
+                    proxy: mode,
+                    width: 0,
+                    height: 0,
+                    refresh_mhz: 0,
+                    preferred: false,
+                },
+            );
+            state.output_ctl.mode_to_head.insert(mid, hid);
+        }
+        zwlr_output_head_v1::Event::Enabled { enabled } => head.enabled = enabled != 0,
+        zwlr_output_head_v1::Event::CurrentMode { mode } => head.current_mode = Some(mode.id()),
+        zwlr_output_head_v1::Event::Position { x, y } => head.position = (x, y),
+        zwlr_output_head_v1::Event::Transform {
+            transform: WEnum::Value(t),
+        } => {
+            head.transform = from_wl_transform(t);
+        }
+        zwlr_output_head_v1::Event::Scale { scale } => head.scale = scale,
+        zwlr_output_head_v1::Event::AdaptiveSync {
+            state: WEnum::Value(s),
+        } => {
+            head.adaptive_sync = matches!(s, AdaptiveSyncState::Enabled);
+        }
+        _ => {}
     }
-}
+}, children: [
+    zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+]);
 
-impl Dispatch<ZwlrOutputConfigurationV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &ZwlrOutputConfigurationV1,
-        event: zwlr_output_configuration_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
+river_dispatch!(ZwlrOutputModeV1, (), |state, proxy, event, _d, _qh| {
+    let mid = proxy.id();
+    let Some(hid) = state.output_ctl.mode_to_head.get(&mid).cloned() else {
+        return;
+    };
+    let Some(head) = state.output_ctl.heads.get_mut(&hid) else {
+        return;
+    };
+    match event {
+        zwlr_output_mode_v1::Event::Size { width, height } => {
+            if let Some(m) = head.modes.get_mut(&mid) {
+                m.width = width;
+                m.height = height;
+            }
+        }
+        zwlr_output_mode_v1::Event::Refresh { refresh } => {
+            if let Some(m) = head.modes.get_mut(&mid) {
+                m.refresh_mhz = refresh;
+            }
+        }
+        zwlr_output_mode_v1::Event::Preferred => {
+            if let Some(m) = head.modes.get_mut(&mid) {
+                m.preferred = true;
+            }
+        }
+        zwlr_output_mode_v1::Event::Finished => {
+            state.output_ctl.mode_to_head.remove(&mid);
+            if let Some(m) = head.modes.remove(&mid)
+                && m.proxy.version() >= 3
+            {
+                m.proxy.release();
+            }
+        }
+        _ => {}
+    }
+});
+
+river_dispatch!(
+    ZwlrOutputConfigurationV1,
+    (),
+    |state, proxy, event, _d, _qh| {
         proxy.destroy();
         let Some(mut batch) = state.output_ctl.pending_batch.take() else {
             return;
@@ -653,10 +617,10 @@ impl Dispatch<ZwlrOutputConfigurationV1, ()> for RiverApp {
                         &state.state.instance_id,
                         state.state.revision,
                         json!({ "changed": true, "outputs": eff.iter().map(|o| json!({
-                            "name": o.name, "enabled": o.enabled, "position": [o.x, o.y],
-                            "mode": { "width": o.width, "height": o.height, "refresh_mhz": o.refresh_mhz },
-                            "scale": o.scale, "transform": o.transform, "adaptive_sync": o.adaptive_sync
-                        })).collect::<Vec<_>>() }),
+                        "name": o.name, "enabled": o.enabled, "position": [o.x, o.y],
+                        "mode": { "width": o.width, "height": o.height, "refresh_mhz": o.refresh_mhz },
+                        "scale": o.scale, "transform": o.transform, "adaptive_sync": o.adaptive_sync
+                    })).collect::<Vec<_>>() }),
                     );
                     state.ipc.send_response(cid, &resp);
                 }
@@ -681,30 +645,25 @@ impl Dispatch<ZwlrOutputConfigurationV1, ()> for RiverApp {
                     );
                     let mut resp = resp;
                     resp.error.as_mut().unwrap().message = format!(
-                        "output configuration {kind}; surviving effective outputs: {}",
-                        serde_json::to_string(&eff.iter().map(|o| json!({
-                            "name": o.name, "enabled": o.enabled, "position": [o.x, o.y],
-                            "scale": o.scale, "transform": o.transform, "adaptive_sync": o.adaptive_sync
-                        })).collect::<Vec<_>>())
-                        .unwrap_or_default()
-                    );
+                    "output configuration {kind}; surviving effective outputs: {}",
+                    serde_json::to_string(&eff.iter().map(|o| json!({
+                        "name": o.name, "enabled": o.enabled, "position": [o.x, o.y],
+                        "scale": o.scale, "transform": o.transform, "adaptive_sync": o.adaptive_sync
+                    })).collect::<Vec<_>>())
+                    .unwrap_or_default()
+                );
                     state.ipc.send_response(cid, &resp);
                 }
             }
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<ZwlrOutputPowerV1, u32> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _proxy: &ZwlrOutputPowerV1,
-        event: zwlr_output_power_v1::Event,
-        wl_global: &u32,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
+river_dispatch!(
+    ZwlrOutputPowerV1,
+    u32,
+    |state, _p, event, wl_global, _qh| {
         if let zwlr_output_power_v1::Event::Mode {
             mode: WEnum::Value(m),
         } = event
@@ -713,7 +672,7 @@ impl Dispatch<ZwlrOutputPowerV1, u32> for RiverApp {
             *on = matches!(m, WlrPowerMode::On);
         }
     }
-}
+);
 
 wayland_client::delegate_noop!(RiverApp: ignore ZwlrOutputConfigurationHeadV1);
 wayland_client::delegate_noop!(RiverApp: ignore ZwlrOutputPowerManagerV1);

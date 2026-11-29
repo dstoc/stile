@@ -47,6 +47,22 @@ use input_ctl::InputController;
 use output_ctl::OutputController;
 use preview::DropPreview;
 
+macro_rules! river_dispatch {
+    ($proxy:path, $data:ty, |$state:ident, $p:ident, $ev:ident, $d:ident, $qh:ident| $body:block $(, children: [$($child:tt)*])?) => {
+        impl wayland_client::Dispatch<$proxy, $data> for crate::river::RiverApp {
+            fn event(
+                $state: &mut Self,
+                $p: &$proxy,
+                $ev: <$proxy as wayland_client::Proxy>::Event,
+                $d: &$data,
+                _: &wayland_client::Connection,
+                $qh: &wayland_client::QueueHandle<Self>,
+            ) $body
+            $(wayland_client::event_created_child!(crate::river::RiverApp, $proxy, [$($child)*]);)?
+        }
+    };
+}
+
 pub mod bindings;
 pub mod dispatch;
 pub mod input_ctl;

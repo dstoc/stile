@@ -4,7 +4,7 @@ use std::os::fd::AsFd;
 
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use wayland_client::backend::ObjectId;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Proxy, QueueHandle, WEnum};
 use xkbcommon::xkb;
 
 use crate::config::{ClickMethod as CfgClickMethod, TapButtonMap as CfgButtonMap, ValidatedConfig};
@@ -311,242 +311,167 @@ fn create_sealed_keymap_fd(keymap_text: &str) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-impl Dispatch<RiverInputManagerV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverInputManagerV1,
-        event: river_input_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let river_input_manager_v1::Event::InputDevice { id } = event {
-            state.input_ctl.devices.insert(
-                id.id(),
-                InputDeviceEntry {
-                    done: id.version() < 2,
-                    proxy: id,
-                    dev_type: None,
-                    applied_repeat: None,
-                },
-            );
-        }
+river_dispatch!(RiverInputManagerV1, (), |state, _p, event, _d, _qh| {
+    if let river_input_manager_v1::Event::InputDevice { id } = event {
+        state.input_ctl.devices.insert(
+            id.id(),
+            InputDeviceEntry {
+                done: id.version() < 2,
+                proxy: id,
+                dev_type: None,
+                applied_repeat: None,
+            },
+        );
     }
-    wayland_client::event_created_child!(RiverApp, RiverInputManagerV1, [
-        river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ()),
-    ]);
-}
+}, children: [
+    river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ()),
+]);
 
-impl Dispatch<RiverInputDeviceV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &RiverInputDeviceV1,
-        event: river_input_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use river_input_device_v1::Event as E;
-        let oid = proxy.id();
-        match event {
-            E::Removed => {
-                state.input_ctl.devices.remove(&oid);
-                proxy.destroy();
-            }
-            E::Type {
-                _type: WEnum::Value(t),
-            } => {
-                if let Some(dev) = state.input_ctl.devices.get_mut(&oid) {
-                    dev.dev_type = Some(t);
-                    if dev.done {
-                        apply_device_repeat(dev, desired_repeat(&state.state.config));
-                    }
-                }
-            }
-            E::Done => {
-                if let Some(dev) = state.input_ctl.devices.get_mut(&oid) {
-                    dev.done = true;
+river_dispatch!(RiverInputDeviceV1, (), |state, proxy, event, _d, _qh| {
+    use river_input_device_v1::Event as E;
+    let oid = proxy.id();
+    match event {
+        E::Removed => {
+            state.input_ctl.devices.remove(&oid);
+            proxy.destroy();
+        }
+        E::Type {
+            _type: WEnum::Value(t),
+        } => {
+            if let Some(dev) = state.input_ctl.devices.get_mut(&oid) {
+                dev.dev_type = Some(t);
+                if dev.done {
                     apply_device_repeat(dev, desired_repeat(&state.state.config));
                 }
             }
-            _ => {}
         }
-    }
-}
-
-impl Dispatch<RiverXkbConfigV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverXkbConfigV1,
-        event: river_xkb_config_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let river_xkb_config_v1::Event::XkbKeyboard { id } = event {
-            if let Some((km, _)) = &state.input_ctl.active_keymap {
-                id.set_keymap(km);
+        E::Done => {
+            if let Some(dev) = state.input_ctl.devices.get_mut(&oid) {
+                dev.done = true;
+                apply_device_repeat(dev, desired_repeat(&state.state.config));
             }
-            state.input_ctl.xkb_keyboards.insert(id.id(), id);
         }
+        _ => {}
     }
-    wayland_client::event_created_child!(RiverApp, RiverXkbConfigV1, [
-        river_xkb_config_v1::EVT_XKB_KEYBOARD_OPCODE => (RiverXkbKeyboardV1, ()),
-    ]);
-}
+});
 
-impl Dispatch<RiverXkbKeymapV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &RiverXkbKeymapV1,
-        event: river_xkb_keymap_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use river_xkb_keymap_v1::Event as E;
-        let matches = state
-            .input_ctl
-            .pending_keymap
-            .as_ref()
-            .is_some_and(|(p, _)| p.id() == proxy.id());
-        match event {
-            E::Success => {
-                if matches && let Some((km, tag)) = state.input_ctl.pending_keymap.take() {
-                    for kb in state.input_ctl.xkb_keyboards.values() {
-                        kb.set_keymap(&km);
-                    }
-                    if let Some((old, _)) = state.input_ctl.active_keymap.replace((km, tag)) {
-                        old.destroy();
-                    }
-                } else {
-                    proxy.destroy();
+river_dispatch!(RiverXkbConfigV1, (), |state, _p, event, _d, _qh| {
+    if let river_xkb_config_v1::Event::XkbKeyboard { id } = event {
+        if let Some((km, _)) = &state.input_ctl.active_keymap {
+            id.set_keymap(km);
+        }
+        state.input_ctl.xkb_keyboards.insert(id.id(), id);
+    }
+}, children: [
+    river_xkb_config_v1::EVT_XKB_KEYBOARD_OPCODE => (RiverXkbKeyboardV1, ()),
+]);
+
+river_dispatch!(RiverXkbKeymapV1, (), |state, proxy, event, _d, _qh| {
+    use river_xkb_keymap_v1::Event as E;
+    let matches = state
+        .input_ctl
+        .pending_keymap
+        .as_ref()
+        .is_some_and(|(p, _)| p.id() == proxy.id());
+    match event {
+        E::Success => {
+            if matches && let Some((km, tag)) = state.input_ctl.pending_keymap.take() {
+                for kb in state.input_ctl.xkb_keyboards.values() {
+                    kb.set_keymap(&km);
                 }
-            }
-            E::Failure { error_msg } => {
-                tracing::warn!("River rejected XKB keymap: {error_msg}");
-                if matches {
-                    state.input_ctl.pending_keymap = None;
+                if let Some((old, _)) = state.input_ctl.active_keymap.replace((km, tag)) {
+                    old.destroy();
                 }
+            } else {
                 proxy.destroy();
             }
         }
-    }
-}
-
-impl Dispatch<RiverXkbKeyboardV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &RiverXkbKeyboardV1,
-        event: river_xkb_keyboard_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let river_xkb_keyboard_v1::Event::Removed = event {
-            state.input_ctl.xkb_keyboards.remove(&proxy.id());
+        E::Failure { error_msg } => {
+            tracing::warn!("River rejected XKB keymap: {error_msg}");
+            if matches {
+                state.input_ctl.pending_keymap = None;
+            }
             proxy.destroy();
         }
     }
-}
+});
 
-impl Dispatch<RiverLibinputConfigV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        _p: &RiverLibinputConfigV1,
-        event: river_libinput_config_v1::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let river_libinput_config_v1::Event::LibinputDevice { id } = event {
-            let oid = id.id();
-            let entry = LibinputDeviceEntry::new(id);
-            let done = entry.done;
-            state.input_ctl.libinput_devices.insert(oid.clone(), entry);
-            if done {
+river_dispatch!(RiverXkbKeyboardV1, (), |state, proxy, event, _d, _qh| {
+    if let river_xkb_keyboard_v1::Event::Removed = event {
+        state.input_ctl.xkb_keyboards.remove(&proxy.id());
+        proxy.destroy();
+    }
+});
+
+river_dispatch!(RiverLibinputConfigV1, (), |state, _p, event, _d, qh| {
+    if let river_libinput_config_v1::Event::LibinputDevice { id } = event {
+        let oid = id.id();
+        let entry = LibinputDeviceEntry::new(id);
+        let done = entry.done;
+        state.input_ctl.libinput_devices.insert(oid.clone(), entry);
+        if done {
+            let cfg = state.state.config.clone();
+            state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
+        }
+    }
+}, children: [
+    river_libinput_config_v1::EVT_LIBINPUT_DEVICE_OPCODE => (RiverLibinputDeviceV1, ()),
+]);
+
+river_dispatch!(RiverLibinputDeviceV1, (), |state, proxy, event, _d, qh| {
+    use river_libinput_device_v1::Event as E;
+    let oid = proxy.id();
+    if let E::Removed = event {
+        state.input_ctl.libinput_devices.remove(&oid);
+        proxy.destroy();
+        return;
+    }
+    let Some(dev) = state.input_ctl.libinput_devices.get_mut(&oid) else {
+        return;
+    };
+    match event {
+        E::TapSupport { finger_count } => dev.tap_finger_count = finger_count,
+        E::TapDefault {
+            state: WEnum::Value(s),
+        } => dev.props[P_TAP].0 = Some(s as u32),
+        E::TapButtonMapDefault {
+            button_map: WEnum::Value(m),
+        } => dev.props[P_TAP_MAP].0 = Some(m as u32),
+        E::NaturalScrollSupport { supported } => dev.natural_scroll_supported = supported != 0,
+        E::NaturalScrollDefault {
+            state: WEnum::Value(s),
+        } => dev.props[P_NAT_SCROLL].0 = Some(s as u32),
+        E::ClickMethodSupport {
+            methods: WEnum::Value(m),
+        } => dev.click_methods_supported = m.bits(),
+        E::ClickMethodDefault {
+            method: WEnum::Value(m),
+        } => dev.props[P_CLICK_METHOD].0 = Some(m as u32),
+        E::ClickfingerButtonMapDefault {
+            button_map: WEnum::Value(m),
+        } => dev.props[P_CLICKFINGER_MAP].0 = Some(m as u32),
+        E::Done => {
+            let first_done = !dev.done;
+            dev.done = true;
+            if first_done {
                 let cfg = state.state.config.clone();
                 state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
             }
         }
+        _ => {}
     }
-    wayland_client::event_created_child!(RiverApp, RiverLibinputConfigV1, [
-        river_libinput_config_v1::EVT_LIBINPUT_DEVICE_OPCODE => (RiverLibinputDeviceV1, ()),
-    ]);
-}
+});
 
-impl Dispatch<RiverLibinputDeviceV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &RiverLibinputDeviceV1,
-        event: river_libinput_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        use river_libinput_device_v1::Event as E;
-        let oid = proxy.id();
-        if let E::Removed = event {
-            state.input_ctl.libinput_devices.remove(&oid);
-            proxy.destroy();
-            return;
-        }
-        let Some(dev) = state.input_ctl.libinput_devices.get_mut(&oid) else {
-            return;
-        };
-        match event {
-            E::TapSupport { finger_count } => dev.tap_finger_count = finger_count,
-            E::TapDefault {
-                state: WEnum::Value(s),
-            } => dev.props[P_TAP].0 = Some(s as u32),
-            E::TapButtonMapDefault {
-                button_map: WEnum::Value(m),
-            } => dev.props[P_TAP_MAP].0 = Some(m as u32),
-            E::NaturalScrollSupport { supported } => dev.natural_scroll_supported = supported != 0,
-            E::NaturalScrollDefault {
-                state: WEnum::Value(s),
-            } => dev.props[P_NAT_SCROLL].0 = Some(s as u32),
-            E::ClickMethodSupport {
-                methods: WEnum::Value(m),
-            } => dev.click_methods_supported = m.bits(),
-            E::ClickMethodDefault {
-                method: WEnum::Value(m),
-            } => dev.props[P_CLICK_METHOD].0 = Some(m as u32),
-            E::ClickfingerButtonMapDefault {
-                button_map: WEnum::Value(m),
-            } => dev.props[P_CLICKFINGER_MAP].0 = Some(m as u32),
-            E::Done => {
-                let first_done = !dev.done;
-                dev.done = true;
-                if first_done {
-                    let cfg = state.state.config.clone();
-                    state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
-                }
-            }
-            _ => {}
-        }
+river_dispatch!(RiverLibinputResultV1, (), |state, proxy, event, _d, _qh| {
+    use river_libinput_result_v1::Event as E;
+    let label = state
+        .input_ctl
+        .pending_results
+        .remove(&proxy.id())
+        .unwrap_or("libinput");
+    match event {
+        E::Unsupported => tracing::debug!("libinput setting {label} unsupported on device"),
+        E::Invalid => tracing::warn!("libinput setting {label} rejected as invalid"),
+        E::Success => {}
     }
-}
-
-impl Dispatch<RiverLibinputResultV1, ()> for RiverApp {
-    fn event(
-        state: &mut Self,
-        proxy: &RiverLibinputResultV1,
-        event: river_libinput_result_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use river_libinput_result_v1::Event as E;
-        let label = state
-            .input_ctl
-            .pending_results
-            .remove(&proxy.id())
-            .unwrap_or("libinput");
-        match event {
-            E::Unsupported => tracing::debug!("libinput setting {label} unsupported on device"),
-            E::Invalid => tracing::warn!("libinput setting {label} rejected as invalid"),
-            E::Success => {}
-        }
-    }
-}
+});
