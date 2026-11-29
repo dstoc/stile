@@ -213,7 +213,7 @@ impl DesktopState {
         };
 
         let mut swap_target_output: Option<OutputId> = None;
-        let changed = match cmd {
+        let mut changed = match cmd {
             Command::Focus { direction } => self.focus_direction(*direction),
             Command::FocusWindow { window } => self.focus_window_by_id(window)?,
             Command::FocusParent {} => self.focus_parent(),
@@ -293,6 +293,17 @@ impl DesktopState {
             | Command::Subscribe { .. } => false,
         };
 
+        if matches!(
+            cmd,
+            Command::Focus { .. }
+                | Command::FocusWindow { .. }
+                | Command::FocusLayer { .. }
+                | Command::Move { .. }
+        ) && let Some(wid) = self.focused_window.clone()
+        {
+            changed |= self.raise_floating_window(&wid);
+        }
+
         let mut scheduled_warp = false;
         if changed && want_warp {
             let goal = match swap_target_output {
@@ -351,6 +362,18 @@ impl DesktopState {
         self.hover.entered_window = None;
     }
 
+    fn raise_floating_window(&mut self, wid: &str) -> bool {
+        if let Some(Placement::Floating { workspace }) = self.windows.get(wid).map(|r| &r.placement)
+            && let Some(ws) = self.workspaces.get_mut(workspace)
+            && ws.floats.last().map(String::as_str) != Some(wid)
+        {
+            ws.floats.retain(|w| w != wid);
+            ws.floats.push(wid.to_owned());
+            return true;
+        }
+        false
+    }
+
     pub fn handle_window_interaction(&mut self, wid: &str) -> bool {
         self.pending_warp = None;
         if self.locked || self.exclusive_layer_focus || !self.is_window_eligible_for_focus(wid) {
@@ -358,14 +381,7 @@ impl DesktopState {
         }
         let mut changed = self.focused_window.as_deref() != Some(wid);
         self.focus_window_direct(wid);
-        if let Some(Placement::Floating { workspace }) = self.windows.get(wid).map(|r| &r.placement)
-            && let Some(ws) = self.workspaces.get_mut(workspace)
-            && ws.floats.last().map(String::as_str) != Some(wid)
-        {
-            ws.floats.retain(|w| w != wid);
-            ws.floats.push(wid.to_owned());
-            changed = true;
-        }
+        changed |= self.raise_floating_window(wid);
         changed
     }
 

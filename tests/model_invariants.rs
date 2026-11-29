@@ -1,5 +1,6 @@
 use stile::command::{
-    Axis, Command, Direction, FloatsOp, Point, Rect, SplitOp, ToggleMode, WorkspaceTarget,
+    Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,
+    WorkspaceTarget,
 };
 use stile::config::parse_and_validate;
 use stile::model::tree::NodeKind;
@@ -584,4 +585,79 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
             .unwrap_or_else(|e| panic!("invariant failed at step {step} (op {op}): {e}"));
         let _ = s.compute_frame_plan();
     }
+}
+
+#[test]
+fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
+    let mut s = setup_two_outputs();
+    s.add_window("t1".into(), None, None, None);
+    s.add_window("f1".into(), Some("google-chrome".into()), None, None);
+    s.add_window("f2".into(), Some("google-chrome".into()), None, None);
+    s.windows.get_mut("f1").unwrap().float_rect = Some(Rect::new(100, 100, 400, 300));
+    s.windows.get_mut("f2").unwrap().float_rect = Some(Rect::new(300, 100, 400, 300));
+
+    assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
+    assert_eq!(s.focused_window.as_deref(), Some("f2"));
+
+    // Keyboard directional focus raises the newly focused floating window to the top.
+    let outcome = s
+        .apply_command(
+            &Command::Focus {
+                direction: Direction::Left,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(outcome.changed);
+    assert_eq!(s.focused_window.as_deref(), Some("f1"));
+    assert_eq!(s.workspaces[&1].floats, vec!["f2", "f1"]);
+    let frame_order: Vec<String> = s
+        .compute_frame_plan()
+        .windows
+        .into_iter()
+        .map(|w| w.window)
+        .collect();
+    assert_eq!(frame_order, vec!["t1", "f2", "f1"]);
+
+    // Hover focus switches focus to f2 without raising it above f1.
+    s.observe_pointer_position(Point { x: 200, y: 200 }, Some("f1"));
+    s.observe_pointer_position(Point { x: 600, y: 200 }, Some("f2"));
+    assert_eq!(s.focused_window.as_deref(), Some("f2"));
+    assert_eq!(s.workspaces[&1].floats, vec!["f2", "f1"]);
+
+    // Explicit FocusWindow on an already-focused non-top float raises it and reports changed.
+    let outcome = s
+        .apply_command(
+            &Command::FocusWindow {
+                window: "f2".into(),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(outcome.changed);
+    assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
+
+    // FocusLayer switching from tiling back to floating keeps the focused float on top.
+    s.apply_command(
+        &Command::FocusLayer {
+            layer: LayerTarget::Tiled,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.focused_window.as_deref(), Some("t1"));
+    s.apply_command(
+        &Command::FocusLayer {
+            layer: LayerTarget::Floating,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.focused_window.as_deref(), Some("f2"));
+    assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
+    s.check_invariants().unwrap();
 }
