@@ -35,4 +35,4 @@ stile run --session nested --config examples/config.toml
 - [Architecture](docs/architecture.md)
 - [Configuration Reference](docs/configuration.md)
 - [CLI & IPC Reference](docs/cli.md)
-- Stile uses **5,983 production code lines** across 25 Rust files. The largest production file is 606 physical lines. [Counting method](docs/architecture.md#code-size)
+- Stile uses **6,093 production code lines** across 26 Rust files. The largest production file is 622 physical lines. [Counting method](docs/architecture.md#code-size)

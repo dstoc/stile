@@ -66,3 +66,19 @@ Response (`ok: true` / `ok: false`):
 ```
 
 Subscription events use `{"version":1,"instance":"...","revision":n,"event":"<name>","data":{...}}` (max request size `256 KiB`; slow subscribers exceeding `64` queued lines are dropped).
+
+## Watching workspaces on each output
+
+Run `stile subscribe workspace output modifiers` to follow the desktop over one connection. The first record is a `snapshot` at the latest committed revision. Its `data` includes the state fields, `config_generation`, and both lists below. Topic filters apply to subsequent records.
+
+| Event | Fields in `data` | When Stile sends it |
+| --- | --- | --- |
+| `workspace` | `focused_workspace`, `workspaces` | A workspace is allocated, pruned, reassigned, shown, hidden, or focused. |
+| `output` | `focused_output`, `outputs` | An output appears, disappears, changes configuration, gains or loses focus, or changes visible workspace. The rows have the same fields as `stile get outputs`. |
+| `modifiers` | `active_modifiers`, `mod_mask` | The held modifier bits change or a configuration reload changes the primary modifier. |
+
+Each workspace row contains `number`, `output` (connector name or `null` while parked), and `visible`. Rows are ordered by workspace number. To display the workspaces on a monitor, select rows with its connector name and highlight the visible row. A monitor's visible workspace stays in the list even when empty.
+
+Use `(active_modifiers & mod_mask) != 0` to check whether Mod is held.
+
+Each event carries the complete current value of its fields. Replace the corresponding list when an event arrives. Several topics can change at the same revision, so process every record in order. Reconnecting gives you a fresh snapshot.

@@ -1,5 +1,6 @@
 use super::objects::*;
 use serde_json::{Value, json};
+use wayland_client::Proxy;
 
 use super::{PendingManageAction, RiverApp, Shutdown, WindowMetadata, changed};
 use crate::command::{Command, CommandResult, Rect};
@@ -9,6 +10,7 @@ use crate::river::bindings::ESCAPE;
 
 impl RiverApp {
     pub fn on_manage_start(&mut self) {
+        self.txn.managed = true;
         if let Some(locked) = self.txn.lock_change.take() {
             self.state.locked = locked;
             if locked {
@@ -56,18 +58,32 @@ impl RiverApp {
                 self.cancel_active_grab();
             }
         }
+        let mut awaiting_name = false;
         let mut outputs: Vec<_> = self
             .outputs
             .values_mut()
             .filter_map(|out| {
                 let (x, y) = out.pos?;
                 let (w, h) = out.dims?;
-                let name = out
+                let wl = out
                     .wl_output_name
-                    .and_then(|id| self.output_ctl.globals.get(&id)?.name.as_deref());
+                    .and_then(|id| self.output_ctl.globals.get(&id));
+                if out.model_id.is_none()
+                    && wl.is_none_or(|wl| wl.wl.version() >= 4 && wl.name.is_none())
+                {
+                    awaiting_name = true;
+                    return None;
+                }
+                let name = wl.and_then(|wl| wl.name.as_deref());
                 Some((out, Rect::new(x, y, w, h), name))
             })
             .collect();
+        // A connector name can arrive a cycle later. Restore and run hooks only
+        // after adopting the initial outputs and windows together.
+        if awaiting_name && self.startup.is_some() {
+            self.extensions.wm.manage_finish();
+            return;
+        }
         // Adopt new outputs in name order before updating geometry on known outputs.
         outputs.sort_by_key(|(out, _, name)| (out.model_id.is_some(), name.unwrap_or_default()));
         for (out, full, name) in outputs {
