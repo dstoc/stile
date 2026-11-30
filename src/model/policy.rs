@@ -1,23 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
-
-use crate::command::{Axis, Command, Point, Rect, ToggleMode, WarpTarget};
-use crate::model::tree::{NodeId, NodeKind, WindowId};
+use crate::command::{Axis, Command, Point, Rect, ToggleMode};
+use crate::model::tree::{NodeId, WindowId};
 use crate::model::workspaces::centered_float_rect;
 use crate::model::{
-    DesiredFramePlan, DesiredWindowPresentation, DesktopState, OutputId, PendingWarp, Placement,
-    WarpGoal, WindowRecord, WorkspaceState,
+    DesiredFramePlan, DesiredWindowPresentation, DesktopState, Placement, WarpGoal, WindowRecord,
+    WorkspaceState,
 };
 
-#[derive(Debug, Clone, Default)]
-pub struct CommandOutcome {
-    pub changed: bool,
-    pub result: Value,
-    pub needs_warp_on_render: bool,
-}
-
 impl DesktopState {
+    pub(super) fn placed_window(&self, wid: &str) -> Result<(&WindowRecord, u32), String> {
+        let rec = self
+            .windows
+            .get(wid)
+            .ok_or_else(|| format!("window '{wid}' not found"))?;
+        let ws = rec
+            .workspace()
+            .ok_or_else(|| format!("window '{wid}' is stashed"))?;
+        Ok((rec, ws))
+    }
+
     pub fn add_window(
         &mut self,
         id: WindowId,
@@ -25,73 +27,51 @@ impl DesktopState {
         title: Option<String>,
         parent: Option<WindowId>,
     ) {
-        if self.windows.contains_key(&id) {
-            return;
+        if !self.windows.contains_key(&id) {
+            self.adopt_window(WindowRecord {
+                id,
+                app_id,
+                title,
+                parent,
+                ..WindowRecord::default()
+            });
         }
+    }
 
-        let target_ws = self.initial_workspace_for_new_window(parent.as_deref());
-        let parent_stashed = parent
-            .as_deref()
-            .and_then(|pid| self.windows.get(pid))
-            .is_some_and(|p| p.is_stashed());
-
-        let rule_float = app_id.as_deref().and_then(|a| self.match_float_rule(a));
-        let should_float = parent.is_some() || rule_float == Some(true);
+    pub(super) fn adopt_window(&mut self, mut record: WindowRecord) {
+        let id = record.id.clone();
+        let parent = record.parent.as_deref();
+        let parent_record = parent.and_then(|id| self.windows.get(id));
+        let parent_stashed = parent_record.is_some_and(WindowRecord::is_stashed);
+        let parent_ws = parent_record.and_then(WindowRecord::workspace);
+        let target_ws = parent_ws.unwrap_or_else(|| self.default_workspace());
+        let rule_float = self.should_float(record.app_id.as_deref());
+        let should_float = parent.is_some() || rule_float;
         let usable = self.workspace_usable_rect(target_ws);
 
-        if parent_stashed {
-            self.windows.insert(
-                id.clone(),
-                WindowRecord::new(
-                    id.clone(),
-                    app_id,
-                    title,
-                    parent,
-                    Placement::Stashed,
-                    Some(centered_float_rect(usable)),
-                ),
-            );
-            self.stash.push(id);
-            return;
-        }
-
-        if should_float {
-            let rect = centered_float_rect(usable);
-            self.windows.insert(
-                id.clone(),
-                WindowRecord::new(
-                    id.clone(),
-                    app_id,
-                    title,
-                    parent,
-                    Placement::Floating {
-                        workspace: target_ws,
-                    },
-                    Some(rect),
-                ),
-            );
-            self.ensure_workspace_exists(target_ws);
+        record.placement = if parent_stashed {
+            self.stash.push(id.clone());
+            Placement::Stashed
+        } else if should_float {
             self.workspaces
                 .get_mut(&target_ws)
                 .unwrap()
                 .floats
                 .push(id.clone());
+            Placement::Floating(target_ws)
         } else {
-            let nid = self.insert_new_tiled_window(target_ws, id.clone());
-            self.windows.insert(
-                id.clone(),
-                WindowRecord::new(
-                    id.clone(),
-                    app_id,
-                    title,
-                    parent,
-                    Placement::Tiled {
-                        workspace: target_ws,
-                        node: nid,
-                    },
-                    None,
-                ),
-            );
+            Placement::Tiled(
+                target_ws,
+                self.insert_new_tiled_window(target_ws, id.clone()),
+            )
+        };
+        record.float_rect = should_float.then(|| centered_float_rect(usable));
+        record.rules_applied = record.app_id.is_some();
+        record.desired_fullscreen = false;
+        record.tiling_anchor = None;
+        self.windows.insert(id.clone(), record);
+        if parent_stashed {
+            return;
         }
 
         if self.visible_workspaces().contains(&target_ws)
@@ -119,34 +99,32 @@ impl DesktopState {
         title: Option<String>,
         parent: Option<WindowId>,
     ) {
+        let first_float = self.should_float(app_id.as_deref());
+        let stashed_parent = parent
+            .as_ref()
+            .and_then(|p| self.windows.get(p))
+            .is_some_and(WindowRecord::is_stashed);
         let Some(rec) = self.windows.get_mut(id) else {
             return;
         };
-        if let Some(t) = title {
-            rec.title = Some(t);
+        let reparented = parent.is_some() && rec.parent != parent;
+        let first_app_id = app_id.is_some() && !rec.rules_applied;
+        if title.is_some() {
+            rec.title = title;
         }
-        let parent_changed = parent.is_some() && rec.parent != parent;
-        if let Some(p) = parent {
-            rec.parent = Some(p);
+        if parent.is_some() {
+            rec.parent = parent;
         }
-        let first_app_id = !rec.rules_applied && app_id.is_some();
-        if let Some(a) = app_id {
-            rec.app_id = Some(a);
+        if app_id.is_some() {
+            rec.app_id = app_id;
+            rec.rules_applied = true;
         }
-
         if first_app_id {
-            let app = self.windows[id].app_id.clone().unwrap();
-            self.windows.get_mut(id).unwrap().rules_applied = true;
-            if self.match_float_rule(&app) == Some(true)
-                && matches!(self.windows[id].placement, Placement::Tiled { .. })
-            {
+            if first_float && matches!(rec.placement, Placement::Tiled(..)) {
                 let _ = self.set_window_floating(id, ToggleMode::On);
             }
-        } else if parent_changed
-            && let Some(pid) = self.windows[id].parent.clone()
-            && self.windows.get(&pid).is_some_and(|p| p.is_stashed())
-        {
-            self.stash_window_and_family(id);
+        } else if reparented && stashed_parent {
+            self.relocate_family(id, None);
         }
     }
 
@@ -164,38 +142,25 @@ impl DesktopState {
         }
         self.stash.retain(|w| w != id);
 
-        match rec.placement {
-            Placement::Tiled { workspace, node } => {
-                if let Some(ws) = self.workspaces.get_mut(&workspace) {
-                    ws.focus_history.retain(|w| w != id);
-                    if ws.tree.remove_leaf(node).is_ok()
-                        && self.focused_window.as_deref() == Some(id)
-                    {
-                        self.focused_window = None;
-                    }
-                }
-            }
-            Placement::Floating { workspace } => {
-                if let Some(ws) = self.workspaces.get_mut(&workspace) {
-                    ws.floats.retain(|w| w != id);
-                    ws.focus_history.retain(|w| w != id);
-                }
-            }
-            Placement::Stashed => {}
+        if let Some(ws) = rec.workspace().and_then(|n| self.workspaces.get_mut(&n)) {
+            ws.remove_member(&mut self.layout, id, &rec.placement);
         }
-
         if self.focused_window.as_deref() == Some(id) {
             self.focused_window = None;
         }
-        if let Some(pw) = &self.pending_warp
-            && pw.goal == WarpGoal::FocusedWindow
-            && self.focused_window.is_none()
-        {
+        if self.pending_warp == Some(WarpGoal::FocusedWindow) && self.focused_window.is_none() {
             self.pending_warp = None;
         }
 
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        self.settle_workspaces();
+    }
+
+    pub(crate) fn command_window(&self, window: &Option<String>) -> Result<String, String> {
+        window
+            .as_ref()
+            .or(self.focused_window.as_ref())
+            .cloned()
+            .ok_or_else(|| "no target window".into())
     }
 
     pub fn apply_command(
@@ -203,153 +168,59 @@ impl DesktopState {
         cmd: &Command,
         warp_override: Option<bool>,
         from_keyboard: bool,
-    ) -> Result<CommandOutcome, String> {
+    ) -> Result<bool, String> {
         if self.locked && !cmd.is_allowed_when_locked() {
             return Err("session is locked".into());
         }
 
-        let want_warp = match warp_override {
-            Some(w) => w,
-            None => from_keyboard && self.config.raw.keyboard.warp && cmd.default_keyboard_warp(),
-        };
+        let explicit_warp = matches!(cmd, Command::CursorWarp { .. });
+        let want_warp = explicit_warp
+            || warp_override.unwrap_or_else(|| {
+                from_keyboard && self.config.raw.keyboard.warp && cmd.default_keyboard_warp()
+            });
 
-        let mut swap_target_output: Option<OutputId> = None;
-        let mut changed = match cmd {
-            Command::Focus { direction } => self.focus_direction(*direction),
-            Command::FocusWindow { window } => self.focus_window_by_id(window)?,
-            Command::FocusLayer { layer } => self.focus_layer(*layer),
-            Command::Move { direction } => self.move_direction(*direction)?,
-            Command::Split { axis } => self.split_op(*axis),
-            Command::SplitNext { axis } => {
-                self.next_split_axis = Some(*axis);
-                true
-            }
-            Command::Floating { mode, window } => {
-                let target = window
-                    .clone()
-                    .or_else(|| self.focused_window.clone())
-                    .ok_or("no target window")?;
-                self.set_window_floating(&target, *mode)?
-            }
-            Command::Fullscreen { mode, window } => {
-                let target = window
-                    .clone()
-                    .or_else(|| self.focused_window.clone())
-                    .ok_or("no target window")?;
-                self.set_window_fullscreen(&target, *mode)?
-            }
-            Command::Workspace { target } => self.switch_workspace(*target)?,
-            Command::MoveToWorkspace { target, follow } => {
-                self.move_focused_to_workspace(*target, *follow)?
-            }
-            Command::WorkspaceMoveToOutput { output, direction } => {
-                self.move_workspace_to_output(output.as_deref(), *direction)?
-            }
-            Command::OutputFocus { direction } => self.focus_output_direction(*direction)?,
-            Command::OutputsSwapWorkspaces { outputs } => {
-                let (c, dst) = self.swap_outputs_workspaces(outputs.as_ref())?;
-                swap_target_output = dst;
-                c
-            }
-            Command::Floats { mode } => self.floats_op(*mode),
-            Command::CursorWarp {
-                target: WarpTarget::Focused,
-            } => {
-                self.pending_warp = Some(PendingWarp {
-                    goal: WarpGoal::FocusedWindow,
-                });
-                return Ok(CommandOutcome {
-                    changed: true,
-                    result: json!({ "changed": true, "warp_scheduled": true }),
-                    needs_warp_on_render: true,
-                });
-            }
-            Command::WindowGeometry { window, rect } => self.set_window_geometry(window, *rect)?,
-            Command::TreeSet { workspace, root } => self.set_workspace_tree(*workspace, root)?,
-            Command::BindingsPassthrough { mode } => {
-                let next = match mode {
-                    ToggleMode::Toggle => !self.passthrough,
-                    ToggleMode::On => true,
-                    ToggleMode::Off => false,
-                };
-                let c = next != self.passthrough;
-                self.passthrough = next;
-                c
-            }
-            Command::Close { .. }
-            | Command::Spawn { .. }
-            | Command::Reload {}
-            | Command::Restart { .. }
-            | Command::Exit {}
-            | Command::OutputPower { .. }
-            | Command::OutputConfigure { .. }
-            | Command::OutputsConfigure { .. }
-            | Command::Get { .. }
-            | Command::Subscribe { .. } => false,
-        };
-
-        if matches!(
-            cmd,
-            Command::Focus { .. }
-                | Command::FocusWindow { .. }
-                | Command::FocusLayer { .. }
-                | Command::Move { .. }
-        ) && let Some(wid) = self.focused_window.clone()
+        let mut changed = explicit_warp || cmd.apply_to(self)?;
+        if cmd.raises_focused()
+            && let Some(wid) = self.focused_window.clone()
         {
             changed |= self.raise_floating_window(&wid);
         }
 
-        let mut scheduled_warp = false;
         if changed && want_warp {
-            let goal = match swap_target_output {
-                Some(oid) => WarpGoal::OutputCenter(oid),
-                None => WarpGoal::FocusedWindow,
-            };
-            self.pending_warp = Some(PendingWarp { goal });
-            scheduled_warp = true;
+            let output = self
+                .focused_output
+                .filter(|_| matches!(cmd, Command::OutputsSwapWorkspaces { .. }));
+            self.pending_warp =
+                Some(output.map_or(WarpGoal::FocusedWindow, WarpGoal::OutputCenter));
         }
 
-        Ok(CommandOutcome {
-            changed,
-            result: json!({ "changed": changed }),
-            needs_warp_on_render: scheduled_warp,
-        })
+        Ok(changed)
     }
 
     pub fn observe_pointer_position(&mut self, pos: Point, entered: Option<&str>) {
-        let displaced = self.hover.last_pointer_pos.is_some_and(|p| p != pos);
-        if displaced && self.hover.expected_warp_pos != Some(pos) {
+        let moved = self
+            .hover
+            .last_pointer_pos
+            .replace(pos)
+            .is_some_and(|p| p != pos);
+        let warped = self.hover.expected_warp_pos == Some(pos);
+        if warped {
+            self.hover.expected_warp_pos = None;
+        } else if moved {
             self.pending_warp = None;
         }
-
-        let warp_consumed = if self.hover.expected_warp_pos == Some(pos) {
-            self.hover.expected_warp_pos = None;
-            true
-        } else {
-            false
-        };
-
-        let entered_changed = entered.map(str::to_owned) != self.hover.entered_window;
-        if let Some(w) = entered {
-            self.hover.entered_window = Some(w.to_owned());
-        }
-        self.hover.last_pointer_pos = Some(pos);
-
-        if warp_consumed
-            || !displaced
-            || !entered_changed
-            || !self.config.raw.mouse.focus_follows_mouse
-            || self.locked
-            || self.grab_active
-            || self.exclusive_layer_focus
-        {
-            return;
-        }
-
         if let Some(wid) = entered
-            && self.is_window_eligible_for_focus(wid)
+            && self.hover.entered_window.as_deref() != Some(wid)
         {
-            self.focus_window_direct(wid);
+            self.hover.entered_window = Some(wid.to_owned());
+            if moved
+                && !warped
+                && self.can_warp()
+                && self.config.raw.mouse.focus_follows_mouse
+                && self.is_window_eligible_for_focus(wid)
+            {
+                self.focus_window_direct(wid);
+            }
         }
     }
 
@@ -358,23 +229,23 @@ impl DesktopState {
     }
 
     fn raise_floating_window(&mut self, wid: &str) -> bool {
-        if let Some(Placement::Floating { workspace }) = self.windows.get(wid).map(|r| &r.placement)
-            && let Some(ws) = self.workspaces.get_mut(workspace)
-            && ws.floats.last().map(String::as_str) != Some(wid)
-        {
-            ws.floats.retain(|w| w != wid);
-            ws.floats.push(wid.to_owned());
-            return true;
-        }
-        false
+        let Some(Placement::Floating(number)) = self.windows.get(wid).map(|w| &w.placement) else {
+            return false;
+        };
+        self.workspaces.get_mut(number).is_some_and(|ws| {
+            ws.floats.last().is_none_or(|w| w != wid)
+                && super::promote(&mut ws.floats, wid.to_owned())
+        })
+    }
+
+    fn can_warp(&self) -> bool {
+        !self.locked && !self.grab_active && !self.exclusive_layer_focus
     }
 
     /// Schedule a delayed warp to the currently focused window when eligible.
     pub fn schedule_focused_window_warp(&mut self) {
-        if !self.locked && !self.grab_active && !self.exclusive_layer_focus {
-            self.pending_warp = Some(PendingWarp {
-                goal: WarpGoal::FocusedWindow,
-            });
+        if self.can_warp() {
+            self.pending_warp = Some(WarpGoal::FocusedWindow);
         }
     }
 
@@ -390,260 +261,151 @@ impl DesktopState {
     }
 
     pub fn take_ready_warp_target(&mut self) -> Option<Point> {
-        if self.locked || self.grab_active || self.exclusive_layer_focus {
-            self.pending_warp = None;
+        let goal = self.pending_warp.take()?;
+        if !self.can_warp() {
             return None;
         }
-        let warp = self.pending_warp.take()?;
-        let pt = match warp.goal {
-            WarpGoal::OutputCenter(oid) => self.outputs.get(&oid).map(|o| o.full_rect.center()),
-            WarpGoal::FocusedWindow => {
-                if let Some(fwin) = &self.focused_window {
-                    let plan = self.compute_frame_plan();
-                    plan.windows
-                        .iter()
-                        .find(|p| p.window == *fwin && p.visible)
-                        .map(|p| {
-                            if let Some((ow, oh)) = self.windows[fwin].observed_dimensions
-                                && !self.windows[fwin].is_floating()
-                            {
-                                let w = ow.min(p.rect.width).max(1);
-                                let h = oh.min(p.rect.height).max(1);
-                                Rect::new(p.rect.x, p.rect.y, w, h).center()
-                            } else {
-                                p.rect.center()
-                            }
-                        })
-                } else {
-                    self.focused_output
-                        .and_then(|oid| self.outputs.get(&oid))
-                        .map(|o| o.full_rect.center())
+        let pt = match (goal, self.focused_window.as_ref()) {
+            (WarpGoal::FocusedWindow, Some(w)) => {
+                let frame = self
+                    .compute_frame_plan()
+                    .windows
+                    .into_iter()
+                    .find(|p| p.visible && p.window == *w)?;
+                let mut r = frame.rect;
+                if !self.windows[w].is_floating()
+                    && let Some((width, height)) = self.windows[w].observed_dimensions
+                {
+                    r.width = width.min(r.width).max(1);
+                    r.height = height.min(r.height).max(1);
                 }
+                r.center()
+            }
+            (WarpGoal::OutputCenter(oid), _) => self.outputs.get(&oid)?.full_rect.center(),
+            (WarpGoal::FocusedWindow, None) => {
+                self.outputs.get(&self.focused_output?)?.full_rect.center()
             }
         };
-        if let Some(p) = pt {
-            self.hover.expected_warp_pos = Some(p);
-        }
-        pt
+        self.hover.expected_warp_pos = Some(pt);
+        Some(pt)
+    }
+
+    pub(crate) fn visible_layouts(
+        &self,
+    ) -> impl Iterator<Item = (&super::OutputState, &WorkspaceState)> {
+        self.outputs
+            .values()
+            .filter_map(|out| Some((out, self.workspaces.get(&out.visible_workspace)?)))
+    }
+
+    pub(crate) fn float_rects<'a>(
+        &'a self,
+        ws: &'a WorkspaceState,
+        usable: Rect,
+    ) -> impl Iterator<Item = (&'a str, Rect)> {
+        ws.floats
+            .iter()
+            .map(move |wid| (wid.as_str(), self.windows[wid].float_rect_on(usable, false)))
     }
 
     pub fn compute_frame_plan(&self) -> DesiredFramePlan {
-        let mut presentations = Vec::with_capacity(self.windows.len());
-        let mut workspace_rects: BTreeMap<WindowId, Rect> = BTreeMap::new();
-        let mut visible_order_per_output: Vec<(OutputId, u32)> = Vec::new();
-
-        for (&oid, out) in &self.outputs {
-            visible_order_per_output.push((oid, out.visible_workspace));
-            if let Some(ws) = self.workspaces.get(&out.visible_workspace) {
-                for (wid, r) in ws.tree.compute_layout(out.usable_rect) {
-                    workspace_rects.insert(wid, r);
+        let shown = |wid: &str, rect| DesiredWindowPresentation {
+            window: wid.to_owned(),
+            rect,
+            visible: true,
+            ..Default::default()
+        };
+        let mut windows = Vec::with_capacity(self.windows.len());
+        let mut focused_window = self.focused_window.clone();
+        for (out, ws) in self.visible_layouts() {
+            let floats = self.float_rects(ws, out.usable_rect);
+            if let Some(full) = self.active_fullscreen_on_workspace(out.visible_workspace) {
+                let mut root = shown(&full, out.full_rect);
+                let index = windows.len();
+                root.inform_fullscreen = true;
+                windows.push(root);
+                let mut keeps_focus = false;
+                for (wid, rect) in floats.filter(|(w, _)| self.is_descendant_of(w, &full)) {
+                    keeps_focus |= self.focused_window.as_deref() == Some(wid);
+                    windows.push(shown(wid, rect));
                 }
+                if windows.len() == index + 1 {
+                    windows[index].native_fullscreen_output = Some(out.id);
+                } else if !keeps_focus && self.focused_output == Some(out.id) {
+                    focused_window = windows.last().map(|p| p.window.clone());
+                }
+            } else {
+                windows.extend(self.layout.leaf_rects(ws.tree, out.usable_rect).map(
+                    |(_, w, rect)| {
+                        let mut tile = shown(w, rect);
+                        tile.visible = !rect.is_empty();
+                        tile.tiled_edges = tile.visible;
+                        tile
+                    },
+                ));
+                windows.extend(floats.map(|(w, r)| shown(w, r)));
             }
         }
-
-        let mut ordered_visible = BTreeSet::new();
-        let mut focused_override: Option<WindowId> = self.focused_window.clone();
-
-        for (oid, ws_num) in visible_order_per_output {
-            let out = &self.outputs[&oid];
-            let Some(ws) = self.workspaces.get(&ws_num) else {
-                continue;
-            };
-
-            if let Some(fs_wid) = self.active_fullscreen_on_workspace(ws_num) {
-                let dialogs = self.visible_transient_descendants(ws_num, &fs_wid);
-                let demoted = !dialogs.is_empty();
-                ordered_visible.insert(fs_wid.clone());
-                presentations.push(DesiredWindowPresentation {
-                    window: fs_wid.clone(),
-                    visible: true,
-                    rect: out.full_rect,
-                    tiled_edges: false,
-                    native_fullscreen_output: (!demoted).then_some(oid),
-                    inform_fullscreen: true,
-                });
-                for dlg in &dialogs {
-                    ordered_visible.insert(dlg.clone());
-                    let rect = self.windows[dlg]
-                        .float_rect
-                        .unwrap_or_else(|| centered_float_rect(out.usable_rect));
-                    presentations.push(DesiredWindowPresentation {
-                        window: dlg.clone(),
-                        visible: true,
-                        rect,
-                        tiled_edges: false,
-                        native_fullscreen_output: None,
-                        inform_fullscreen: false,
-                    });
-                }
-                if demoted
-                    && self.focused_output == Some(oid)
-                    && !dialogs
-                        .iter()
-                        .any(|d| self.focused_window.as_ref() == Some(d))
-                {
-                    focused_override = dialogs.last().cloned();
-                }
-                continue;
+        if windows.len() != self.windows.len() {
+            // Only build a membership index when some windows are off-screen.
+            let mut hidden: BTreeSet<_> = self.windows.keys().collect();
+            for p in &windows {
+                hidden.remove(&p.window);
             }
-
-            for (_, wid) in ws.tree.leaves() {
-                let rect = workspace_rects
-                    .get(&wid)
-                    .copied()
-                    .unwrap_or(Rect::new(0, 0, 0, 0));
-                let visible = !rect.is_empty();
-                ordered_visible.insert(wid.clone());
-                presentations.push(DesiredWindowPresentation {
-                    window: wid,
-                    visible,
-                    rect,
-                    tiled_edges: visible,
-                    native_fullscreen_output: None,
-                    inform_fullscreen: false,
-                });
-            }
-
-            for wid in &ws.floats {
-                let rect = self.windows[wid]
-                    .float_rect
-                    .unwrap_or_else(|| centered_float_rect(out.usable_rect));
-                ordered_visible.insert(wid.clone());
-                presentations.push(DesiredWindowPresentation {
-                    window: wid.clone(),
-                    visible: true,
-                    rect,
-                    tiled_edges: false,
-                    native_fullscreen_output: None,
-                    inform_fullscreen: false,
+            for w in hidden {
+                let rec = &self.windows[w];
+                windows.push(DesiredWindowPresentation {
+                    window: w.clone(),
+                    rect: rec.float_rect.unwrap_or(Rect::new(0, 0, 1, 1)),
+                    inform_fullscreen: rec.desired_fullscreen,
+                    ..Default::default()
                 });
             }
         }
-
-        for (wid, rec) in &self.windows {
-            if ordered_visible.contains(wid) {
-                continue;
-            }
-            presentations.push(DesiredWindowPresentation {
-                window: wid.clone(),
-                visible: false,
-                rect: rec.float_rect.unwrap_or(Rect::new(0, 0, 1, 1)),
-                tiled_edges: false,
-                native_fullscreen_output: None,
-                inform_fullscreen: rec.desired_fullscreen,
-            });
-        }
-
         DesiredFramePlan {
-            windows: presentations,
-            focused_window: focused_override,
+            windows,
+            focused_window,
         }
     }
 
     pub(crate) fn active_fullscreen_on_workspace(&self, ws_num: u32) -> Option<WindowId> {
         let ws = self.workspaces.get(&ws_num)?;
-        for wid in ws.focus_history.iter().rev() {
-            if let Some(rec) = self.windows.get(wid)
-                && rec.workspace() == Some(ws_num)
-                && rec.desired_fullscreen
-            {
-                return Some(wid.clone());
-            }
+        // Usually no window is fullscreen. Avoid walking the tree and cloning its IDs.
+        if !self.windows.values().any(|w| w.desired_fullscreen) {
+            return None;
         }
-        ws.floats
-            .iter()
-            .chain(ws.tree.leaves().iter().map(|(_, w)| w))
-            .find(|wid| self.windows[*wid].desired_fullscreen)
-            .cloned()
-    }
-
-    fn visible_transient_descendants(&self, ws_num: u32, root: &str) -> Vec<WindowId> {
-        let mut out = Vec::new();
-        for wid in &self.workspaces[&ws_num].floats {
-            if self.is_descendant_of(wid, root) {
-                out.push(wid.clone());
-            }
-        }
-        out
+        ws.preferred_window(&self.layout, ws.floats.iter(), |wid| {
+            self.windows
+                .get(wid)
+                .is_some_and(|rec| rec.desired_fullscreen && rec.workspace() == Some(ws_num))
+        })
     }
 
     pub(crate) fn is_descendant_of<'a>(&'a self, mut wid: &'a str, ancestor: &str) -> bool {
-        let mut steps = 0;
-        while let Some(rec) = self.windows.get(wid) {
-            let Some(pid) = rec.parent.as_deref() else {
-                return false;
+        for _ in 0..=self.windows.len() {
+            let Some(parent) = self.windows.get(wid).and_then(|w| w.parent.as_deref()) else {
+                break;
             };
-            if pid == ancestor {
+            if parent == ancestor {
                 return true;
             }
-            wid = pid;
-            steps += 1;
-            if steps > self.windows.len() {
-                return false;
-            }
+            wid = parent;
         }
         false
     }
 
-    pub fn is_window_eligible_for_focus(&self, wid: &str) -> bool {
-        let Some(rec) = self.windows.get(wid) else {
-            return false;
-        };
-        let Some(ws_num) = rec.workspace() else {
-            return false;
-        };
-        if !self.visible_workspaces().contains(&ws_num) {
-            return false;
+    fn default_workspace(&mut self) -> u32 {
+        if self.focused_output.is_none() {
+            self.focused_output = self.first_output_by_name();
         }
-        if let Some(fs) = self.active_fullscreen_on_workspace(ws_num)
-            && wid != fs
-            && !self.is_descendant_of(wid, &fs)
+        if let Some(n) = self
+            .focused_workspace_num()
+            .or_else(|| self.workspaces.keys().next().copied())
         {
-            return false;
-        }
-        if matches!(rec.placement, Placement::Tiled { .. })
-            && let Some(oid) = self.workspaces[&ws_num].assigned_output
-        {
-            let usable = self.outputs[&oid].usable_rect;
-            if let Some((_, rect)) = self.workspaces[&ws_num]
-                .tree
-                .compute_layout(usable)
-                .into_iter()
-                .find(|(w, _)| w == wid)
-            {
-                return !rect.is_empty();
-            }
-        }
-        true
-    }
-
-    fn initial_workspace_for_new_window(&mut self, parent: Option<&str>) -> u32 {
-        if let Some(pid) = parent
-            && let Some(prec) = self.windows.get(pid)
-            && let Some(pws) = prec.workspace()
-        {
-            return pws;
-        }
-        if let Some(ws) = self.focused_workspace_num() {
-            return ws;
-        }
-        if let Some(oid) = self.first_output_by_name() {
-            self.focused_output = Some(oid);
-            return self.outputs[&oid].visible_workspace;
-        }
-        if let Some(&n) = self.workspaces.keys().next() {
             return n;
         }
-        self.workspaces.insert(1, WorkspaceState::new(1, None));
+        self.workspaces.entry(1).or_default();
         1
-    }
-
-    fn ensure_workspace_exists(&mut self, ws_num: u32) {
-        if !self.workspaces.contains_key(&ws_num) {
-            let oid = self.focused_output.or_else(|| self.first_output_by_name());
-            self.workspaces
-                .insert(ws_num, WorkspaceState::new(ws_num, oid));
-        }
     }
 
     pub(crate) fn workspace_usable_rect(&self, ws_num: u32) -> Rect {
@@ -655,112 +417,36 @@ impl DesktopState {
             .unwrap_or(Rect::new(0, 0, 1280, 720))
     }
 
-    fn match_float_rule(&self, app_id: &str) -> Option<bool> {
+    fn should_float(&self, app_id: Option<&str>) -> bool {
         self.config
             .raw
             .window_rules
             .iter()
             .rev()
-            .find(|r| r.app_id == app_id)
-            .and_then(|r| r.floating)
+            .find(|r| Some(r.app_id.as_str()) == app_id)
+            .is_some_and(|rule| rule.floating == Some(true))
     }
 
     fn insert_new_tiled_window(&mut self, ws_num: u32, wid: WindowId) -> NodeId {
-        self.ensure_workspace_exists(ws_num);
-        let nid = self.alloc_node_id();
         let forced_axis = self.next_split_axis.take();
-
-        let target_leaf = self
+        let ws = &self.workspaces[&ws_num];
+        let target = self
             .focused_window
-            .as_ref()
-            .and_then(|f| self.windows.get(f))
-            .and_then(|rec| match rec.placement {
-                Placement::Tiled { workspace, node } if workspace == ws_num => Some(node),
-                _ => None,
-            })
-            .or_else(|| {
-                let ws = &self.workspaces[&ws_num];
-                ws.focus_history
-                    .iter()
-                    .rev()
-                    .find_map(|w| match self.windows.get(w).map(|r| &r.placement) {
-                        Some(Placement::Tiled { workspace, node }) if *workspace == ws_num => {
-                            Some(*node)
-                        }
-                        _ => None,
-                    })
-                    .or_else(|| ws.tree.first_leaf())
-            });
-
-        let Some(target) = target_leaf else {
-            self.workspaces
-                .get_mut(&ws_num)
-                .unwrap()
-                .tree
-                .insert_root_leaf(nid, wid);
-            return nid;
-        };
-
-        let parent_axis = self.workspaces[&ws_num]
-            .tree
-            .node(target)
-            .and_then(|n| n.parent)
-            .and_then(
-                |pid| match &self.workspaces[&ws_num].tree.nodes[&pid].kind {
-                    NodeKind::Split { axis, .. } => Some(*axis),
-                    _ => None,
-                },
-            );
+            .iter()
+            .chain(ws.focus_history.iter().rev())
+            .find_map(|w| self.windows.get(w)?.tiled_node_on(ws_num))
+            .or_else(|| self.layout.first_leaf(ws.tree));
+        let parent_axis = target.and_then(|node| self.layout.parent_axis(node));
         let axis = forced_axis.or(parent_axis).unwrap_or(Axis::Horizontal);
-        let force_new = forced_axis.is_some();
-
-        self.insert_leaf_beside_in_ws(ws_num, target, axis, true, force_new, (nid, wid))
-            .expect("target leaf must exist");
-        nid
-    }
-
-    pub(crate) fn insert_leaf_beside_in_ws(
-        &mut self,
-        ws_num: u32,
-        target: NodeId,
-        axis: Axis,
-        after: bool,
-        force_new: bool,
-        leaf: (NodeId, WindowId),
-    ) -> Result<NodeId, String> {
-        let mut next_id = self.next_node_id;
-        let mut alloc = || {
-            let id = NodeId(next_id);
-            next_id += 1;
-            id
-        };
-        let res = self
-            .workspaces
-            .get_mut(&ws_num)
-            .ok_or("workspace missing")?
-            .tree
-            .insert_leaf_beside(target, axis, after, force_new, leaf, &mut alloc);
-        self.next_node_id = next_id;
-        res
-    }
-
-    pub(crate) fn insert_leaf_beside_or_root(
-        &mut self,
-        ws_num: u32,
-        target: Option<(NodeId, Axis)>,
-        wid: WindowId,
-    ) -> Result<NodeId, String> {
-        let nid = self.alloc_node_id();
-        if let Some((target_id, axis)) = target {
-            self.insert_leaf_beside_in_ws(ws_num, target_id, axis, true, false, (nid, wid))?;
-        } else {
-            self.workspaces
-                .get_mut(&ws_num)
-                .ok_or("workspace missing")?
-                .tree
-                .insert_root_leaf(nid, wid);
-        }
-        Ok(nid)
+        let id = self.layout.leaf(wid);
+        self.layout.insert(
+            &mut self.workspaces.get_mut(&ws_num).unwrap().tree,
+            id,
+            target.map(|n| (n, axis)),
+            true,
+            forced_axis.is_some(),
+        );
+        id
     }
 
     pub(crate) fn exit_unrelated_fullscreen_if_needed(&mut self, ws_num: u32, wid: &str) {

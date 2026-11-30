@@ -508,9 +508,9 @@ Handle stale window/output IDs as ordinary errors. Clean up destroyed Wayland ob
 
 ## Measurement
 
-Count production Rust with a pinned code-line counter after normal formatting. Include the WM, CLI, protocol adapter, config/session code, handwritten build logic and copied/adapted implementation. Stile-specific companion code counts even if moved into another crate or repository.
+Count production Rust with the counter in `scripts/all-checks.sh` after normal formatting. Include the WM, CLI, protocol adapter, config/session code, handwritten build logic and copied/adapted implementation. Stile-specific companion code counts even if moved into another crate or repository.
 
-Exclude independently maintained dependencies, reproducibly generated protocol bindings, and genuine tests/fixtures. Report handwritten non-Rust production helpers separately and also charge them against the hard cap; moving logic into shell, templates or a private dependency is not a way around it.
+Exclude independently maintained dependencies, reproducibly generated protocol bindings, tests and fixtures, and example configuration scripts such as `examples/display.sh`. Report handwritten non-Rust production helpers separately and also charge them against the hard cap; moving logic into shell, templates or a private dependency is not a way around it.
 
 The 6,000-line goal is a design budget, not a validated implementation estimate. A fresh token-based count at Smithay commit `a38bb709a0400759b6a4fab6129e0f1dd72808c3` found 1,096 code lines in Smallvil's Rust source and 8,618 in Anvil's. That uses the Pygments Rust lexer to count physical lines containing non-comment/non-whitespace tokens. These are example sizes, not a lower bound or a forecast for Stile. Upstream describes Anvil as a testing ground, not a production backend library. [R15](https://github.com/Smithay/smithay/blob/a38bb709a0400759b6a4fab6129e0f1dd72808c3/GETTING_STARTED.md)
 

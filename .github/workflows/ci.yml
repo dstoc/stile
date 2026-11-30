@@ -1,0 +1,28 @@
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - name: Install Rust and headless test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git gcc rustup python zstd river wtype libxkbcommon xkeyboard-config pkgconf
+          mkdir -p /opt/tools/river-out/bin
+          ln -s /usr/bin/river /opt/tools/river-out/bin/river
+          river -version
+      - uses: actions/checkout@v4
+      - name: Install the repository toolchain
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/all-checks.sh

@@ -11,10 +11,7 @@ A Rust Wayland window manager client of River (`0.5.2`), separating pure layout/
 ## Build & Verify
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run -- config check --config examples/config.toml
+scripts/all-checks.sh
 ```
 
 In this repository's local headless test setup (see [agent-environment.md](file:///home/user/stile/agent-environment.md)), integration tests spawn `/opt/tools/river-out/bin/river` (`WLR_BACKENDS=headless WLR_RENDERER=pixman`) across isolated temporary runtime directories. Hardware-specific workflows (physical laptop touchpad button maps, custom XKB symbol `custom:hyper` hardware key presses, and portal screen-share dialogs) require live hardware qualification.
@@ -35,7 +32,7 @@ stile run --session nested --config examples/config.toml
 
 ## Documentation & Size Budget
 
-- [Architecture](file:///home/user/stile/docs/architecture.md)
-- [Configuration Reference](file:///home/user/stile/docs/configuration.md)
-- [CLI & IPC Reference](file:///home/user/stile/docs/cli.md)
-- Measured production size: **9,321** Rust code lines across 24 files (**10,033** physical lines; largest handwritten file: 908 physical lines) plus **14** code lines in [examples/display.sh](file:///home/user/stile/examples/display.sh) = **9,335 total production code lines** (cap: 10,000; per-file cap: 1,000).
+- [Architecture](docs/architecture.md)
+- [Configuration Reference](docs/configuration.md)
+- [CLI & IPC Reference](docs/cli.md)
+- Stile uses **5,983 production code lines** across 25 Rust files. The largest production file is 606 physical lines. [Counting method](docs/architecture.md#code-size)

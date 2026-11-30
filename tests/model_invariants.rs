@@ -1,4 +1,9 @@
+use stile::command::TreeKind;
 mod common;
+#[path = "model_invariants/layout.rs"]
+mod layout;
+#[path = "model_invariants/queries.rs"]
+mod queries;
 
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,
@@ -43,333 +48,6 @@ floating = true
 }
 
 #[test]
-fn leaf_move_to_workspace_and_adjacent_split_swap() {
-    let mut s = setup_two_outputs();
-    s.add_window("w1".into(), None, None, None);
-    s.add_window("w2".into(), None, None, None);
-    s.apply_command(
-        &Command::SplitNext {
-            axis: Axis::Vertical,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.add_window("w3".into(), None, None, None);
-    common::check_invariants(&s).unwrap();
-
-    // H[w1, V[w2, w3]]: moving focused w1 right swaps it with adjacent split V[w2, w3].
-    s.apply_command(
-        &Command::FocusWindow {
-            window: "w1".into(),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    assert!(
-        s.apply_command(
-            &Command::Move {
-                direction: Direction::Right,
-            },
-            None,
-            false,
-        )
-        .unwrap()
-        .changed
-    );
-    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080))
-        .into_iter()
-        .collect();
-    assert!(rects["w2"].x < rects["w1"].x && rects["w3"].x < rects["w1"].x);
-    assert_eq!(rects["w2"].x, rects["w3"].x);
-
-    // MoveToWorkspace moves only the focused leaf (w3), leaving w1 and w2 on ws 1.
-    s.apply_command(
-        &Command::FocusWindow {
-            window: "w3".into(),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.apply_command(
-        &Command::MoveToWorkspace {
-            target: WorkspaceTarget::Number(5),
-            follow: false,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    common::check_invariants(&s).unwrap();
-    assert_eq!(s.windows["w1"].workspace(), Some(1));
-    assert_eq!(s.windows["w2"].workspace(), Some(1));
-    assert_eq!(s.windows["w3"].workspace(), Some(5));
-
-    // Switch to ws 5 and verify floating toggle works on the moved leaf.
-    s.apply_command(
-        &Command::Workspace {
-            target: WorkspaceTarget::Number(5),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    assert_eq!(s.focused_window.as_deref(), Some("w3"));
-    s.apply_command(
-        &Command::Floating {
-            mode: ToggleMode::Toggle,
-            window: None,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    assert!(s.windows["w3"].is_floating());
-    common::check_invariants(&s).unwrap();
-}
-
-#[test]
-fn tree_set_reorganizes_rebalances_and_roundtrips() {
-    let mut s = setup_two_outputs();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.add_window("c".into(), None, None, None);
-
-    // Roundtripping the current spec is an idempotent no-op.
-    let spec = s.workspaces[&1].tree.to_spec().unwrap();
-    assert!(
-        !s.apply_command(
-            &Command::TreeSet {
-                workspace: Some(1),
-                root: spec,
-            },
-            None,
-            false,
-        )
-        .unwrap()
-        .changed
-    );
-
-    // Reorganize into H[V[c(1), a(2)] (default weight 1.0), b(3.0)] => 25% / 75% horizontally.
-    let next = TreeNodeSpec::Split {
-        axis: Axis::Horizontal,
-        children: vec![
-            TreeNodeSpec::Split {
-                axis: Axis::Vertical,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "c".into(),
-                        weight: Some(1.0),
-                    },
-                    TreeNodeSpec::Leaf {
-                        window: "a".into(),
-                        weight: Some(2.0),
-                    },
-                ],
-                weight: None,
-            },
-            TreeNodeSpec::Leaf {
-                window: "b".into(),
-                weight: Some(3.0),
-            },
-        ],
-        weight: None,
-    };
-    assert!(
-        s.apply_command(
-            &Command::TreeSet {
-                workspace: None,
-                root: next,
-            },
-            None,
-            false,
-        )
-        .unwrap()
-        .changed
-    );
-    common::check_invariants(&s).unwrap();
-
-    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080))
-        .into_iter()
-        .collect();
-    assert_eq!(rects["c"], Rect::new(0, 0, 480, 360));
-    assert_eq!(rects["a"], Rect::new(0, 360, 480, 720));
-    assert_eq!(rects["b"], Rect::new(480, 0, 1440, 1080));
-}
-
-#[test]
-fn tree_set_strict_validation_is_atomic() {
-    let mut s = setup_two_outputs();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.add_window("c".into(), None, None, None);
-    s.add_window("f1".into(), Some("google-chrome".into()), None, None);
-    s.apply_command(
-        &Command::Workspace {
-            target: WorkspaceTarget::Number(2),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.add_window("other".into(), None, None, None);
-
-    let before = s.workspaces[&1].tree.clone();
-    let leaf = |w: &str, weight: Option<f64>| TreeNodeSpec::Leaf {
-        window: w.into(),
-        weight,
-    };
-    let split = |children: Vec<TreeNodeSpec>, weight: Option<f64>| TreeNodeSpec::Split {
-        axis: Axis::Horizontal,
-        children,
-        weight,
-    };
-
-    let bad_specs = [
-        // Missing tiled window "c"
-        split(vec![leaf("a", None), leaf("b", None)], None),
-        // Duplicate "a"
-        split(
-            vec![
-                leaf("a", None),
-                leaf("a", None),
-                leaf("b", None),
-                leaf("c", None),
-            ],
-            None,
-        ),
-        // Unknown window
-        split(
-            vec![leaf("a", None), leaf("b", None), leaf("ghost", None)],
-            None,
-        ),
-        // Floating window on same workspace
-        split(
-            vec![
-                leaf("a", None),
-                leaf("b", None),
-                leaf("c", None),
-                leaf("f1", None),
-            ],
-            None,
-        ),
-        // Tiled window from workspace 2
-        split(
-            vec![
-                leaf("a", None),
-                leaf("b", None),
-                leaf("c", None),
-                leaf("other", None),
-            ],
-            None,
-        ),
-        // Single-child split
-        split(vec![leaf("a", None)], None),
-        // Zero, negative, and NaN weights (including on root)
-        split(
-            vec![leaf("a", Some(0.0)), leaf("b", None), leaf("c", None)],
-            None,
-        ),
-        split(
-            vec![leaf("a", Some(-1.0)), leaf("b", None), leaf("c", None)],
-            None,
-        ),
-        split(
-            vec![leaf("a", Some(f64::NAN)), leaf("b", None), leaf("c", None)],
-            None,
-        ),
-        split(
-            vec![leaf("a", None), leaf("b", None), leaf("c", None)],
-            Some(-1.0),
-        ),
-    ];
-
-    for root in bad_specs {
-        assert!(
-            s.set_workspace_tree(Some(1), &root).is_err(),
-            "expected invalid tree {root:?} to be rejected"
-        );
-        assert_eq!(s.workspaces[&1].tree, before);
-    }
-    assert!(s.set_workspace_tree(Some(99), &leaf("a", None)).is_err());
-    assert_eq!(s.workspaces[&1].tree, before);
-    common::check_invariants(&s).unwrap();
-}
-
-#[test]
-fn same_axis_insertion_distributes_space_and_reverses_on_close() {
-    let mut s = setup_two_outputs();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.add_window("c".into(), None, None, None);
-
-    let area = Rect::new(0, 0, 1920, 1080);
-    let rects = s.workspaces[&1].tree.compute_layout(area);
-    assert_eq!(rects.len(), 3);
-    for (_, r) in &rects {
-        assert_eq!(r.width, 640);
-    }
-
-    // Remove c and set custom 70% / 30% weights on [a, b].
-    s.remove_window("c");
-    s.apply_command(
-        &Command::TreeSet {
-            workspace: Some(1),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "a".into(),
-                        weight: Some(7.0),
-                    },
-                    TreeNodeSpec::Leaf {
-                        window: "b".into(),
-                        weight: Some(3.0),
-                    },
-                ],
-                weight: None,
-            },
-        },
-        None,
-        false,
-    )
-    .unwrap();
-
-    let by_win = |st: &DesktopState| -> std::collections::BTreeMap<_, _> {
-        st.workspaces[&1]
-            .tree
-            .compute_layout(area)
-            .into_iter()
-            .collect()
-    };
-    let custom = by_win(&s);
-    assert_eq!(custom["a"].width, 1344);
-    assert_eq!(custom["b"].width, 576);
-
-    // Focus b and open c: c gets 1/3 (640 px) while a and b retain their 7:3 ratio.
-    s.apply_command(&Command::FocusWindow { window: "b".into() }, None, false)
-        .unwrap();
-    s.add_window("c".into(), None, None, None);
-    let with_c = by_win(&s);
-    assert_eq!(with_c["a"].width, 896);
-    assert_eq!(with_c["b"].width, 384);
-    assert_eq!(with_c["c"].width, 640);
-
-    // Closing c restores exact 70% / 30% proportions.
-    s.remove_window("c");
-    let restored = by_win(&s);
-    assert_eq!(restored["a"].width, 1344);
-    assert_eq!(restored["b"].width, 576);
-    common::check_invariants(&s).unwrap();
-}
-
-#[test]
 fn checkpoint_roundtrip_preserves_full_desktop_state() {
     let mut s = setup_two_outputs();
     s.add_window("t1".into(), None, None, None);
@@ -378,29 +56,39 @@ fn checkpoint_roundtrip_preserves_full_desktop_state() {
     s.apply_command(
         &Command::TreeSet {
             workspace: Some(1),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "t1".into(),
-                        weight: Some(3.0),
-                    },
-                    TreeNodeSpec::Split {
-                        axis: Axis::Vertical,
-                        children: vec![
-                            TreeNodeSpec::Leaf {
-                                window: "t2".into(),
-                                weight: Some(1.0),
-                            },
-                            TreeNodeSpec::Leaf {
-                                window: "t3".into(),
-                                weight: Some(2.0),
-                            },
-                        ],
-                        weight: Some(1.0),
-                    },
-                ],
+            root: TreeNodeSpec::Weighted {
                 weight: None,
+                kind: TreeKind::Split {
+                    axis: Axis::Horizontal,
+                    children: vec![
+                        TreeNodeSpec::Weighted {
+                            weight: Some(3.0),
+                            kind: TreeKind::Leaf {
+                                window: "t1".into(),
+                            },
+                        },
+                        TreeNodeSpec::Weighted {
+                            weight: Some(1.0),
+                            kind: TreeKind::Split {
+                                axis: Axis::Vertical,
+                                children: vec![
+                                    TreeNodeSpec::Weighted {
+                                        weight: Some(1.0),
+                                        kind: TreeKind::Leaf {
+                                            window: "t2".into(),
+                                        },
+                                    },
+                                    TreeNodeSpec::Weighted {
+                                        weight: Some(2.0),
+                                        kind: TreeKind::Leaf {
+                                            window: "t3".into(),
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                },
             },
         },
         None,
@@ -494,12 +182,13 @@ fn checkpoint_roundtrip_preserves_full_desktop_state() {
     )
     .unwrap();
     s.revision = 42;
-    let layout_before = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let layout_before = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
 
     let raw_json = serde_json::to_string(&s.to_checkpoint()).unwrap();
     let cp: stile::model::checkpoint::DesktopCheckpoint = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(cp, s.to_checkpoint());
 
     let mut s2 = DesktopState::new("restarted", s.config.clone());
     s2.add_output(
@@ -534,9 +223,8 @@ fn checkpoint_roundtrip_preserves_full_desktop_state() {
     assert!(s2.windows["t4"].desired_fullscreen);
     assert_eq!(s2.windows["t4"].workspace(), s.windows["t4"].workspace());
     assert_eq!(
-        s2.workspaces[&1]
-            .tree
-            .compute_layout(Rect::new(0, 0, 1920, 1080)),
+        s2.layout
+            .compute_layout(s2.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080)),
         layout_before
     );
 }
@@ -675,6 +363,24 @@ fn accumulating_stash_across_workspaces_and_stashed_transient() {
 }
 
 #[test]
+fn learning_a_stashed_parent_unlinks_the_previous_tile() {
+    let mut s = setup_two_outputs();
+    s.add_window("parent".into(), Some("google-chrome".into()), None, None);
+    s.apply_command(
+        &Command::Floats {
+            mode: FloatsOp::Stash,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.add_window("child".into(), None, None, None);
+    s.update_window_metadata("child", None, None, Some("parent".into()));
+    assert_eq!(s.stash, ["parent", "child"]);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
 fn directional_focus_wrapping_and_monitor_swap_warp() {
     let mut s = setup_two_outputs();
     s.add_window("l1".into(), None, None, None);
@@ -700,15 +406,12 @@ fn directional_focus_wrapping_and_monitor_swap_warp() {
             true,
         )
         .unwrap();
-    assert!(out.changed);
-    assert!(out.needs_warp_on_render);
+    assert!(out);
+    assert!(s.pending_warp.is_some());
     assert_eq!(s.outputs[&2].visible_workspace, 1);
     assert_eq!(s.focused_output, Some(2));
     assert_eq!(s.focused_window.as_deref(), Some("l1"));
-    assert_eq!(
-        s.pending_warp.as_ref().map(|w| &w.goal),
-        Some(&WarpGoal::OutputCenter(2))
-    );
+    assert_eq!(s.pending_warp.as_ref(), Some(&WarpGoal::OutputCenter(2)));
     let warp_pt = s.take_ready_warp_target().unwrap();
     assert_eq!(warp_pt, Rect::new(1920, 0, 1280, 1024).center());
     common::check_invariants(&s).unwrap();
@@ -945,11 +648,10 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
             }
             8 | 16 => {
                 if let Some(ws_num) = s.focused_workspace_num() {
-                    let mut leaves: Vec<String> = s.workspaces[&ws_num]
-                        .tree
-                        .leaves()
-                        .into_iter()
-                        .map(|(_, w)| w)
+                    let mut leaves: Vec<String> = s
+                        .layout
+                        .leaves(s.workspaces[&ws_num].tree)
+                        .map(|(_, w)| w.to_owned())
                         .collect();
                     if !leaves.is_empty() {
                         for i in (1..leaves.len()).rev() {
@@ -959,26 +661,30 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                         let weights = [0.5, 1.0, 2.0];
                         let mut leaf_specs: Vec<TreeNodeSpec> = leaves
                             .into_iter()
-                            .map(|w| TreeNodeSpec::Leaf {
-                                window: w,
+                            .map(|w| TreeNodeSpec::Weighted {
                                 weight: Some(weights[(next_rand() as usize) % weights.len()]),
+                                kind: TreeKind::Leaf { window: w },
                             })
                             .collect();
                         let root = if leaf_specs.len() == 1 {
                             leaf_specs.pop().unwrap()
                         } else if leaf_specs.len() >= 3 && next_rand().is_multiple_of(2) {
                             let first = leaf_specs.remove(0);
-                            TreeNodeSpec::Split {
-                                axis: Axis::Horizontal,
-                                children: vec![
-                                    first,
-                                    TreeNodeSpec::Split {
-                                        axis: Axis::Vertical,
-                                        children: leaf_specs,
-                                        weight: Some(1.5),
-                                    },
-                                ],
+                            TreeNodeSpec::Weighted {
                                 weight: None,
+                                kind: TreeKind::Split {
+                                    axis: Axis::Horizontal,
+                                    children: vec![
+                                        first,
+                                        TreeNodeSpec::Weighted {
+                                            weight: Some(1.5),
+                                            kind: TreeKind::Split {
+                                                axis: Axis::Vertical,
+                                                children: leaf_specs,
+                                            },
+                                        },
+                                    ],
+                                },
                             }
                         } else {
                             let axis = if next_rand().is_multiple_of(2) {
@@ -986,10 +692,12 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                             } else {
                                 Axis::Vertical
                             };
-                            TreeNodeSpec::Split {
-                                axis,
-                                children: leaf_specs,
+                            TreeNodeSpec::Weighted {
                                 weight: None,
+                                kind: TreeKind::Split {
+                                    axis,
+                                    children: leaf_specs,
+                                },
                             }
                         };
                         s.apply_command(
@@ -1111,7 +819,7 @@ fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
             false,
         )
         .unwrap();
-    assert!(outcome.changed);
+    assert!(outcome);
     assert_eq!(s.focused_window.as_deref(), Some("f1"));
     assert_eq!(s.workspaces[&1].floats, vec!["f2", "f1"]);
     let frame_order: Vec<String> = s
@@ -1138,7 +846,7 @@ fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
             false,
         )
         .unwrap();
-    assert!(outcome.changed);
+    assert!(outcome);
     assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
 
     // FocusLayer switching from tiling back to floating keeps the focused float on top.
@@ -1188,20 +896,14 @@ floating = true
 
     // Visible tiled window schedules warp to its tiled center.
     s.add_window("t1".into(), None, None, None);
-    assert_eq!(
-        s.pending_warp.as_ref().map(|w| &w.goal),
-        Some(&WarpGoal::FocusedWindow)
-    );
+    assert_eq!(s.pending_warp.as_ref(), Some(&WarpGoal::FocusedWindow));
     let plan = s.compute_frame_plan();
     let t1_rect = plan.windows.iter().find(|w| w.window == "t1").unwrap().rect;
     assert_eq!(s.take_ready_warp_target(), Some(t1_rect.center()));
 
     // Visible floating window schedules warp to its float rect center.
     s.add_window("f1".into(), Some("google-chrome".into()), None, None);
-    assert_eq!(
-        s.pending_warp.as_ref().map(|w| &w.goal),
-        Some(&WarpGoal::FocusedWindow)
-    );
+    assert_eq!(s.pending_warp.as_ref(), Some(&WarpGoal::FocusedWindow));
     let f1_rect = s.windows["f1"].float_rect.unwrap();
     assert_eq!(s.take_ready_warp_target(), Some(f1_rect.center()));
 

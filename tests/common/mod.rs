@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use stile::model::tree::{NodeId, NodeKind, SplitTree, WindowId};
+use stile::model::tree::{Layout, Node, NodeId, NodeKind, WindowId};
 use stile::model::{DesktopState, Placement};
 
 pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
@@ -33,10 +33,8 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
         return Err("outputs exist but focused_output is None".into());
     }
 
+    let mut nodes = BTreeSet::new();
     for (&ws_num, ws) in &state.workspaces {
-        if ws.number != ws_num {
-            return Err(format!("workspace key/number mismatch at {ws_num}"));
-        }
         if let Some(oid) = ws.assigned_output {
             if !state.outputs.contains_key(&oid) {
                 return Err(format!(
@@ -49,18 +47,15 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
             ));
         }
 
-        let tree_wins = check_tree_invariants(&ws.tree)?;
+        let tree_wins = check_tree_invariants(&state.layout, ws.tree, &mut nodes)?;
         for wid in tree_wins {
             let rec = state
                 .windows
                 .get(&wid)
                 .ok_or_else(|| format!("tree window '{wid}' missing from windows map"))?;
             match rec.placement {
-                Placement::Tiled {
-                    workspace,
-                    node: nid,
-                } if workspace == ws_num => {
-                    if !ws.tree.nodes.contains_key(&nid) {
+                Placement::Tiled(workspace, nid) if workspace == ws_num => {
+                    if state.layout.node(nid).and_then(Node::window) != Some(&wid) {
                         return Err(format!("tiled window '{wid}' node missing in tree"));
                     }
                 }
@@ -78,7 +73,7 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
                 .windows
                 .get(wid)
                 .ok_or_else(|| format!("float '{wid}' missing from windows map"))?;
-            if rec.placement != (Placement::Floating { workspace: ws_num }) {
+            if rec.placement != (Placement::Floating(ws_num)) {
                 return Err(format!("placement mismatch for float '{wid}'"));
             }
             *owned_location_count.entry(wid.clone()).or_default() += 1;
@@ -95,6 +90,9 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
         }
     }
 
+    if nodes.len() != state.layout.0.iter().filter(|n| !n.is_removed()).count() {
+        return Err("orphan nodes in shared layout".into());
+    }
     let mut stashed_seen = BTreeSet::new();
     for wid in &state.stash {
         if !stashed_seen.insert(wid.clone()) {
@@ -138,66 +136,33 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
     Ok(())
 }
 
-fn check_tree_invariants(tree: &SplitTree) -> Result<BTreeSet<WindowId>, String> {
-    let mut seen_windows = BTreeSet::new();
-    let Some(root) = tree.root else {
-        if !tree.nodes.is_empty() {
-            return Err("empty root with non-empty nodes map".into());
+fn check_tree_invariants(
+    layout: &Layout,
+    root: Option<NodeId>,
+    seen: &mut BTreeSet<NodeId>,
+) -> Result<BTreeSet<WindowId>, String> {
+    let mut windows = BTreeSet::new();
+    if root.is_some_and(|id| layout.0[id].parent().is_some()) {
+        return Err("workspace root has a parent".into());
+    }
+    for id in root.into_iter().flat_map(|r| r.descendants(&layout.0)) {
+        let node = layout.node(id).ok_or("removed handle")?;
+        if !seen.insert(id) {
+            return Err("node reachable twice".into());
         }
-        return Ok(seen_windows);
-    };
-    let mut visited = BTreeSet::new();
-    check_node(tree, root, None, &mut visited, &mut seen_windows)?;
-    if visited.len() != tree.nodes.len() {
-        return Err("unreachable orphan nodes in SplitTree".into());
-    }
-    Ok(seen_windows)
-}
-
-fn check_node(
-    tree: &SplitTree,
-    id: NodeId,
-    expected_parent: Option<NodeId>,
-    visited: &mut BTreeSet<NodeId>,
-    seen_windows: &mut BTreeSet<WindowId>,
-) -> Result<(), String> {
-    if !visited.insert(id) {
-        return Err(format!("cycle detected at node {}", id.0));
-    }
-    let node = tree
-        .nodes
-        .get(&id)
-        .ok_or_else(|| format!("missing node {}", id.0))?;
-    if node.id != id {
-        return Err(format!("node key/id mismatch at {}", id.0));
-    }
-    if node.parent != expected_parent {
-        return Err(format!("parent link mismatch at {}", id.0));
-    }
-    match &node.kind {
-        NodeKind::Leaf { window } => {
-            if !seen_windows.insert(window.clone()) {
-                return Err(format!("duplicate window '{window}' in tree"));
-            }
+        if !node.weight.is_finite() || node.weight <= 0.0 {
+            return Err("invalid node weight".into());
         }
-        NodeKind::Split { children, .. } => {
-            if children.len() < 2 {
-                return Err(format!(
-                    "split {} has {} children (expected >= 2)",
-                    id.0,
-                    children.len()
-                ));
+        let children = id.children(&layout.0).count();
+        match &node.kind {
+            NodeKind::Leaf { window: w } if children != 0 || !windows.insert(w.clone()) => {
+                return Err("invalid or duplicate leaf".into());
             }
-            for ch in children {
-                if !ch.weight.is_finite() || ch.weight <= 0.0 {
-                    return Err(format!(
-                        "invalid non-positive/non-finite weight on {}",
-                        id.0
-                    ));
-                }
-                check_node(tree, ch.node, Some(id), visited, seen_windows)?;
+            NodeKind::Split { .. } if children < 2 => {
+                return Err("split requires two children".into());
             }
+            _ => {}
         }
     }
-    Ok(())
+    Ok(windows)
 }

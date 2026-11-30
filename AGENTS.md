@@ -1,15 +1,14 @@
 # Stile — Agent Guidelines
 
-Read `docs/manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before substantial changes. See `agent-environment.md` for local River and toolchain paths/flags.
+Read `manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before substantial changes. See `agent-environment.md` for local River and toolchain paths/flags.
 
 ## Constraints
 
 - Rust for all Stile implementation code.
 - Use River as the compositor. Do not duplicate compositor functionality.
-- Target 6,000 production LOC; hard cap of 10,000, including Stile-specific helpers.
+- Count production Rust under `src/`. Target 6,000 code lines with a hard cap of 10,000.
 - No handwritten file may exceed 1,000 physical lines.
 - Pin the Rust toolchain and commit `Cargo.lock`.
-- No CI. GitHub Actions are used only for release automation. Verify changes locally.
 
 ## Design
 
@@ -29,7 +28,7 @@ Read `docs/manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before s
 - Decompose oversized issues into blocking tasks.
 - Test behaviour, invariants, failure cases and regressions.
 - Keep local iteration fast. Run broader checks when justified.
-- Use `rustfmt` and Clippy. Fix warnings rather than suppressing them without justification.
+- Run `scripts/all-checks.sh` before opening a PR. It checks formatting, size limits, Clippy and the default test suite.
 - Never sacrifice correctness or tests to reduce production LOC.
 - Distinguish verified behaviour from assumptions and planned functionality.
 
@@ -43,6 +42,7 @@ Read `docs/manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before s
 ## Workflow
 
 - Use a persistent remote branch per issue.
+- Use Conventional Commits for commit descriptions and PR titles, for example `ci: run Rust checks on pull requests`.
 - Push incremental commits.
 - Squash onto main after verification and required review; delete the issue branch.
 - Follow Tines Independent Engineering instructions when applicable.

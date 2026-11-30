@@ -48,6 +48,8 @@ Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYL
   - `stile restart [--binary <path>]` (checkpoints workspaces, split trees, floats, stash, fullscreen, and focus, then re-execs in place without re-running `session.exec` or `session.exec_always`)
   - `stile exit`
 
+Output configuration keeps earlier session overrides for fields omitted from a later patch. A successful apply records the merged settings, and reload clears them. Every configuration must leave at least one output enabled.
+
 ## JSON Envelopes
 
 Request:

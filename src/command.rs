@@ -1,37 +1,35 @@
 use std::fmt;
+use wayland_client::protocol::wl_output::Transform;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
+// Wayland geometry travels as named integer components on the IPC and configuration wires.
+macro_rules! geometry {
+    ($( $name:ident($($field:ident),+); )+) => {$(
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name { $(pub $field: i32),+ }
+        impl $name {
+            pub const fn new($($field: i32),+) -> Self { Self { $($field),+ } }
+        }
+    )+};
+}
+
+geometry! {
+    Point(x, y);
+    Rect(x, y, width, height);
+    OutputModeSpec(width, height, refresh_mhz);
 }
 
 impl Rect {
-    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
     pub const fn is_empty(self) -> bool {
         self.width <= 0 || self.height <= 0
     }
 
     pub const fn center(self) -> Point {
-        Point {
-            x: self.x + self.width / 2,
-            y: self.y + self.height / 2,
-        }
+        Point::new(self.x + self.width / 2, self.y + self.height / 2)
     }
 
     pub const fn right(self) -> i32 {
@@ -47,20 +45,41 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Point {
-    pub x: i32,
-    pub y: i32,
+// One vocabulary can be a Clap argument, a serialized name, or a protocol code.
+// A declared alias is accepted in textual input. Serialization always uses the canonical name.
+macro_rules! keywords {
+    ($($(#[$extra:meta])* $vis:vis $name:ident $(default $default:ident)?:
+        $($variant:ident $(as $wire:literal)? $([$($alias:literal),+])?
+          $(= $code:expr $(=> $constant:ident)?)?),+ $(,)?;)+) => { $(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, clap::ValueEnum)]
+        #[serde(rename_all = "snake_case")]
+        $(#[$extra])*
+        $vis enum $name {
+            $(
+                $(#[serde(rename = $wire)] #[value(name = $wire)])?
+                $($(#[serde(alias = $alias)] #[value(alias = $alias)])+)?
+                $variant $(= $code)?,
+            )+
+        }
+        $(impl Default for $name { fn default() -> Self { Self::$default } })?
+        $($($(pub const $constant: u32 = $name::$variant as u32;)?)?)+
+    )+ };
 }
+pub(crate) use keywords;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
+keywords! {
+    pub Direction: Left, Right, Up, Down;
+    pub Axis: Horizontal, Vertical;
+    pub SplitOp: Horizontal, Vertical, Toggle;
+    pub ToggleMode default Toggle: Toggle, On, Off;
+    pub LayerTarget: Tiled, Floating, Other;
+    pub FloatsOp default Toggle: Toggle, Stash, Restore;
+    pub PowerMode: On, Off;
+    pub WarpTarget default Focused: Focused;
+
+    pub QueryKind: State, Windows, Workspaces, Outputs, Tree, Focused, Floats, Config, Capabilities;
+    #[derive(PartialOrd, Ord)]
+    pub SubscribeTopic: Focus, Workspace, Output, Window, Modifiers, Lock, Passthrough, Config;
 }
 
 impl Direction {
@@ -76,14 +95,15 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Axis {
-    Horizontal,
-    Vertical,
-}
-
 impl Axis {
+    /// Express either split axis as x. Applying the same projection restores desktop coordinates.
+    pub(crate) fn orient(self, rect: Rect) -> Rect {
+        match self {
+            Self::Horizontal => rect,
+            Self::Vertical => Rect::new(rect.y, rect.x, rect.height, rect.width),
+        }
+    }
+
     pub const fn toggled(self) -> Self {
         match self {
             Self::Horizontal => Self::Vertical,
@@ -92,133 +112,40 @@ impl Axis {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum SplitOp {
-    Horizontal,
-    Vertical,
-    Toggle,
+// The IPC spellings and Wayland enum variants form one bidirectional mapping.
+macro_rules! output_transforms {
+    ($( $name:ident = $wire:literal => $wayland:ident; )*) => {
+        keywords! { pub OutputTransform: $($name as $wire),+; }
+        impl From<OutputTransform> for Transform {
+            fn from(value: OutputTransform) -> Self {
+                match value { $(OutputTransform::$name => Self::$wayland,)* }
+            }
+        }
+        impl From<Transform> for OutputTransform {
+            fn from(value: Transform) -> Self {
+                match value { $(Transform::$wayland => Self::$name,)* _ => Self::Normal }
+            }
+        }
+    };
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ToggleMode {
-    #[default]
-    Toggle,
-    On,
-    Off,
+output_transforms! {
+    Normal = "normal" => Normal;
+    Rotate90 = "90" => _90;
+    Rotate180 = "180" => _180;
+    Rotate270 = "270" => _270;
+    Flipped = "flipped" => Flipped;
+    Flipped90 = "flipped-90" => Flipped90;
+    Flipped180 = "flipped-180" => Flipped180;
+    Flipped270 = "flipped-270" => Flipped270;
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerTarget {
-    Tiled,
-    Floating,
-    Other,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FloatsOp {
-    #[default]
-    Toggle,
-    Stash,
-    Restore,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum PowerMode {
-    On,
-    Off,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum WarpTarget {
-    #[default]
-    Focused,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DropEdge {
-    Center,
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum QueryKind {
-    State,
-    Windows,
-    Workspaces,
-    Outputs,
-    Tree,
-    Focused,
-    Floats,
-    Config,
-    Capabilities,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SubscribeTopic {
-    Focus,
-    Workspace,
-    Output,
-    Window,
-    Modifiers,
-    Lock,
-    Passthrough,
-    Config,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OutputTransform {
-    #[serde(rename = "normal")]
-    Normal,
-    #[serde(rename = "90")]
-    Rotate90,
-    #[serde(rename = "180")]
-    Rotate180,
-    #[serde(rename = "270")]
-    Rotate270,
-    #[serde(rename = "flipped")]
-    Flipped,
-    #[serde(rename = "flipped-90")]
-    Flipped90,
-    #[serde(rename = "flipped-180")]
-    Flipped180,
-    #[serde(rename = "flipped-270")]
-    Flipped270,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum WorkspaceTarget {
-    Number(u32),
     NextOnOutput,
     PrevOnOutput,
+    #[serde(untagged)]
+    Number(u32),
 }
 
 impl fmt::Display for WorkspaceTarget {
@@ -227,16 +154,6 @@ impl fmt::Display for WorkspaceTarget {
             Self::Number(n) => write!(f, "{n}"),
             Self::NextOnOutput => f.write_str("next-on-output"),
             Self::PrevOnOutput => f.write_str("prev-on-output"),
-        }
-    }
-}
-
-impl Serialize for WorkspaceTarget {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match *self {
-            Self::Number(n) => serializer.serialize_u32(n),
-            Self::NextOnOutput => serializer.serialize_str("next-on-output"),
-            Self::PrevOnOutput => serializer.serialize_str("prev-on-output"),
         }
     }
 }
@@ -263,219 +180,195 @@ impl std::str::FromStr for WorkspaceTarget {
 
 impl<'de> Deserialize<'de> for WorkspaceTarget {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = WorkspaceTarget;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(
-                    "a positive workspace number or \"next-on-output\" / \"prev-on-output\"",
-                )
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                let n = u32::try_from(v).map_err(|_| E::custom("workspace number overflow"))?;
-                if n == 0 {
-                    return Err(E::custom("workspace number must be >= 1"));
-                }
-                Ok(WorkspaceTarget::Number(n))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v <= 0 {
-                    return Err(E::custom("workspace number must be >= 1"));
-                }
-                self.visit_u64(v as u64)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-                s.parse().map_err(E::custom)
-            }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Target {
+            Number(std::num::NonZeroU32),
+            Text(String),
         }
-        deserializer.deserialize_any(Visitor)
+        match Target::deserialize(deserializer)? {
+            Target::Number(n) => Ok(Self::Number(n.get())),
+            Target::Text(s) => s.parse().map_err(serde::de::Error::custom),
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputModeSpec {
-    pub width: i32,
-    pub height: i32,
-    pub refresh_mhz: i32,
+macro_rules! output_properties {
+    ($( $field:ident: $ty:ty = $initial:expr; )*) => {
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct OutputConfigPatch {
+            pub name: String,
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,
+            )*
+        }
+        impl OutputConfigPatch {
+            pub(crate) fn initial_head() -> Self {
+                Self { name: String::new(), $( $field: $initial, )* }
+            }
+            pub(crate) fn inherit(&mut self, previous: &Self) {
+                $( self.$field = self.$field.or(previous.$field); )*
+            }
+        }
+    };
 }
 
+output_properties! {
+    enabled: bool = Some(true);
+    mode: OutputModeSpec = None;
+    scale: f64 = Some(1.0);
+    position: [i32; 2] = Some([0, 0]);
+    transform: OutputTransform = Some(OutputTransform::Normal);
+    adaptive_sync: bool = Some(false);
+}
+
+/// The untagged envelope gives malformed trees the same diagnostic at every nesting depth.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputConfigPatch {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<OutputModeSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<[i32; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transform: Option<OutputTransform>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adaptive_sync: Option<bool>,
+#[serde(untagged)]
+pub enum TreeNodeSpec {
+    Weighted {
+        #[serde(flatten)]
+        kind: TreeKind<Vec<TreeNodeSpec>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-pub enum TreeNodeSpec {
-    Leaf {
-        window: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        weight: Option<f64>,
-    },
-    Split {
-        axis: Axis,
-        children: Vec<TreeNodeSpec>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        weight: Option<f64>,
-    },
+pub enum TreeKind<Children> {
+    Leaf { window: String },
+    Split { axis: Axis, children: Children },
 }
 
-impl TreeNodeSpec {
-    pub fn weight(&self) -> Option<f64> {
-        match self {
-            Self::Leaf { weight, .. } | Self::Split { weight, .. } => *weight,
-        }
+bitflags::bitflags! {
+    struct CommandPolicy: u8 {
+        const WHILE_LOCKED = 1;
+        const KEYBOARD_WARP = 2;
+        const CLEAR_DEFER = 4;
+        const RAISE_FOCUSED = 8;
+        const ACTIVATE = Self::KEYBOARD_WARP.bits() | Self::CLEAR_DEFER.bits();
+        const FOCUS = Self::ACTIVATE.bits() | Self::RAISE_FOCUSED.bits();
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
-    Get {
-        what: QueryKind,
+// Fields define the serialized command, its seat policy, and the optional model operation.
+macro_rules! command_catalog {
+    (|$desktop:ident| $($(#[$doc:meta])* $name:ident $([$cli:ident])? $(($policy:ident))?
+        { $($(#[$attr:meta])* $(--$option:ident)? $($field:ident)?: $ty:ty $(= $default:ident)?),* $(,)? } $(=> $execute:expr)?),* $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, clap::Subcommand)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        pub enum Command {
+            $($(#[$doc])* $(#[command($cli)])? $name { $(
+                $(#[$attr])* $(#[serde(default)] #[arg(value_enum, default_value_t = <$ty>::$default())])?
+                $(#[arg(long)] $option)? $($field)?: $ty
+            ),* }),*
+        }
+        impl Command {
+            pub(crate) fn apply_to(&self, $desktop: &mut crate::model::DesktopState) -> Result<bool, String> {
+                Ok(match self {
+                    $(command_catalog!(@pattern $name {$($($option)? $($field)?),*} [$($execute)?])
+                        => command_catalog!(@apply $($execute)?)),*
+                })
+            }
+
+            fn policy(&self) -> CommandPolicy {
+                match self { $(Self::$name { .. } => command_catalog!(@policy $($policy)?)),* }
+            }
+        }
+    };
+    (@pattern $name:ident $fields:tt []) => { Command::$name { .. } };
+    (@pattern $name:ident $fields:tt [$execute:expr]) => { Command::$name $fields };
+    (@apply $execute:expr) => { $execute };
+    (@apply) => { false };
+    (@policy $policy:ident) => { CommandPolicy::$policy };
+    (@policy) => { CommandPolicy::empty() };
+}
+
+command_catalog! { |desktop|
+    /// Query current window manager state as JSON.
+    Get (WHILE_LOCKED) { what: QueryKind },
+    Focus [skip] (FOCUS) { direction: Direction } => desktop.focus_direction(*direction).is_some(),
+    FocusWindow [skip] (FOCUS) { window: String } => desktop.focus_window_by_id(window)?,
+    FocusLayer [skip] (FOCUS) { layer: LayerTarget } => desktop.focus_layer(*layer).is_some(),
+    /// Move the focused window in a direction.
+    Move (FOCUS) { direction: Direction } => desktop.move_direction(*direction)?,
+    Split [skip] (KEYBOARD_WARP) { axis: SplitOp } => desktop.split_op(*axis).is_some(),
+    SplitNext [skip] (KEYBOARD_WARP) { axis: Axis } => {
+        desktop.next_split_axis = Some(*axis);
+        true
     },
-    Focus {
-        direction: Direction,
-    },
-    FocusWindow {
-        window: String,
-    },
-    FocusLayer {
-        layer: LayerTarget,
-    },
-    Move {
-        direction: Direction,
-    },
-    Split {
-        axis: SplitOp,
-    },
-    SplitNext {
-        axis: Axis,
-    },
-    Floating {
-        #[serde(default)]
-        mode: ToggleMode,
-        #[serde(default)]
-        window: Option<String>,
-    },
-    Fullscreen {
-        #[serde(default)]
-        mode: ToggleMode,
-        #[serde(default)]
-        window: Option<String>,
-    },
-    Close {
-        #[serde(default)]
-        window: Option<String>,
-    },
-    Workspace {
-        target: WorkspaceTarget,
-    },
-    MoveToWorkspace {
+    /// Control floating state.
+    Floating (ACTIVATE) { mode: ToggleMode = default, --window: Option<String> }
+        => desktop.set_window_floating(&desktop.command_window(window)?, *mode)?,
+    /// Control fullscreen state.
+    Fullscreen (ACTIVATE) { mode: ToggleMode = default, --window: Option<String> }
+        => desktop.set_window_fullscreen(&desktop.command_window(window)?, *mode)?,
+    /// Close the focused or specified window.
+    Close (KEYBOARD_WARP) { --window: Option<String> },
+    Workspace [skip] (ACTIVATE) { target: WorkspaceTarget } => desktop.switch_workspace(*target)?,
+    MoveToWorkspace [skip] (ACTIVATE) {
         target: WorkspaceTarget,
         #[serde(default)]
         follow: bool,
-    },
-    WorkspaceMoveToOutput {
-        #[serde(default)]
+    } => desktop.move_focused_to_workspace(*target, *follow)?,
+    WorkspaceMoveToOutput [skip] (ACTIVATE) {
         output: Option<String>,
-        #[serde(default)]
         direction: Option<Direction>,
-    },
-    OutputFocus {
-        direction: Direction,
-    },
-    OutputsSwapWorkspaces {
-        #[serde(default)]
-        outputs: Option<[String; 2]>,
-    },
-    OutputPower {
+    } => desktop.move_workspace_to_output(output.as_deref(), *direction)?,
+    OutputFocus [skip] (ACTIVATE) { direction: Direction }
+        => desktop.focus_output_direction(*direction),
+    OutputsSwapWorkspaces [skip] (ACTIVATE) { outputs: Option<[String; 2]> }
+        => desktop.swap_outputs_workspaces(outputs.as_ref())?,
+    OutputPower [skip] (WHILE_LOCKED) {
         mode: PowerMode,
-        #[serde(default)]
         output: Option<String>,
     },
-    OutputConfigure {
-        output: OutputConfigPatch,
-    },
-    OutputsConfigure {
-        outputs: Vec<OutputConfigPatch>,
-    },
-    Floats {
-        #[serde(default)]
-        mode: FloatsOp,
-    },
-    CursorWarp {
-        #[serde(default)]
-        target: WarpTarget,
-    },
-    WindowGeometry {
-        window: String,
-        rect: Rect,
-    },
-    TreeSet {
-        #[serde(default)]
+    OutputConfigure [skip] { output: OutputConfigPatch },
+    OutputsConfigure [skip] { outputs: Vec<OutputConfigPatch> },
+    /// Toggle, stash, or restore the global floating stash.
+    Floats (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode).is_some(),
+    CursorWarp [skip] (ACTIVATE) { target: WarpTarget = default },
+    WindowGeometry [skip] (KEYBOARD_WARP) { window: String, rect: Rect }
+        => desktop.set_window_geometry(window, *rect)?,
+    TreeSet [skip] (KEYBOARD_WARP) {
         workspace: Option<u32>,
         root: TreeNodeSpec,
+    } => desktop.set_workspace_tree(*workspace, root)?,
+    BindingsPassthrough [skip] { mode: ToggleMode = default } => {
+        let next = mode.resolve(desktop.passthrough);
+        std::mem::replace(&mut desktop.passthrough, next) != next
     },
-    BindingsPassthrough {
-        #[serde(default)]
-        mode: ToggleMode,
-    },
-    Spawn {
-        argv: Vec<String>,
-    },
-    Subscribe {
-        topics: Vec<SubscribeTopic>,
-    },
+    Spawn [skip] { argv: Vec<String> },
+    /// Subscribe to ordered revisioned state events.
+    Subscribe (WHILE_LOCKED) { topics: Vec<SubscribeTopic> },
+    /// Reload configuration live.
     Reload {},
-    Restart {
+    Restart [skip] {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary: Option<String>,
     },
+    /// Exit the River Wayland session cleanly.
     Exit {},
 }
 
 impl Command {
     pub fn is_allowed_when_locked(&self) -> bool {
-        matches!(
-            self,
-            Self::Get { .. } | Self::Subscribe { .. } | Self::OutputPower { .. }
-        )
+        self.policy().contains(CommandPolicy::WHILE_LOCKED)
     }
 
-    /// Default warp eligibility when executed by a keyboard binding without an explicit `warp` override.
     pub fn default_keyboard_warp(&self) -> bool {
-        !matches!(
-            self,
-            Self::Get { .. }
-                | Self::Subscribe { .. }
-                | Self::Spawn { .. }
-                | Self::OutputPower { .. }
-                | Self::OutputConfigure { .. }
-                | Self::OutputsConfigure { .. }
-                | Self::BindingsPassthrough { .. }
-                | Self::Reload {}
-                | Self::Restart { .. }
-                | Self::Exit {}
-        )
+        self.policy().contains(CommandPolicy::KEYBOARD_WARP)
+    }
+
+    pub(crate) fn raises_focused(&self) -> bool {
+        self.policy().contains(CommandPolicy::RAISE_FOCUSED)
+    }
+
+    pub fn clears_layer_defer(&self) -> bool {
+        self.policy().contains(CommandPolicy::CLEAR_DEFER)
     }
 
     pub fn validates_non_empty_argv(&self) -> Result<(), String> {
@@ -499,64 +392,65 @@ pub struct RequestEnvelope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorBody {
-    pub code: String,
+pub struct ErrorBody<S = String> {
+    pub code: S,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResponseEnvelope {
+pub struct ResponseEnvelope<S = String> {
     pub version: u32,
     pub id: u64,
     pub ok: bool,
-    pub instance: String,
+    pub instance: S,
     pub revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ErrorBody>,
+    pub error: Option<ErrorBody<S>>,
 }
 
-impl ResponseEnvelope {
-    pub fn ok(id: u64, instance: &str, revision: u64, result: serde_json::Value) -> Self {
-        Self {
+pub type CommandResult = Result<serde_json::Value, (&'static str, String)>;
+
+#[derive(Clone, Copy)]
+pub struct Revision<'a> {
+    pub instance: &'a str,
+    pub number: u64,
+}
+
+impl<'a> Revision<'a> {
+    pub fn reply(self, id: u64, outcome: CommandResult) -> ResponseEnvelope<&'a str> {
+        let (result, error) = match outcome {
+            Ok(value) => (Some(value), None),
+            Err((code, message)) => (None, Some(ErrorBody { code, message })),
+        };
+        ResponseEnvelope {
             version: IPC_PROTOCOL_VERSION,
             id,
-            ok: true,
-            instance: instance.to_owned(),
-            revision,
-            result: Some(result),
-            error: None,
+            ok: error.is_none(),
+            instance: self.instance,
+            revision: self.number,
+            result,
+            error,
         }
     }
 
-    pub fn err(
-        id: u64,
-        instance: &str,
-        revision: u64,
-        code: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
+    pub fn event(self, name: &'a str, data: serde_json::Value) -> EventEnvelope<&'a str> {
+        EventEnvelope {
             version: IPC_PROTOCOL_VERSION,
-            id,
-            ok: false,
-            instance: instance.to_owned(),
-            revision,
-            result: None,
-            error: Some(ErrorBody {
-                code: code.into(),
-                message: message.into(),
-            }),
+            instance: self.instance,
+            revision: self.number,
+            event: name,
+            data,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventEnvelope {
+pub struct EventEnvelope<S = String> {
     pub version: u32,
-    pub instance: String,
+    pub instance: S,
     pub revision: u64,
-    pub event: String,
+    pub event: S,
     pub data: serde_json::Value,
 }
