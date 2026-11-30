@@ -6,4 +6,4 @@ The adapter in `src/river/` listens to River's window-manager and XKB binding pr
 
 The command schema supplies the types for both TOML key bindings and JSON requests. The socket keeps the line-based protocol, per-user permissions and record bounds. The CLI sends one command and reads one response. There is no subscription stream in this profile.
 
-The branch has 4,433 counted production lines and 4,772 physical Rust lines. The largest production file is `src/model/policy.rs` at 769 physical lines.
+The branch has 4,418 counted production lines and 4,757 physical Rust lines. The largest production file is `src/model/policy.rs` at 769 physical lines.

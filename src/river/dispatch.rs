@@ -132,17 +132,6 @@ river_dispatch!(RiverWindowV1, (), |state, px, ev, _d, _qh| {
                 rec.observed_dimensions = Some((width, height));
             }
         }
-        window::Event::DimensionsHint {
-            min_width,
-            min_height,
-            max_width,
-            max_height,
-        } => {
-            if let Some(rec) = state.state.windows.get_mut(&id) {
-                rec.min_size = (min_width, min_height);
-                rec.max_size = (max_width, max_height);
-            }
-        }
         window::Event::FullscreenRequested { .. } | window::Event::ExitFullscreenRequested => {
             let mode = if matches!(ev, window::Event::ExitFullscreenRequested) {
                 ToggleMode::Off

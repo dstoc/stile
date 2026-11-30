@@ -11,7 +11,7 @@ stile request --json '{"op":"workspace","target":2}'
 
 The command line has three entry points, `run`, `get` and `request`. Key bindings execute on press. The branch drops mouse grabs and drag previews, keyboard release/repeat/cleanup and modifier observation, layer-shell integration, output mode and power control, input-device configuration, session hooks, live reload, checkpoint restart and the IPC subscription stream. Session setup and hardware or layer-shell policy are outside the scope of this experiment.
 
-The source contains 4,433 production code lines across 15 Rust files, down from 9,160 on PR #1. The comparison excludes tests, comments, blank lines and vendored protocol definitions. The [original proposal](docs/proposal.md) describes the larger baseline.
+The source contains 4,418 production code lines across 15 Rust files, down from 9,160 on PR #1. The comparison excludes tests, comments, blank lines and vendored protocol definitions. The [original proposal](docs/proposal.md) describes the larger baseline.
 
 - [Configuration and example](docs/configuration.md)
 - [CLI and IPC](docs/cli.md)

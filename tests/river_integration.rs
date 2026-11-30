@@ -228,6 +228,10 @@ impl WaylandDriver {
                             let surf = state.compositor.create_surface(&qh, ());
                             let xs = state.xdg_wm_base.get_xdg_surface(&surf, &qh, ());
                             let tl = xs.get_toplevel(&qh, ());
+                            if let Some((width, height)) = fixed_size {
+                                tl.set_min_size(width, height);
+                                tl.set_max_size(width, height);
+                            }
                             tl.set_app_id(app_id);
                             tl.set_title(title);
                             if let Some(ph) = parent
@@ -538,7 +542,8 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
 
     env.command(serde_json::json!({"op":"move","direction":"left"}));
 
-    // Oversized refusing window stays bounded within usable area without stalling
+    // A tiled client that advertises a fixed size before mapping and refuses
+    // smaller configurations keeps its bounded tile allocation.
     env.client
         .as_mut()
         .unwrap()
