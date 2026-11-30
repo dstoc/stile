@@ -2,7 +2,7 @@ mod common;
 
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,
-    TreeNodeSpec, WorkspaceTarget,
+    WorkspaceTarget,
 };
 use stile::config::parse_and_validate;
 use stile::model::{DesktopState, WarpGoal};
@@ -43,22 +43,14 @@ floating = true
 }
 
 #[test]
-fn leaf_move_to_workspace_and_adjacent_split_swap() {
+fn move_to_adjacent_tile_and_move_window_to_workspace() {
     let mut s = setup_two_outputs();
     s.add_window("w1".into(), None, None, None);
     s.add_window("w2".into(), None, None, None);
-    s.apply_command(
-        &Command::SplitNext {
-            axis: Axis::Vertical,
-        },
-        None,
-        false,
-    )
-    .unwrap();
     s.add_window("w3".into(), None, None, None);
     common::check_invariants(&s).unwrap();
 
-    // H[w1, V[w2, w3]]: moving focused w1 right swaps it with adjacent split V[w2, w3].
+    // Move the master into the stack. The tile ID breaks the tie between equally near cells.
     s.apply_command(
         &Command::FocusWindow {
             window: "w1".into(),
@@ -79,12 +71,12 @@ fn leaf_move_to_workspace_and_adjacent_split_swap() {
         .changed
     );
     let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
-        .tree
+        .layout
         .compute_layout(Rect::new(0, 0, 1920, 1080))
         .into_iter()
         .collect();
-    assert!(rects["w2"].x < rects["w1"].x && rects["w3"].x < rects["w1"].x);
-    assert_eq!(rects["w2"].x, rects["w3"].x);
+    assert!(rects["w2"].x < rects["w1"].x);
+    assert_eq!(rects["w1"].x, rects["w3"].x);
 
     // MoveToWorkspace moves only the focused leaf (w3), leaving w1 and w2 on ws 1.
     s.apply_command(
@@ -133,482 +125,105 @@ fn leaf_move_to_workspace_and_adjacent_split_swap() {
 }
 
 #[test]
-fn tree_set_reorganizes_rebalances_and_roundtrips() {
+fn master_stack_tiles_cover_the_output_in_both_orientations() {
     let mut s = setup_two_outputs();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.add_window("c".into(), None, None, None);
-
-    // Roundtripping the current spec is an idempotent no-op.
-    let spec = s.workspaces[&1].tree.to_spec().unwrap();
-    assert!(
-        !s.apply_command(
-            &Command::TreeSet {
-                workspace: Some(1),
-                root: spec,
-            },
-            None,
-            false,
-        )
-        .unwrap()
-        .changed
-    );
-
-    // Reorganize into H[V[c(1), a(2)] (default weight 1.0), b(3.0)] => 25% / 75% horizontally.
-    let next = TreeNodeSpec::Split {
-        axis: Axis::Horizontal,
-        children: vec![
-            TreeNodeSpec::Split {
-                axis: Axis::Vertical,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "c".into(),
-                        weight: Some(1.0),
-                    },
-                    TreeNodeSpec::Leaf {
-                        window: "a".into(),
-                        weight: Some(2.0),
-                    },
-                ],
-                weight: None,
-            },
-            TreeNodeSpec::Leaf {
-                window: "b".into(),
-                weight: Some(3.0),
-            },
-        ],
-        weight: None,
-    };
-    assert!(
-        s.apply_command(
-            &Command::TreeSet {
-                workspace: None,
-                root: next,
-            },
-            None,
-            false,
-        )
-        .unwrap()
-        .changed
-    );
-    common::check_invariants(&s).unwrap();
-
-    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080))
-        .into_iter()
-        .collect();
-    assert_eq!(rects["c"], Rect::new(0, 0, 480, 360));
-    assert_eq!(rects["a"], Rect::new(0, 360, 480, 720));
-    assert_eq!(rects["b"], Rect::new(480, 0, 1440, 1080));
-}
-
-#[test]
-fn tree_set_strict_validation_is_atomic() {
-    let mut s = setup_two_outputs();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.add_window("c".into(), None, None, None);
-    s.add_window("f1".into(), Some("google-chrome".into()), None, None);
-    s.apply_command(
-        &Command::Workspace {
-            target: WorkspaceTarget::Number(2),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.add_window("other".into(), None, None, None);
-
-    let before = s.workspaces[&1].tree.clone();
-    let leaf = |w: &str, weight: Option<f64>| TreeNodeSpec::Leaf {
-        window: w.into(),
-        weight,
-    };
-    let split = |children: Vec<TreeNodeSpec>, weight: Option<f64>| TreeNodeSpec::Split {
-        axis: Axis::Horizontal,
-        children,
-        weight,
-    };
-
-    let bad_specs = [
-        // Missing tiled window "c"
-        split(vec![leaf("a", None), leaf("b", None)], None),
-        // Duplicate "a"
-        split(
-            vec![
-                leaf("a", None),
-                leaf("a", None),
-                leaf("b", None),
-                leaf("c", None),
-            ],
-            None,
-        ),
-        // Unknown window
-        split(
-            vec![leaf("a", None), leaf("b", None), leaf("ghost", None)],
-            None,
-        ),
-        // Floating window on same workspace
-        split(
-            vec![
-                leaf("a", None),
-                leaf("b", None),
-                leaf("c", None),
-                leaf("f1", None),
-            ],
-            None,
-        ),
-        // Tiled window from workspace 2
-        split(
-            vec![
-                leaf("a", None),
-                leaf("b", None),
-                leaf("c", None),
-                leaf("other", None),
-            ],
-            None,
-        ),
-        // Single-child split
-        split(vec![leaf("a", None)], None),
-        // Zero, negative, and NaN weights (including on root)
-        split(
-            vec![leaf("a", Some(0.0)), leaf("b", None), leaf("c", None)],
-            None,
-        ),
-        split(
-            vec![leaf("a", Some(-1.0)), leaf("b", None), leaf("c", None)],
-            None,
-        ),
-        split(
-            vec![leaf("a", Some(f64::NAN)), leaf("b", None), leaf("c", None)],
-            None,
-        ),
-        split(
-            vec![leaf("a", None), leaf("b", None), leaf("c", None)],
-            Some(-1.0),
-        ),
-    ];
-
-    for root in bad_specs {
-        assert!(
-            s.set_workspace_tree(Some(1), &root).is_err(),
-            "expected invalid tree {root:?} to be rejected"
-        );
-        assert_eq!(s.workspaces[&1].tree, before);
+    for window in ["a", "b", "c", "d"] {
+        s.add_window(window.into(), None, None, None);
     }
-    assert!(s.set_workspace_tree(Some(99), &leaf("a", None)).is_err());
-    assert_eq!(s.workspaces[&1].tree, before);
-    common::check_invariants(&s).unwrap();
-}
-
-#[test]
-fn same_axis_insertion_distributes_space_and_reverses_on_close() {
-    let mut s = setup_two_outputs();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.add_window("c".into(), None, None, None);
-
-    let area = Rect::new(0, 0, 1920, 1080);
-    let rects = s.workspaces[&1].tree.compute_layout(area);
-    assert_eq!(rects.len(), 3);
-    for (_, r) in &rects {
-        assert_eq!(r.width, 640);
-    }
-
-    // Remove c and set custom 70% / 30% weights on [a, b].
-    s.remove_window("c");
-    s.apply_command(
-        &Command::TreeSet {
-            workspace: Some(1),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "a".into(),
-                        weight: Some(7.0),
-                    },
-                    TreeNodeSpec::Leaf {
-                        window: "b".into(),
-                        weight: Some(3.0),
-                    },
-                ],
-                weight: None,
-            },
-        },
-        None,
-        false,
-    )
-    .unwrap();
-
-    let by_win = |st: &DesktopState| -> std::collections::BTreeMap<_, _> {
-        st.workspaces[&1]
-            .tree
-            .compute_layout(area)
-            .into_iter()
-            .collect()
-    };
-    let custom = by_win(&s);
-    assert_eq!(custom["a"].width, 1344);
-    assert_eq!(custom["b"].width, 576);
-
-    // Focus b and open c: c gets 1/3 (640 px) while a and b retain their 7:3 ratio.
-    s.apply_command(&Command::FocusWindow { window: "b".into() }, None, false)
-        .unwrap();
-    s.add_window("c".into(), None, None, None);
-    let with_c = by_win(&s);
-    assert_eq!(with_c["a"].width, 896);
-    assert_eq!(with_c["b"].width, 384);
-    assert_eq!(with_c["c"].width, 640);
-
-    // Closing c restores exact 70% / 30% proportions.
-    s.remove_window("c");
-    let restored = by_win(&s);
-    assert_eq!(restored["a"].width, 1344);
-    assert_eq!(restored["b"].width, 576);
-    common::check_invariants(&s).unwrap();
-}
-
-#[test]
-fn checkpoint_roundtrip_preserves_full_desktop_state() {
-    let mut s = setup_two_outputs();
-    s.add_window("t1".into(), None, None, None);
-    s.add_window("t2".into(), None, None, None);
-    s.add_window("t3".into(), None, None, None);
-    s.apply_command(
-        &Command::TreeSet {
-            workspace: Some(1),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "t1".into(),
-                        weight: Some(3.0),
-                    },
-                    TreeNodeSpec::Split {
-                        axis: Axis::Vertical,
-                        children: vec![
-                            TreeNodeSpec::Leaf {
-                                window: "t2".into(),
-                                weight: Some(1.0),
-                            },
-                            TreeNodeSpec::Leaf {
-                                window: "t3".into(),
-                                weight: Some(2.0),
-                            },
-                        ],
-                        weight: Some(1.0),
-                    },
-                ],
-                weight: None,
-            },
-        },
-        None,
-        false,
-    )
-    .unwrap();
-
-    s.add_window("flt".into(), None, None, None);
-    s.apply_command(
-        &Command::Floating {
-            mode: ToggleMode::On,
-            window: Some("flt".into()),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.apply_command(
-        &Command::WindowGeometry {
-            window: "flt".into(),
-            rect: Rect::new(100, 120, 420, 310),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-
-    s.add_window("stashed".into(), Some("google-chrome".into()), None, None);
-    s.apply_command(
-        &Command::Floats {
-            mode: FloatsOp::Stash,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    // Put flt back as visible float while keeping stashed in global stash.
-    s.add_window("flt2".into(), None, None, None);
-    s.apply_command(
-        &Command::Floating {
-            mode: ToggleMode::On,
-            window: Some("flt2".into()),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-
-    // Workspace 2 on DP-2 with fullscreen window t4.
-    s.apply_command(
-        &Command::OutputFocus {
-            direction: Direction::Right,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.add_window("t4".into(), None, None, None);
-    s.apply_command(
-        &Command::Fullscreen {
-            mode: ToggleMode::On,
-            window: Some("t4".into()),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-
-    s.apply_command(
-        &Command::FocusWindow {
-            window: "t2".into(),
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.apply_command(
-        &Command::SplitNext {
-            axis: Axis::Vertical,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.apply_command(
-        &Command::BindingsPassthrough {
-            mode: ToggleMode::On,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.revision = 42;
-    let layout_before = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-
-    let raw_json = serde_json::to_string(&s.to_checkpoint()).unwrap();
-    let cp: stile::model::checkpoint::DesktopCheckpoint = serde_json::from_str(&raw_json).unwrap();
-
-    let mut s2 = DesktopState::new("restarted", s.config.clone());
-    s2.add_output(
-        10,
-        "DP-1".into(),
-        Rect::new(0, 0, 1920, 1080),
-        Rect::new(0, 0, 1920, 1080),
-    );
-    s2.add_output(
-        20,
-        "DP-2".into(),
-        Rect::new(1920, 0, 1280, 1024),
-        Rect::new(1920, 0, 1280, 1024),
-    );
-    for id in ["t4", "flt2", "t3", "stashed", "t1", "t2"] {
-        let app = if id == "stashed" {
-            Some("google-chrome".into())
+    let layout = &mut s.workspaces.get_mut(&1).unwrap().layout;
+    layout.set_fraction(0.25);
+    for axis in [Axis::Horizontal, Axis::Vertical] {
+        layout.axis = axis;
+        // Three stack windows must share 101 pixels without gaps or overlaps.
+        let area = if axis == Axis::Horizontal {
+            Rect::new(-32, 17, 160, 101)
         } else {
-            None
+            Rect::new(-32, 17, 101, 160)
         };
-        s2.add_window(id.into(), app, None, None);
+        let cells = layout.compute_layout(area);
+        assert_eq!(
+            cells.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        let master = cells[0].1;
+        match axis {
+            Axis::Horizontal => assert_eq!(master, Rect::new(area.x, area.y, 40, 101)),
+            Axis::Vertical => assert_eq!(master, Rect::new(area.x, area.y, 101, 40)),
+        }
+        let mut offset = 0;
+        for (_, rect) in &cells[1..] {
+            let span = match axis {
+                Axis::Horizontal => {
+                    assert_eq!(
+                        (rect.x, rect.y, rect.width),
+                        (master.right(), area.y + offset, 120)
+                    );
+                    rect.height
+                }
+                Axis::Vertical => {
+                    assert_eq!(
+                        (rect.x, rect.y, rect.height),
+                        (area.x + offset, master.bottom(), 120)
+                    );
+                    rect.width
+                }
+            };
+            assert!([33, 34].contains(&span));
+            offset += span;
+        }
+        assert_eq!(offset, 101);
     }
-    s2.restore_checkpoint(cp).unwrap();
-    common::check_invariants(&s2).unwrap();
-
-    assert_eq!(s2.revision, 42);
-    assert!(s2.passthrough);
-    assert_eq!(s2.next_split_axis, Some(Axis::Vertical));
-    assert_eq!(s2.focused_window.as_deref(), Some("t2"));
-    assert!(s2.windows["stashed"].is_stashed());
-    assert!(s2.windows["flt2"].is_floating());
-    assert!(s2.windows["t4"].desired_fullscreen);
-    assert_eq!(s2.windows["t4"].workspace(), s.windows["t4"].workspace());
-    assert_eq!(
-        s2.workspaces[&1]
-            .tree
-            .compute_layout(Rect::new(0, 0, 1920, 1080)),
-        layout_before
-    );
+    common::check_invariants(&s).unwrap();
 }
 
 #[test]
-fn checkpoint_restore_handles_drift_and_rejects_bad_version() {
+fn adding_and_closing_tiles_preserves_master_fraction_and_order() {
     let mut s = setup_two_outputs();
+    let area = Rect::new(0, 0, 1920, 1080);
     s.add_window("a".into(), None, None, None);
+    s.workspaces.get_mut(&1).unwrap().layout.set_fraction(0.7);
+    assert_eq!(s.workspaces[&1].layout.compute_layout(area)[0].1, area);
     s.add_window("b".into(), None, None, None);
-    s.apply_command(
-        &Command::SplitNext {
-            axis: Axis::Vertical,
-        },
-        None,
-        false,
-    )
-    .unwrap();
+    let two = s.workspaces[&1].layout.compute_layout(area);
+    assert_eq!(two[0].1, Rect::new(0, 0, 1344, 1080));
+    assert_eq!(two[1].1, Rect::new(1344, 0, 576, 1080));
     s.add_window("c".into(), None, None, None);
-    s.add_window("f1".into(), Some("google-chrome".into()), None, None);
-    s.apply_command(
-        &Command::Floats {
-            mode: FloatsOp::Stash,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.apply_command(
-        &Command::OutputFocus {
-            direction: Direction::Right,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.add_window("w2".into(), None, None, None);
-
-    let mut cp = s.to_checkpoint();
-    // Corrupt version must be rejected cleanly without mutating target state.
-    let mut bad_target = setup_two_outputs();
-    bad_target.add_window("stay".into(), None, None, None);
-    let snap = bad_target.windows.clone();
-    cp.version = 999;
-    assert!(bad_target.restore_checkpoint(cp.clone()).is_err());
-    assert_eq!(bad_target.windows, snap);
-    cp.version = stile::model::checkpoint::CHECKPOINT_VERSION;
-
-    // Restart with b and f1 gone, DP-2 gone, DP-3 added, and brand_new window mapped.
-    let mut s2 = DesktopState::new("drifted", s.config.clone());
-    s2.add_output(
-        1,
-        "DP-1".into(),
-        Rect::new(0, 0, 1920, 1080),
-        Rect::new(0, 0, 1920, 1080),
+    let three = s.workspaces[&1].layout.compute_layout(area);
+    assert_eq!(three[0], two[0]);
+    assert_eq!(three[1].1, Rect::new(1344, 0, 576, 540));
+    assert_eq!(three[2].1, Rect::new(1344, 540, 576, 540));
+    s.remove_window("c");
+    assert_eq!(s.workspaces[&1].layout.compute_layout(area), two);
+    s.remove_window("a");
+    assert_eq!(
+        s.workspaces[&1].layout.compute_layout(area),
+        [("b".into(), area)]
     );
-    s2.add_output(
-        3,
-        "DP-3".into(),
-        Rect::new(1920, 0, 1280, 1024),
-        Rect::new(1920, 0, 1280, 1024),
-    );
-    for id in ["a", "c", "w2", "brand_new"] {
-        s2.add_window(id.into(), None, None, None);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
+fn failed_tile_placement_preserves_order_and_ownership() {
+    let mut s = setup_two_outputs();
+    for w in ["a", "b"] {
+        s.add_window(w.into(), None, None, None);
     }
-    s2.restore_checkpoint(cp).unwrap();
-    common::check_invariants(&s2).unwrap();
-
-    assert!(s2.stash.is_empty());
-    assert!(s2.windows.contains_key("brand_new"));
-    assert_eq!(s2.windows["a"].workspace(), Some(1));
-    assert_eq!(s2.windows["c"].workspace(), Some(1));
-    assert_eq!(s2.workspaces[&2].evacuated_from.as_deref(), Some("DP-2"));
+    s.add_window("float".into(), Some("google-chrome".into()), None, None);
+    let original = s.workspaces[&1].layout.clone();
+    for (window, ws, before) in [
+        ("missing", 1, None),
+        ("float", 1, None),
+        ("a", 99, None),
+        ("b", 1, Some("missing")),
+        ("a", 2, Some("b")),
+    ] {
+        assert!(s.place_tile(window, ws, before).is_err());
+        assert_eq!(s.workspaces[&1].layout, original);
+        common::check_invariants(&s).unwrap();
+    }
+    assert!(!s.place_tile("a", 1, Some("a")).unwrap());
+    assert!(!s.place_tile("b", 1, None).unwrap());
+    assert_eq!(s.workspaces[&1].layout, original);
 }
 
 #[test]
@@ -937,71 +552,30 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
             }
             7 => {
                 let axis = if next_rand().is_multiple_of(2) {
-                    Axis::Horizontal
+                    SplitOp::Horizontal
                 } else {
-                    Axis::Vertical
+                    SplitOp::Vertical
                 };
-                let _ = s.apply_command(&Command::SplitNext { axis }, None, false);
+                let _ = s.apply_command(&Command::Split { axis }, None, false);
             }
-            8 | 16 => {
-                if let Some(ws_num) = s.focused_workspace_num() {
-                    let mut leaves: Vec<String> = s.workspaces[&ws_num]
-                        .tree
-                        .leaves()
-                        .into_iter()
-                        .map(|(_, w)| w)
-                        .collect();
-                    if !leaves.is_empty() {
-                        for i in (1..leaves.len()).rev() {
-                            let j = (next_rand() as usize) % (i + 1);
-                            leaves.swap(i, j);
-                        }
-                        let weights = [0.5, 1.0, 2.0];
-                        let mut leaf_specs: Vec<TreeNodeSpec> = leaves
-                            .into_iter()
-                            .map(|w| TreeNodeSpec::Leaf {
-                                window: w,
-                                weight: Some(weights[(next_rand() as usize) % weights.len()]),
-                            })
-                            .collect();
-                        let root = if leaf_specs.len() == 1 {
-                            leaf_specs.pop().unwrap()
-                        } else if leaf_specs.len() >= 3 && next_rand().is_multiple_of(2) {
-                            let first = leaf_specs.remove(0);
-                            TreeNodeSpec::Split {
-                                axis: Axis::Horizontal,
-                                children: vec![
-                                    first,
-                                    TreeNodeSpec::Split {
-                                        axis: Axis::Vertical,
-                                        children: leaf_specs,
-                                        weight: Some(1.5),
-                                    },
-                                ],
-                                weight: None,
-                            }
-                        } else {
-                            let axis = if next_rand().is_multiple_of(2) {
-                                Axis::Horizontal
-                            } else {
-                                Axis::Vertical
-                            };
-                            TreeNodeSpec::Split {
-                                axis,
-                                children: leaf_specs,
-                                weight: None,
-                            }
-                        };
-                        s.apply_command(
-                            &Command::TreeSet {
-                                workspace: Some(ws_num),
-                                root,
-                            },
-                            None,
-                            false,
-                        )
-                        .unwrap();
-                    }
+            16 => {
+                if let Some(ws) = s.focused_workspace_num()
+                    && let [first, rest @ ..] = s.workspaces[&ws].layout.tiles.as_slice()
+                    && !rest.is_empty()
+                {
+                    let moving = rest[next_rand() as usize % rest.len()].clone();
+                    let before = first.clone();
+                    s.place_tile(&moving, ws, Some(&before)).unwrap();
+                }
+            }
+            8 => {
+                if let Some(ws) = s.focused_workspace_num() {
+                    let fraction = (next_rand() % 1000) as f64 / 1000.0;
+                    s.workspaces
+                        .get_mut(&ws)
+                        .unwrap()
+                        .layout
+                        .set_fraction(fraction);
                 }
             }
             9 => {

@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use xkbcommon::xkb;
 
-use crate::command::{Command, OutputConfigPatch};
+use crate::command::Command;
 
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -33,15 +33,9 @@ pub struct Config {
     #[serde(default)]
     pub cursor: CursorConfig,
     #[serde(default)]
-    pub touchpad: TouchpadConfig,
-    #[serde(default)]
-    pub session: SessionConfig,
-    #[serde(default)]
     pub bindings: BindingsConfig,
     #[serde(default)]
     pub window_rules: Vec<WindowRule>,
-    #[serde(default)]
-    pub outputs: Vec<OutputConfigPatch>,
 }
 
 fn default_mod() -> String {
@@ -58,16 +52,6 @@ pub struct KeyboardConfig {
     #[serde(default = "default_true")]
     pub warp: bool,
     #[serde(default)]
-    pub xkb_rules: Option<String>,
-    #[serde(default)]
-    pub xkb_model: Option<String>,
-    #[serde(default)]
-    pub xkb_layout: Option<String>,
-    #[serde(default)]
-    pub xkb_variant: Option<String>,
-    #[serde(default)]
-    pub xkb_options: Option<String>,
-    #[serde(default)]
     pub repeat_rate: Option<i32>,
     #[serde(default)]
     pub repeat_delay: Option<i32>,
@@ -77,11 +61,6 @@ impl Default for KeyboardConfig {
     fn default() -> Self {
         Self {
             warp: true,
-            xkb_rules: None,
-            xkb_model: None,
-            xkb_layout: None,
-            xkb_variant: None,
-            xkb_options: None,
             repeat_rate: None,
             repeat_delay: None,
         }
@@ -119,66 +98,10 @@ impl Default for MouseConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct CursorConfig {
     #[serde(default)]
-    pub theme: Option<String>,
-    #[serde(default = "default_cursor_size")]
-    pub size: u32,
-    #[serde(default)]
     pub warp_on_new_window: bool,
-}
-
-fn default_cursor_size() -> u32 {
-    24
-}
-
-impl Default for CursorConfig {
-    fn default() -> Self {
-        Self {
-            theme: None,
-            size: default_cursor_size(),
-            warp_on_new_window: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TapButtonMap {
-    Lrm,
-    Lmr,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClickMethod {
-    None,
-    ButtonAreas,
-    Clickfinger,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TouchpadConfig {
-    #[serde(default)]
-    pub tap: Option<bool>,
-    #[serde(default)]
-    pub natural_scroll: Option<bool>,
-    #[serde(default)]
-    pub tap_button_map: Option<TapButtonMap>,
-    #[serde(default)]
-    pub click_method: Option<ClickMethod>,
-    #[serde(default)]
-    pub clickfinger_button_map: Option<TapButtonMap>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionConfig {
-    #[serde(default)]
-    pub exec: Vec<Vec<String>>,
-    #[serde(default)]
-    pub exec_always: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,7 +169,6 @@ pub struct ValidatedConfig {
     pub bindings: BTreeMap<KeyChord, ChordBindings>,
     pub move_binding: PointerChord,
     pub resize_binding: PointerChord,
-    pub compiled_keymap: Option<String>,
 }
 
 impl Default for ValidatedConfig {
@@ -299,20 +221,11 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
     {
         return Err("keyboard.repeat_delay must be >= 0".into());
     }
-    if raw.cursor.size == 0 {
-        return Err("cursor.size must be > 0".into());
-    }
-
-    validate_argv_list("session.exec", &raw.session.exec)?;
-    validate_argv_list("session.exec_always", &raw.session.exec_always)?;
-
     for (idx, rule) in raw.window_rules.iter().enumerate() {
         if rule.app_id.trim().is_empty() {
             return Err(format!("window_rules[{idx}].app_id must not be empty"));
         }
     }
-
-    validate_output_patches(&raw.outputs)?;
 
     let move_binding = parse_pointer_chord(&raw.mouse.r#move, mod_mask)
         .map_err(|e| format!("mouse.move '{}': {e}", raw.mouse.r#move))?;
@@ -323,7 +236,6 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
     }
 
     let bindings = resolve_bindings(&raw.bindings, mod_mask, raw.keyboard.warp)?;
-    let compiled_keymap = compile_xkb_keymap(&raw.keyboard)?;
 
     Ok(ValidatedConfig {
         raw,
@@ -331,7 +243,6 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         bindings,
         move_binding,
         resize_binding,
-        compiled_keymap,
     })
 }
 
@@ -396,52 +307,6 @@ fn resolve_bindings(
             .passthrough = true;
     }
     Ok(bindings)
-}
-
-fn validate_argv_list(field: &str, list: &[Vec<String>]) -> Result<(), String> {
-    for (idx, argv) in list.iter().enumerate() {
-        validate_argv(&format!("{field}[{idx}]"), argv)?;
-    }
-    Ok(())
-}
-
-fn validate_argv(field: &str, argv: &[String]) -> Result<(), String> {
-    if argv.is_empty() || argv[0].is_empty() {
-        return Err(format!("{field} must contain a non-empty program argv[0]"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_output_patches(outputs: &[OutputConfigPatch]) -> Result<(), String> {
-    let mut seen = BTreeSet::new();
-    for out in outputs {
-        if out.name.trim().is_empty() {
-            return Err("output configuration name must not be empty".into());
-        }
-        if !seen.insert(out.name.as_str()) {
-            return Err(format!(
-                "duplicate output name '{}' in [[outputs]]",
-                out.name
-            ));
-        }
-        if let Some(scale) = out.scale
-            && (!scale.is_finite() || scale <= 0.0)
-        {
-            return Err(format!(
-                "output '{}' scale must be finite and > 0",
-                out.name
-            ));
-        }
-        if let Some(mode) = &out.mode
-            && (mode.width <= 0 || mode.height <= 0 || mode.refresh_mhz <= 0)
-        {
-            return Err(format!(
-                "output '{}' mode width, height, and refresh_mhz must be > 0",
-                out.name
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn parse_primary_mod(name: &str) -> Result<u32, String> {
@@ -519,32 +384,4 @@ pub fn parse_pointer_chord(raw: &str, mod_mask: u32) -> Result<PointerChord, Str
         other => return Err(format!("unknown pointer button '{other}'")),
     };
     Ok(PointerChord { modifiers, button })
-}
-
-fn compile_xkb_keymap(kb: &KeyboardConfig) -> Result<Option<String>, String> {
-    let any_xkb = kb.xkb_rules.is_some()
-        || kb.xkb_model.is_some()
-        || kb.xkb_layout.is_some()
-        || kb.xkb_variant.is_some()
-        || kb.xkb_options.is_some();
-    if !any_xkb {
-        return Ok(None);
-    }
-
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let keymap = xkb::Keymap::new_from_names(
-        &ctx,
-        kb.xkb_rules.as_deref().unwrap_or(""),
-        kb.xkb_model.as_deref().unwrap_or(""),
-        kb.xkb_layout.as_deref().unwrap_or(""),
-        kb.xkb_variant.as_deref().unwrap_or(""),
-        kb.xkb_options.clone(),
-        xkb::KEYMAP_COMPILE_NO_FLAGS,
-    )
-    .ok_or_else(|| {
-        "failed to compile XKB keymap (verify xkb rules/model/layout/variant/options exist on host)"
-            .to_owned()
-    })?;
-
-    Ok(Some(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)))
 }

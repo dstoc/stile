@@ -1,32 +1,22 @@
-pub mod checkpoint;
 pub mod floating;
+pub mod layout;
 pub mod navigation;
 pub mod policy;
 pub mod query;
-pub mod tree;
 pub mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
-use crate::command::{Axis, Point, Rect};
+use crate::command::{Point, Rect};
 use crate::config::ValidatedConfig;
-use tree::{NodeId, SplitTree, WindowId};
+use layout::FlatLayout;
+pub type WindowId = String;
 
 pub type OutputId = u64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TilingAnchor {
-    pub workspace: u32,
-    pub sibling_window: Option<WindowId>,
-    pub axis: Option<Axis>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
-    Tiled { workspace: u32, node: NodeId },
+    Tiled { workspace: u32 },
     Floating { workspace: u32 },
     Stashed,
 }
@@ -39,7 +29,6 @@ pub struct WindowRecord {
     pub parent: Option<WindowId>,
     pub placement: Placement,
     pub float_rect: Option<Rect>,
-    pub tiling_anchor: Option<TilingAnchor>,
     pub desired_fullscreen: bool,
     pub observed_dimensions: Option<(i32, i32)>,
     pub min_size: (i32, i32),
@@ -64,7 +53,6 @@ impl WindowRecord {
             parent,
             placement,
             float_rect,
-            tiling_anchor: None,
             desired_fullscreen: false,
             observed_dimensions: None,
             min_size: (0, 0),
@@ -97,7 +85,7 @@ pub struct WorkspaceState {
     pub assigned_output: Option<OutputId>,
     pub evacuated_from: Option<String>,
     pub was_visible_when_parked: bool,
-    pub tree: SplitTree,
+    pub layout: FlatLayout,
     /// Bottom-to-top stacking order of floating windows on this workspace.
     pub floats: Vec<WindowId>,
     /// Most-recent-first focus history of windows on this workspace.
@@ -111,14 +99,14 @@ impl WorkspaceState {
             assigned_output,
             evacuated_from: None,
             was_visible_when_parked: false,
-            tree: SplitTree::default(),
+            layout: FlatLayout::default(),
             floats: Vec::new(),
             focus_history: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tree.is_empty() && self.floats.is_empty()
+        self.layout.tiles.is_empty() && self.floats.is_empty()
     }
 }
 
@@ -176,7 +164,6 @@ pub struct DesktopState {
     pub stash: Vec<WindowId>,
     pub focused_output: Option<OutputId>,
     pub focused_window: Option<WindowId>,
-    pub next_split_axis: Option<Axis>,
     pub locked: bool,
     pub passthrough: bool,
     pub exclusive_layer_focus: bool,
@@ -185,7 +172,6 @@ pub struct DesktopState {
     pub hover: HoverState,
     pub pending_warp: Option<PendingWarp>,
     pub revision: u64,
-    next_node_id: u64,
     workspace_mru: Vec<u32>,
 }
 
@@ -200,7 +186,6 @@ impl DesktopState {
             stash: Vec::new(),
             focused_output: None,
             focused_window: None,
-            next_split_axis: None,
             locked: false,
             passthrough: false,
             exclusive_layer_focus: false,
@@ -209,15 +194,8 @@ impl DesktopState {
             hover: HoverState::default(),
             pending_warp: None,
             revision: 0,
-            next_node_id: 1,
             workspace_mru: Vec::new(),
         }
-    }
-
-    pub(crate) fn alloc_node_id(&mut self) -> NodeId {
-        let id = NodeId(self.next_node_id);
-        self.next_node_id += 1;
-        id
     }
 
     pub fn focused_workspace_num(&self) -> Option<u32> {

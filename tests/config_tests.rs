@@ -1,6 +1,4 @@
-use stile::command::{
-    Axis, Command, IPC_PROTOCOL_VERSION, RequestEnvelope, TreeNodeSpec, WorkspaceTarget,
-};
+use stile::command::{Command, IPC_PROTOCOL_VERSION, RequestEnvelope, WorkspaceTarget};
 use stile::config::{
     BTN_LEFT, BTN_RIGHT, MOD_MOD4, MOD_SHIFT, parse_and_validate, parse_key_chord,
 };
@@ -13,7 +11,7 @@ mod = "Super"
 
 [keyboard]
 warp = true
-xkb_options = "ctrl:nocaps"
+
 
 [mouse]
 focus_follows_mouse = true
@@ -21,24 +19,6 @@ move = "Mod+LeftButton"
 resize = "Mod+RightButton"
 
 [cursor]
-theme = "Adwaita"
-size = 24
-
-[touchpad]
-tap = true
-natural_scroll = true
-tap_button_map = "lrm"
-click_method = "clickfinger"
-clickfinger_button_map = "lrm"
-
-[session]
-exec = [
-    ["systemctl", "--user", "start", "richclipd.service"],
-]
-exec_always = [
-    ["sh", "-c", "exec \"$HOME/.config/stile/display.sh\""],
-]
-
 [bindings.press]
 "Mod+h" = { command = { op = "focus", direction = "left" }, repeat = true }
 "Mod+Shift+h" = { command = { op = "move", direction = "left" }, repeat = true }
@@ -71,7 +51,6 @@ floating = true
     assert!(!cfg.raw.cursor.warp_on_new_window);
     assert_eq!(cfg.move_binding.button, BTN_LEFT);
     assert_eq!(cfg.resize_binding.button, BTN_RIGHT);
-    assert!(cfg.compiled_keymap.is_some());
 
     let space_chord = parse_key_chord("Mod+Shift+Space", cfg.mod_mask).unwrap();
     assert_eq!(space_chord.modifiers, MOD_MOD4 | MOD_SHIFT);
@@ -180,58 +159,11 @@ fn parses_cursor_warp_on_new_window_option() {
 }
 
 #[test]
-fn tree_set_deserializes_weights_and_rejects_unknown_or_mixed_fields() {
-    let good = r#"{"version":1,"id":8,"command":{"op":"tree_set","workspace":2,"root":{"axis":"horizontal","children":[{"window":"w1","weight":2},{"axis":"vertical","weight":0.5,"children":[{"window":"w2"},{"window":"w3"}]}]}}}"#;
-    let req: RequestEnvelope = serde_json::from_str(good).unwrap();
-    assert_eq!(
-        req.command,
-        Command::TreeSet {
-            workspace: Some(2),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "w1".into(),
-                        weight: Some(2.0),
-                    },
-                    TreeNodeSpec::Split {
-                        axis: Axis::Vertical,
-                        children: vec![
-                            TreeNodeSpec::Leaf {
-                                window: "w2".into(),
-                                weight: None,
-                            },
-                            TreeNodeSpec::Leaf {
-                                window: "w3".into(),
-                                weight: None,
-                            },
-                        ],
-                        weight: Some(0.5),
-                    },
-                ],
-                weight: None,
-            },
-        }
-    );
-
-    let unknown_field =
-        r#"{"version":1,"id":9,"command":{"op":"tree_set","root":{"window":"w1","bogus":1}}}"#;
-    assert!(serde_json::from_str::<RequestEnvelope>(unknown_field).is_err());
-
-    let mixed_leaf_and_split = r#"{"version":1,"id":10,"command":{"op":"tree_set","root":{"window":"w1","axis":"horizontal","children":[]}}}"#;
-    assert!(serde_json::from_str::<RequestEnvelope>(mixed_leaf_and_split).is_err());
-
-    let r1: RequestEnvelope =
-        serde_json::from_str(r#"{"version":1,"id":11,"command":{"op":"restart"}}"#).unwrap();
-    assert_eq!(r1.command, Command::Restart { binary: None });
-    let r2: RequestEnvelope = serde_json::from_str(
-        r#"{"version":1,"id":12,"command":{"op":"restart","binary":"/usr/bin/stile"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        r2.command,
-        Command::Restart {
-            binary: Some("/usr/bin/stile".into()),
-        }
-    );
+fn nested_layout_commands_are_rejected() {
+    for request in [
+        r#"{"version":1,"id":1,"command":{"op":"tree_set","root":{"window":"w1"}}}"#,
+        r#"{"version":1,"id":2,"command":{"op":"split_next","axis":"horizontal"}}"#,
+    ] {
+        assert!(serde_json::from_str::<RequestEnvelope>(request).is_err());
+    }
 }

@@ -168,15 +168,6 @@ impl RiverApp {
         }
         let just_adopted = !self.initial_adopted;
         if !self.initial_adopted {
-            if !new_win_objs.is_empty() {
-                self.had_existing_windows_on_adopt = true;
-            }
-            if let Some(cp) = self.pending_checkpoint.take() {
-                match self.state.restore_checkpoint(cp) {
-                    Ok(()) => self.restored_from_restart = true,
-                    Err(e) => tracing::warn!("failed to restore restart checkpoint: {e}"),
-                }
-            }
             self.state.pending_warp = None;
             self.initial_adopted = true;
         } else if !new_win_objs.is_empty() && !self.state.exclusive_layer_focus {
@@ -365,10 +356,6 @@ impl RiverApp {
                         self.wm.exit_session();
                         self.stopped = true;
                         self.loop_signal.stop();
-                    } else if let Command::Restart { binary } = command {
-                        if self.initiate_restart(client_id, req_id, binary) {
-                            return;
-                        }
                     } else {
                         let outcome = self.execute_manage_ipc(&command, warp);
                         self.pending_responses.push(PendingResponse {
@@ -482,14 +469,6 @@ impl RiverApp {
         );
 
         self.wm.manage_finish();
-
-        if just_adopted && !self.restored_from_restart {
-            self.session.run_startup_hooks(
-                &self.state.config,
-                self.had_existing_windows_on_adopt,
-                &mut self.children,
-            );
-        }
     }
 
     pub fn on_render_start(&mut self) {
@@ -604,46 +583,6 @@ impl RiverApp {
                 .map(|()| json!({ "changed": true, "spawned": argv }))
                 .map_err(|e| ("spawn_failed", e)),
             Command::Reload {} => self.reload_config().map_err(|e| ("invalid_config", e)),
-            Command::OutputPower { mode, output } => {
-                if output.as_deref() == Some("*") {
-                    let globals: Vec<u32> = self.wl_outputs.keys().copied().collect();
-                    if globals.is_empty() {
-                        return Err(("not_found", "no outputs available".to_owned()));
-                    }
-                    let mut changed = false;
-                    let mut updated = Vec::new();
-                    for g in globals {
-                        changed |= self
-                            .output_ctl
-                            .set_power(g, *mode)
-                            .map_err(|e| ("unsupported", e))?;
-                        if let Some((_, Some(name))) = self.wl_outputs.get(&g) {
-                            updated.push(name.clone());
-                        }
-                    }
-                    return Ok(json!({ "changed": changed, "outputs": updated }));
-                }
-                let target_name = match output {
-                    Some(n) => n.clone(),
-                    None => self
-                        .state
-                        .focused_output
-                        .and_then(|oid| self.state.outputs.get(&oid))
-                        .map(|o| o.name.clone())
-                        .ok_or(("not_found", "no focused output".to_owned()))?,
-                };
-                let wl_global = self
-                    .wl_outputs
-                    .iter()
-                    .find(|(_, (_, n))| n.as_deref() == Some(target_name.as_str()))
-                    .map(|(&g, _)| g)
-                    .ok_or(("not_found", format!("output '{target_name}' not found")))?;
-                let changed = self
-                    .output_ctl
-                    .set_power(wl_global, *mode)
-                    .map_err(|e| ("unsupported", e))?;
-                Ok(json!({ "changed": changed, "output": target_name }))
-            }
             _ => {
                 let out = self
                     .state
@@ -792,16 +731,6 @@ impl RiverApp {
         self.bindings.cancel_repeat(&self.loop_handle);
         self.state.config = new_cfg;
         self.config_gen += 1;
-        self.output_ctl.session_overrides.clear();
-        if let Some(batch) = &mut self.output_ctl.pending_batch {
-            batch.record_overrides = false;
-        }
-        self.output_ctl.defaults_pending = !self.state.config.raw.outputs.is_empty();
-        self.apply_output_defaults();
-        self.input_ctl
-            .apply_config(&self.state.config, &mut self.seats, &self.qh);
-        self.session
-            .on_reload_success(&self.state.config, &mut self.children);
         Ok(json!({
             "changed": true,
             "reloaded": true,

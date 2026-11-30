@@ -40,7 +40,6 @@ river_dispatch!(
             && interface == "wl_output"
         {
             let wl_out = registry.bind::<WlOutput, u32, Self>(name, version.min(4), qh, name);
-            state.output_ctl.bind_power_for_wl_output(name, &wl_out, qh);
             state.wl_outputs.entry(name).or_insert((wl_out, None));
         }
     }
@@ -92,8 +91,7 @@ river_dispatch!(RiverWindowManagerV1, (), |state, _wm, event, _d, qh| {
         river_window_manager_v1::Event::Seat { id } => {
             let oid = id.id();
             let layer_seat = state.layer_shell.global.as_ref().map(|ls| ls.get_seat(&id, qh, oid.clone()));
-            let mut seat = SeatProxyEntry::new(id, layer_seat);
-            seat.apply_cursor(&state.state.config);
+            let seat = SeatProxyEntry::new(id, layer_seat);
             state.seats.insert(oid, seat);
         }
     }

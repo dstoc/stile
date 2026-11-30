@@ -1,10 +1,8 @@
 mod common;
 
-use stile::command::{Axis, Command, DropEdge, Point, Rect, WorkspaceTarget};
+use stile::command::{Axis, Command, Point, Rect, WorkspaceTarget};
 use stile::config::ValidatedConfig;
-use stile::interaction::{
-    ActiveGrab, DropTarget, GestureKind, begin_grab, cancel_grab, finish_grab, update_grab,
-};
+use stile::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
 use stile::model::{DesktopState, Placement};
 
 fn setup_state() -> DesktopState {
@@ -33,48 +31,27 @@ fn setup_state() -> DesktopState {
 }
 
 #[test]
-fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
+fn tiled_drag_previews_the_reordered_layout_before_committing() {
     let mut s = setup_state();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-
-    let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
-    let tree_before = s.workspaces[&1].tree.clone();
-
-    // Drag to center of "b" (around x=1440, y=540 -> dx=1240, dy=40).
-    assert!(update_grab(&mut s, &mut grab, 1240, 40));
-    // Tree remains unchanged until release.
-    assert_eq!(s.workspaces[&1].tree, tree_before);
-    if let ActiveGrab::TiledDrag {
-        drop_target: Some(DropTarget::Node { edge, .. }),
-        preview_rect: Some(pr),
-        ..
-    } = &grab
-    {
-        assert_eq!(*edge, DropEdge::Center);
-        assert_eq!(*pr, Rect::new(960, 0, 960, 1080));
-    } else {
-        panic!("expected center drop target");
+    for window in ["a", "b", "c"] {
+        s.add_window(window.into(), None, None, None);
     }
-
+    let original = s.workspaces[&1].layout.clone();
+    let usable = s.outputs[&1].usable_rect;
+    let cells = original.compute_layout(usable);
+    let (source, source_cell) = &cells[0];
+    let (_, last_cell) = &cells[2];
+    let start = source_cell.center();
+    let mut grab = begin_grab(&s, source, GestureKind::Move, start, None).unwrap();
+    let dx = last_cell.right() - 1 - start.x;
+    let dy = last_cell.bottom() - 1 - start.y;
+    assert!(update_grab(&mut s, &mut grab, dx, dy));
+    assert_eq!(s.workspaces[&1].layout, original);
+    let preview = grab.preview_rect().unwrap();
     assert!(finish_grab(&mut s, grab));
     common::check_invariants(&s).unwrap();
-    let layout = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    assert_eq!(layout[0].0, "b");
-    assert_eq!(layout[1].0, "a");
-
-    // Drag "b" to bottom edge of "a" (now at x=1440, y=1000).
-    let mut grab2 = begin_grab(&s, "b", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
-    assert!(update_grab(&mut s, &mut grab2, 1240, 500));
-    assert!(finish_grab(&mut s, grab2));
-    common::check_invariants(&s).unwrap();
-    let layout2 = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    assert_eq!(layout2[0].1.height, 540);
-    assert_eq!(layout2[1].1.height, 540);
+    let updated = s.workspaces[&1].layout.compute_layout(usable);
+    assert_eq!(updated.last().unwrap(), &(source.clone(), preview));
 }
 
 #[test]
@@ -105,56 +82,28 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
 }
 
 #[test]
-fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
+fn tile_resize_uses_the_master_divider_and_cancel_restores_it() {
     let mut s = setup_state();
-    s.add_window("a".into(), None, None, None);
-    s.add_window("b".into(), None, None, None);
-    s.apply_command(
-        &Command::SplitNext {
-            axis: Axis::Vertical,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    s.add_window("c".into(), None, None, None);
-
-    let initial = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    // Pointer near top-left corner of "c" (c is at x=960..1920, y=540..1080):
-    // top-left quadrant picks left horiz divider (between a and [b,c]) and top vert divider (between b and c).
-    let mut grab = begin_grab(
-        &s,
-        "c",
-        GestureKind::Resize,
-        Point { x: 1000, y: 600 },
-        None,
-    )
-    .unwrap();
-    assert!(update_grab(&mut s, &mut grab, 200, 100));
-    let mid = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    assert_eq!(mid[0].1.width, initial[0].1.width + 200);
-    assert_eq!(mid[1].1.height, initial[1].1.height + 100);
-
-    // Reversing back to (0, 0) or cancelling restores initial geometry exactly!
-    assert!(update_grab(&mut s, &mut grab, 0, 0));
-    let back = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
-    assert_eq!(back, initial);
-
-    assert!(update_grab(&mut s, &mut grab, 150, -50));
-    cancel_grab(&mut s, grab);
-    assert_eq!(
-        s.workspaces[&1]
-            .tree
-            .compute_layout(Rect::new(0, 0, 1920, 1080)),
-        initial
-    );
-    common::check_invariants(&s).unwrap();
+    for window in ["a", "b", "c"] {
+        s.add_window(window.into(), None, None, None);
+    }
+    for axis in [Axis::Horizontal, Axis::Vertical] {
+        s.workspaces.get_mut(&1).unwrap().layout.axis = axis;
+        let original = s.workspaces[&1].layout.clone();
+        let usable = s.outputs[&1].usable_rect;
+        let start = original.compute_layout(usable)[0].1.center();
+        let mut grab = begin_grab(&s, "a", GestureKind::Resize, start, None).unwrap();
+        let (dx, dy) = if axis == Axis::Horizontal {
+            (96, 0)
+        } else {
+            (0, 54)
+        };
+        assert!(update_grab(&mut s, &mut grab, dx, dy));
+        let adjusted = s.workspaces[&1].layout.fraction;
+        assert!((adjusted - original.fraction - 0.05).abs() < 1e-9);
+        cancel_grab(&mut s, grab);
+        assert_eq!(s.workspaces[&1].layout, original);
+    }
 }
 
 #[test]

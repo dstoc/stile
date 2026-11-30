@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use stile::model::tree::{NodeId, NodeKind, SplitTree, WindowId};
-use stile::model::{DesktopState, Placement};
+use stile::model::{DesktopState, Placement, WindowId};
 
 pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
     let mut owned_location_count: BTreeMap<WindowId, usize> = BTreeMap::new();
@@ -49,24 +48,18 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
             ));
         }
 
-        let tree_wins = check_tree_invariants(&ws.tree)?;
-        for wid in tree_wins {
+        if !(0.0..1.0).contains(&ws.layout.fraction) || ws.layout.fraction == 0.0 {
+            return Err(format!("invalid master fraction on workspace {ws_num}"));
+        }
+        for wid in &ws.layout.tiles {
             let rec = state
                 .windows
-                .get(&wid)
-                .ok_or_else(|| format!("tree window '{wid}' missing from windows map"))?;
-            match rec.placement {
-                Placement::Tiled {
-                    workspace,
-                    node: nid,
-                } if workspace == ws_num => {
-                    if !ws.tree.nodes.contains_key(&nid) {
-                        return Err(format!("tiled window '{wid}' node missing in tree"));
-                    }
-                }
-                _ => return Err(format!("placement mismatch for tree window '{wid}'")),
+                .get(wid)
+                .ok_or_else(|| format!("tile '{wid}' missing from windows map"))?;
+            if rec.placement != (Placement::Tiled { workspace: ws_num }) {
+                return Err(format!("placement mismatch for tile '{wid}'"));
             }
-            *owned_location_count.entry(wid).or_default() += 1;
+            *owned_location_count.entry(wid.clone()).or_default() += 1;
         }
 
         let mut ws_floats = BTreeSet::new();
@@ -135,69 +128,5 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
         }
     }
 
-    Ok(())
-}
-
-fn check_tree_invariants(tree: &SplitTree) -> Result<BTreeSet<WindowId>, String> {
-    let mut seen_windows = BTreeSet::new();
-    let Some(root) = tree.root else {
-        if !tree.nodes.is_empty() {
-            return Err("empty root with non-empty nodes map".into());
-        }
-        return Ok(seen_windows);
-    };
-    let mut visited = BTreeSet::new();
-    check_node(tree, root, None, &mut visited, &mut seen_windows)?;
-    if visited.len() != tree.nodes.len() {
-        return Err("unreachable orphan nodes in SplitTree".into());
-    }
-    Ok(seen_windows)
-}
-
-fn check_node(
-    tree: &SplitTree,
-    id: NodeId,
-    expected_parent: Option<NodeId>,
-    visited: &mut BTreeSet<NodeId>,
-    seen_windows: &mut BTreeSet<WindowId>,
-) -> Result<(), String> {
-    if !visited.insert(id) {
-        return Err(format!("cycle detected at node {}", id.0));
-    }
-    let node = tree
-        .nodes
-        .get(&id)
-        .ok_or_else(|| format!("missing node {}", id.0))?;
-    if node.id != id {
-        return Err(format!("node key/id mismatch at {}", id.0));
-    }
-    if node.parent != expected_parent {
-        return Err(format!("parent link mismatch at {}", id.0));
-    }
-    match &node.kind {
-        NodeKind::Leaf { window } => {
-            if !seen_windows.insert(window.clone()) {
-                return Err(format!("duplicate window '{window}' in tree"));
-            }
-        }
-        NodeKind::Split { children, .. } => {
-            if children.len() < 2 {
-                return Err(format!(
-                    "split {} has {} children (expected >= 2)",
-                    id.0,
-                    children.len()
-                ));
-            }
-            for ch in children {
-                if !ch.weight.is_finite() || ch.weight <= 0.0 {
-                    return Err(format!(
-                        "invalid non-positive/non-finite weight on {}",
-                        id.0
-                    ));
-                }
-                check_node(tree, ch.node, Some(id), visited, seen_windows)?;
-            }
-        }
-    }
     Ok(())
 }

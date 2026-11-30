@@ -473,7 +473,7 @@ struct E2eEnv {
 }
 
 impl E2eEnv {
-    fn start(mode: &str, outputs: &str, cfg_text: &str) -> Self {
+    fn start(outputs: &str, cfg_text: &str) -> Self {
         let river_bin = Path::new("/opt/tools/river-out/bin/river");
         assert!(river_bin.exists());
         let unique = format!(
@@ -523,7 +523,7 @@ impl E2eEnv {
         fs::write(&cfg_path, cfg_text).unwrap();
         let stile_bin = env!("CARGO_BIN_EXE_stile");
         let stile = Command::new(stile_bin)
-            .args(["run", "--session", mode, "--config"])
+            .args(["run", "--config"])
             .arg(&cfg_path)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
@@ -621,7 +621,7 @@ impl Drop for E2eEnv {
 #[test]
 fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
     let cfg = "version = 1\n[[window_rules]]\napp_id = \"google-chrome\"\nfloating = true\n";
-    let mut env = E2eEnv::start("nested", "2", cfg);
+    let mut env = E2eEnv::start("2", cfg);
 
     env.client
         .as_mut()
@@ -643,18 +643,34 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
     let r1_before = w1["requested_rect"]["width"].as_i64().unwrap();
 
     // Navigation & split toggle
-    env.cli(&["focus", "left"]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"focus","direction":"left"}).to_string(),
+    ]);
     assert!(env.win_by_title("term-1")["focused"].as_bool().unwrap());
-    env.cli(&["focus", "left"]); // wraps to term-2
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"focus","direction":"left"}).to_string(),
+    ]); // wraps to term-2
     assert!(env.win_by_title("term-2")["focused"].as_bool().unwrap());
-    env.cli(&["split", "toggle"]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"split","axis":"toggle"}).to_string(),
+    ]);
     assert!(
         env.win_by_title("term-1")["requested_rect"]["width"]
             .as_i64()
             .unwrap()
             > r1_before
     );
-    env.cli(&["split", "toggle"]); // return to horizontal split
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"split","axis":"toggle"}).to_string(),
+    ]); // return to horizontal split
 
     // Public JSON exposes window IDs without internal NodeId / selected_node fields
     assert!(
@@ -662,12 +678,18 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
             .get("selected_node")
             .is_none()
     );
-    let tree = env.cli(&["get", "tree"])["result"].clone();
-    assert!(tree.get("selected_node").is_none());
-    assert!(tree["workspaces"][0]["root"].get("id").is_none());
-    assert!(w1.get("node").is_none() && w1.get("selected").is_none());
+    let layout = env.cli(&["get", "layout"])["result"].clone();
+    assert_eq!(
+        layout["workspaces"][0]["tiles"],
+        serde_json::json!([w1["id"], w2["id"]])
+    );
+    assert_eq!(layout["workspaces"][0]["fraction"], 0.5);
 
-    env.cli(&["move", "left"]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"move","direction":"left"}).to_string(),
+    ]);
 
     // Oversized refusing window stays bounded within usable area without stalling
     env.client
@@ -678,50 +700,18 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
     let ow = env.win_by_title("oversized");
     assert!(ow["requested_rect"]["width"].as_i64().unwrap() <= 1280);
 
-    // Declarative atomic tree rearrangement via `stile tree set`
-    let id1 = w1["id"].as_str().unwrap().to_owned();
-    let id2 = w2["id"].as_str().unwrap().to_owned();
-    let id3 = ow["id"].as_str().unwrap().to_owned();
-    let bad_tree = serde_json::json!({
-        "axis": "horizontal",
-        "children": [{ "window": &id1 }, { "window": &id2 }],
-    })
-    .to_string();
-    let (bad_ok, bad_resp) = env.cli_raw(&["tree", "set", "--workspace", "1", "--json", &bad_tree]);
-    assert!(!bad_ok && bad_resp["ok"] == false);
+    // The keyboard swap made term-2 master. The third window splits the stack vertically.
+    let master = env.win_by_title("term-2");
+    let top = env.win_by_title("term-1");
+    let rect = |v: &Value, key: &str| v["requested_rect"][key].as_i64().unwrap();
+    assert_eq!(rect(&master, "x") + rect(&master, "width"), rect(&top, "x"));
+    assert_eq!(rect(&top, "x"), rect(&ow, "x"));
+    assert_eq!(rect(&top, "y") + rect(&top, "height"), rect(&ow, "y"));
     assert_eq!(
-        env.win_by_title("oversized")["requested_rect"],
-        ow["requested_rect"]
+        rect(&top, "height") + rect(&ow, "height"),
+        rect(&master, "height")
     );
-
-    let new_tree = serde_json::json!({
-        "axis": "horizontal",
-        "children": [
-            { "window": &id1, "weight": 3.0 },
-            { "axis": "vertical", "weight": 1.0, "children": [
-                { "window": &id3 },
-                { "window": &id2 }
-            ]}
-        ]
-    })
-    .to_string();
-    let set_resp = env.cli(&["tree", "set", "--workspace", "1", "--json", &new_tree]);
-    assert_eq!(set_resp["result"]["changed"], true);
-    assert_eq!(
-        env.win_by_title("term-1")["requested_rect"]["width"]
-            .as_i64()
-            .unwrap(),
-        960
-    );
-    assert!(
-        env.win_by_title("oversized")["requested_rect"]["y"]
-            .as_i64()
-            .unwrap()
-            < env.win_by_title("term-2")["requested_rect"]["y"]
-                .as_i64()
-                .unwrap()
-    );
-
+    assert_eq!(rect(&master, "width"), r1_before);
     // google-chrome window rule -> starts floating
     env.client
         .as_mut()
@@ -731,13 +721,17 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
     let cw = env.win_by_title("chrome-1");
     assert_eq!(cw["placement"], "floating");
     let c_id = cw["id"].as_str().unwrap().to_owned();
-    env.cli(&["close", "--window", &c_id]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"close","window":c_id}).to_string(),
+    ]);
     env.wait_windows_count(3);
 }
 
 #[test]
 fn e2e_floating_stash_and_fullscreen_transient_dialog() {
-    let mut env = E2eEnv::start("nested", "1", "version = 1\n");
+    let mut env = E2eEnv::start("1", "version = 1\n");
 
     let f1 = env
         .client
@@ -758,17 +752,14 @@ fn e2e_floating_stash_and_fullscreen_transient_dialog() {
 
     for t in ["f1", "f2", "f3"] {
         let id = env.win_by_title(t)["id"].as_str().unwrap().to_owned();
-        env.cli(&["floating", "on", "--window", &id]);
+        env.cli(&[
+            "request",
+            "--json",
+            &serde_json::json!({"op":"floating","mode":"on","window":id}).to_string(),
+        ]);
     }
     let f1_id = env.win_by_title("f1")["id"].as_str().unwrap().to_owned();
-    env.cli(&[
-        "window",
-        "geometry",
-        "--window",
-        &f1_id,
-        "--json",
-        r#"{"x":20,"y":30,"width":400,"height":300}"#,
-    ]);
+    env.cli(&["request", "--json", &serde_json::json!({"op":"window_geometry","window":f1_id,"rect":{"x":20,"y":30,"width":400,"height":300}}).to_string()]);
     assert_eq!(env.win_by_title("f1")["requested_rect"]["width"], 400);
 
     // Reject window geometry on a tiled window
@@ -782,28 +773,33 @@ fn e2e_floating_stash_and_fullscreen_transient_dialog() {
         .as_str()
         .unwrap()
         .to_owned();
-    let (geom_ok, _) = env.cli_raw(&[
-        "window",
-        "geometry",
-        "--window",
-        &pid,
-        "--json",
-        r#"{"x":0,"y":0,"width":200,"height":200}"#,
-    ]);
+    let (geom_ok, _) = env.cli_raw(&["request", "--json", &serde_json::json!({"op":"window_geometry","window":pid,"rect":{"x":0,"y":0,"width":200,"height":200}}).to_string()]);
     assert!(!geom_ok);
 
     // Stash across 3 floats and restore
-    env.cli(&["floats", "stash"]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"floats","mode":"stash"}).to_string(),
+    ]);
     assert_eq!(env.cli(&["get", "state"])["result"]["stash_count"], 3);
     assert_eq!(env.win_by_title("f1")["placement"], "stashed");
-    env.cli(&["floats", "restore"]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"floats","mode":"restore"}).to_string(),
+    ]);
     assert_eq!(env.cli(&["get", "state"])["result"]["stash_count"], 0);
     assert_eq!(env.win_by_title("f1")["placement"], "floating");
     env.client.as_ref().unwrap().close_window(f1);
     let _ = env.wait_windows_count(3);
 
     // Fullscreen parent temporarily demoted by transient child, then restored
-    env.cli(&["fullscreen", "on", "--window", &pid]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"fullscreen","mode":"on","window":pid}).to_string(),
+    ]);
     assert_eq!(env.win_by_title("parent")["fullscreen"], true);
     assert_eq!(env.win_by_title("parent")["native_fullscreen"], true);
 
@@ -829,8 +825,8 @@ fn e2e_floating_stash_and_fullscreen_transient_dialog() {
 
 #[test]
 fn e2e_multi_output_layer_shell_reload_no_deadlock_and_slow_sub() {
-    let cfg = "version = 1\n[session]\nexec_always = [[\"stile\", \"get\", \"state\"]]\n";
-    let mut env = E2eEnv::start("desktop", "2", cfg);
+    let cfg = "version = 1\n";
+    let mut env = E2eEnv::start("2", cfg);
 
     env.client
         .as_mut()
@@ -839,17 +835,23 @@ fn e2e_multi_output_layer_shell_reload_no_deadlock_and_slow_sub() {
     env.wait_windows_count(1);
 
     // Multi-output operations + power + batch configure
-    env.cli(&["workspace", "next-on-output"]);
     env.cli(&[
-        "outputs",
-        "swap-workspaces",
-        "HEADLESS-1",
-        "HEADLESS-2",
-        "--warp",
+        "request",
+        "--json",
+        &serde_json::json!({"op":"workspace","target":"next-on-output"}).to_string(),
     ]);
-    env.cli(&["output", "focus", "right"]);
-    env.cli(&["output", "power", "off", "HEADLESS-1"]);
-    env.cli(&["output", "power", "on", "HEADLESS-1"]);
+    env.cli(&[
+        "--warp",
+        "true",
+        "request",
+        "--json",
+        r#"{"op":"outputs_swap_workspaces","outputs":["HEADLESS-1","HEADLESS-2"]}"#,
+    ]);
+    env.cli(&[
+        "request",
+        "--json",
+        &serde_json::json!({"op":"output_focus","direction":"right"}).to_string(),
+    ]);
 
     // Layer-shell exclusive focus + non-exclusive usable_rect
     let layer_h = env
@@ -944,130 +946,4 @@ fn e2e_multi_output_layer_shell_reload_no_deadlock_and_slow_sub() {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("river did not exit after `stile exit`");
-}
-
-#[test]
-fn e2e_restart_preserves_layout_and_skips_hooks() {
-    let probe_dir = std::env::temp_dir().join(format!(
-        "stile-restart-probe-{}-{}",
-        std::process::id(),
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&probe_dir).unwrap();
-    let exec_log = probe_dir.join("exec.log");
-    let always_log = probe_dir.join("always.log");
-
-    let cfg = format!(
-        "version = 1\n[session]\nexec = [[\"sh\", \"-c\", \"printf x >> '{}'\"]]\nexec_always = [[\"sh\", \"-c\", \"printf a >> '{}'\"]]\n",
-        exec_log.display(),
-        always_log.display()
-    );
-    let mut env = E2eEnv::start("desktop", "2", &cfg);
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if fs::read_to_string(&exec_log).ok().as_deref() == Some("x")
-            && fs::read_to_string(&always_log).ok().as_deref() == Some("a")
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(fs::read_to_string(&exec_log).ok().as_deref(), Some("x"));
-    assert_eq!(fs::read_to_string(&always_log).ok().as_deref(), Some("a"));
-
-    for title in ["t1", "t2", "t3", "flt", "stsh", "w2"] {
-        env.client
-            .as_mut()
-            .unwrap()
-            .spawn_window("app", title, None, None);
-    }
-    env.wait_windows_count(6);
-
-    let w2_id = env.win_by_title("w2")["id"].as_str().unwrap().to_owned();
-    env.cli(&["focus", "--window", &w2_id]);
-    env.cli(&["move-to-workspace", "2"]);
-
-    let stsh_id = env.win_by_title("stsh")["id"].as_str().unwrap().to_owned();
-    env.cli(&["floating", "on", "--window", &stsh_id]);
-    env.cli(&["floats", "stash"]);
-
-    let flt_id = env.win_by_title("flt")["id"].as_str().unwrap().to_owned();
-    env.cli(&["floating", "on", "--window", &flt_id]);
-    env.cli(&[
-        "window",
-        "geometry",
-        "--window",
-        &flt_id,
-        "--json",
-        r#"{"x":40,"y":60,"width":420,"height":300}"#,
-    ]);
-
-    let id1 = env.win_by_title("t1")["id"].as_str().unwrap().to_owned();
-    let id2 = env.win_by_title("t2")["id"].as_str().unwrap().to_owned();
-    let id3 = env.win_by_title("t3")["id"].as_str().unwrap().to_owned();
-    let tree_json = serde_json::json!({
-        "axis": "horizontal",
-        "children": [
-            { "window": &id1, "weight": 3.0 },
-            { "axis": "vertical", "weight": 1.0, "children": [
-                { "window": &id2 },
-                { "window": &id3 }
-            ]}
-        ]
-    })
-    .to_string();
-    env.cli(&["tree", "set", "--workspace", "1", "--json", &tree_json]);
-    env.cli(&["focus", "--window", &id2]);
-
-    let r1_before = env.win_by_title("t1")["requested_rect"].clone();
-    let r2_before = env.win_by_title("t2")["requested_rect"].clone();
-    let r3_before = env.win_by_title("t3")["requested_rect"].clone();
-    let flt_before = env.win_by_title("flt")["requested_rect"].clone();
-    let rev_before = env.cli(&["get", "state"])["result"]["revision"]
-        .as_u64()
-        .unwrap();
-
-    // Missing binary fails pre-check without interrupting active Stile.
-    let (bad_ok, bad_resp) = env.cli_raw(&["restart", "--binary", "/nonexistent/stile-bin"]);
-    assert!(!bad_ok);
-    assert_eq!(bad_resp["error"]["code"], "invalid_binary");
-
-    let upgraded = probe_dir.join("stile-upgraded");
-    fs::copy(env!("CARGO_BIN_EXE_stile"), &upgraded).unwrap();
-    fs::set_permissions(&upgraded, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let res = env.cli(&["restart", "--binary", &upgraded.to_string_lossy()]);
-    assert_eq!(res["result"]["restarting"], true);
-
-    let r_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let (true, v) = env.cli_raw(&["get", "state"])
-            && v["result"]["revision"]
-                .as_u64()
-                .is_some_and(|r| r > rev_before)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < r_deadline,
-            "timed out waiting for restarted stile"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    assert_eq!(env.win_by_title("t1")["requested_rect"], r1_before);
-    assert_eq!(env.win_by_title("t2")["requested_rect"], r2_before);
-    assert_eq!(env.win_by_title("t3")["requested_rect"], r3_before);
-    assert_eq!(env.win_by_title("flt")["placement"], "floating");
-    assert_eq!(env.win_by_title("flt")["requested_rect"], flt_before);
-    assert_eq!(env.win_by_title("stsh")["placement"], "stashed");
-    assert_eq!(env.win_by_title("w2")["workspace"], 2);
-    assert_eq!(env.win_by_title("t2")["focused"], true);
-    assert_eq!(fs::read_to_string(&exec_log).ok().as_deref(), Some("x"));
-    assert_eq!(fs::read_to_string(&always_log).ok().as_deref(), Some("a"));
-
-    drop(env.client.take());
-    assert_eq!(env.cli(&["exit"])["ok"], true);
-    let _ = fs::remove_dir_all(&probe_dir);
 }

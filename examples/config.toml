@@ -1,14 +1,12 @@
 # Complete migrated Stile configuration (schema version 1).
 # Intentional omissions are preserved rather than silently bound over conflicts:
 #   - `Mod+l` focus-right is omitted because `Mod+l` (release-only) triggers lock.
-#   - `xkb_options` references `custom:hyper`, which must exist in host XKB rules.
 
 version = 1
 mod = "Super"
 
 [keyboard]
 warp = true
-xkb_options = "ctrl:nocaps,custom:hyper"
 
 [mouse]
 focus_follows_mouse = true
@@ -16,26 +14,7 @@ move = "Mod+LeftButton"
 resize = "Mod+RightButton"
 
 [cursor]
-theme = "Adwaita"
-size = 24
 warp_on_new_window = true
-
-[touchpad]
-tap = true
-natural_scroll = true
-tap_button_map = "lrm"
-click_method = "clickfinger"
-clickfinger_button_map = "lrm"
-
-[session]
-exec = [
-    ["systemctl", "--user", "start", "richclipd.service"],
-    ["systemctl", "--user", "start", "swaync.service"],
-]
-exec_always = [
-    ["sh", "-c", "exec \"$HOME/.config/stile/display.sh\""],
-    ["systemctl", "--user", "restart", "swayidle.service"],
-]
 
 [bindings.press]
 # Directional focus (arrow keys + h/j/k; Mod+l intentionally omitted in favor of release lock)
@@ -59,8 +38,8 @@ exec_always = [
 
 # Splits, floating, fullscreen, stash, close
 "Mod+s" = { command = { op = "split", axis = "toggle" } }
-"Mod+b" = { command = { op = "split_next", axis = "horizontal" } }
-"Mod+v" = { command = { op = "split_next", axis = "vertical" } }
+"Mod+b" = { command = { op = "split", axis = "horizontal" } }
+"Mod+v" = { command = { op = "split", axis = "vertical" } }
 "Mod+f" = { command = { op = "fullscreen", mode = "toggle" } }
 "Mod+Shift+q" = { command = { op = "close" } }
 "Mod+Shift+Space" = { command = { op = "floating", mode = "toggle" } }
