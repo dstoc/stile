@@ -146,9 +146,10 @@ pub struct SessionConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BindingSpec {
+pub struct BindingSpec<W = Option<bool>> {
     pub command: Command,
-    pub warp: Option<bool>,
+    #[serde(default)]
+    pub warp: W,
     #[serde(default)]
     pub repeat: bool,
     #[serde(default)]
@@ -182,13 +183,7 @@ pub struct PointerChord {
     pub button: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedKeyBinding {
-    pub command: Command,
-    pub warp: bool,
-    pub repeat: bool,
-    pub cleanup: bool,
-}
+pub type ResolvedKeyBinding = BindingSpec<bool>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChordBindings {
@@ -247,23 +242,30 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
 
     let mod_mask = parse_primary_mod(&raw.mod_key)?;
 
-    if let Some(rate) = raw.keyboard.repeat_rate
-        && rate < 0
-    {
-        return Err("keyboard.repeat_rate must be >= 0".into());
-    }
-    if let Some(delay) = raw.keyboard.repeat_delay
-        && delay < 0
-    {
-        return Err("keyboard.repeat_delay must be >= 0".into());
+    for (name, value) in [
+        ("repeat_rate", raw.keyboard.repeat_rate),
+        ("repeat_delay", raw.keyboard.repeat_delay),
+    ] {
+        if value.is_some_and(|v| v < 0) {
+            return Err(format!("keyboard.{name} must be >= 0"));
+        }
     }
     if raw.cursor.size == 0 {
         return Err("cursor.size must be > 0".into());
     }
 
-    validate_argv_list("session.exec", &raw.session.exec)?;
-    validate_argv_list("session.exec_always", &raw.session.exec_always)?;
-
+    for (name, commands) in [
+        ("exec", &raw.session.exec),
+        ("exec_always", &raw.session.exec_always),
+    ] {
+        for (i, argv) in commands.iter().enumerate() {
+            if argv.first().is_none_or(String::is_empty) {
+                return Err(format!(
+                    "session.{name}[{i}] must contain a non-empty program argv[0]"
+                ));
+            }
+        }
+    }
     for (idx, rule) in raw.window_rules.iter().enumerate() {
         if rule.app_id.trim().is_empty() {
             return Err(format!("window_rules[{idx}].app_id must not be empty"));
@@ -356,20 +358,6 @@ fn resolve_bindings(
     Ok(bindings)
 }
 
-fn validate_argv_list(field: &str, list: &[Vec<String>]) -> Result<(), String> {
-    for (idx, argv) in list.iter().enumerate() {
-        validate_argv(&format!("{field}[{idx}]"), argv)?;
-    }
-    Ok(())
-}
-
-fn validate_argv(field: &str, argv: &[String]) -> Result<(), String> {
-    if argv.is_empty() || argv[0].is_empty() {
-        return Err(format!("{field} must contain a non-empty program argv[0]"));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_output_patches(outputs: &[OutputConfigPatch]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for out in outputs {
@@ -437,7 +425,7 @@ fn parse_modifiers(parts: &[&str], mod_mask: u32) -> Result<u32, String> {
 
 fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
     let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+    if parts.contains(&"") {
         return Err("empty chord component".into());
     }
     let (&last, mod_parts) = parts.split_last().unwrap();

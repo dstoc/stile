@@ -274,15 +274,23 @@ pub fn finish_grab(state: &mut DesktopState, grab: ActiveGrab) -> bool {
             target_ws,
             target_node,
             edge,
-        } => state
-            .place_leaf_beside(*workspace, source_node, target_ws, target_node, edge)
-            .unwrap_or(false),
+        } => {
+            let src = *workspace;
+            let changed = state
+                .move_tile(src, source_node, target_ws, Some((target_node, edge)))
+                .unwrap_or(false);
+            if changed && src != target_ws {
+                state.repair_focus_after_change();
+                state.prune_empty_workspaces();
+            }
+            changed
+        }
         DropTarget::EmptyOutput { output_id } => {
             let Some(out) = state.outputs.get(&output_id) else {
                 return false;
             };
             if state
-                .move_tiled_leaf_to_workspace(*workspace, source_node, out.visible_workspace)
+                .move_tile(*workspace, source_node, out.visible_workspace, None)
                 .is_err()
             {
                 return false;
@@ -340,11 +348,9 @@ fn compute_drop_target(
             out.usable_rect,
         ));
     }
-    let rects = tree.node_rects(out.usable_rect);
-    let (target_node, rect) = tree.leaves().into_iter().find_map(|(id, _)| {
-        let rect = *rects.get(&id)?;
-        (id != source && rect.contains_point(p)).then_some((id, rect))
-    })?;
+    let (target_node, _, rect) = tree
+        .leaf_rects(out.usable_rect)
+        .find(|(id, _, rect)| *id != source && rect.contains_point(p))?;
     let edge = choose_drop_edge(rect, p);
     Some((
         DropTarget::Node {

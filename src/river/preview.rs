@@ -18,7 +18,6 @@ pub struct DropPreview {
     viewport: WpViewport,
     shell_surface: RiverShellSurfaceV1,
     node: RiverNodeV1,
-    visible: bool,
     last_rect: Option<Rect>,
 }
 
@@ -47,38 +46,30 @@ impl DropPreview {
             viewport,
             shell_surface,
             node,
-            visible: false,
             last_rect: None,
         }
     }
 
     pub fn sync_in_render(&mut self, rect: Option<Rect>) {
-        match rect {
-            Some(r) if r.width > 0 && r.height > 0 => {
-                if self.visible && self.last_rect == Some(r) {
-                    self.node.place_top();
-                    return;
-                }
-                self.node.place_top();
-                self.node.set_position(r.x, r.y);
-                self.viewport.set_destination(r.width, r.height);
-                self.surface.attach(Some(&self.buffer), 0, 0);
-                self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-                self.shell_surface.sync_next_commit();
-                self.surface.commit();
-                self.visible = true;
-                self.last_rect = Some(r);
-            }
-            _ if self.visible => {
-                self.viewport.set_destination(-1, -1);
-                self.surface.attach(None, 0, 0);
-                self.shell_surface.sync_next_commit();
-                self.surface.commit();
-                self.visible = false;
-                self.last_rect = None;
-            }
-            _ => {}
+        let rect = rect.filter(|r| r.width > 0 && r.height > 0);
+        if rect.is_some() {
+            self.node.place_top();
         }
+        if rect == self.last_rect {
+            return;
+        }
+        if let Some(r) = rect {
+            self.node.set_position(r.x, r.y);
+            self.viewport.set_destination(r.width, r.height);
+            self.surface.attach(Some(&self.buffer), 0, 0);
+            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        } else {
+            self.viewport.set_destination(-1, -1);
+            self.surface.attach(None, 0, 0);
+        }
+        self.shell_surface.sync_next_commit();
+        self.surface.commit();
+        self.last_rect = rect;
     }
 }
 

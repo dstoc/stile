@@ -1,10 +1,10 @@
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::command::{
-    Axis, Command, Direction, LayerTarget, PowerMode, SplitOp, ToggleMode, TreeNodeSpec, WarpTarget,
+    Axis, Command, Direction, LayerTarget, PowerMode, SplitOp, ToggleMode, WarpTarget,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -35,13 +35,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn warp_override(&self) -> Option<bool> {
-        if self.warp {
-            Some(true)
-        } else if self.no_warp {
-            Some(false)
-        } else {
-            None
-        }
+        (self.warp || self.no_warp).then_some(self.warp)
     }
 }
 
@@ -57,11 +51,21 @@ pub enum RootSubcommand {
         session: SessionMode,
     },
     /// Focus a direction, layer, or explicit window ID.
-    Focus(FocusArgs),
+    Focus {
+        #[arg(long)]
+        window: Option<String>,
+        target: Option<String>,
+        extra: Option<String>,
+    },
     /// Manage split orientation.
-    Split(SplitArgs),
+    Split { action: String, axis: Option<Axis> },
     /// Switch workspaces or move the current workspace to another output.
-    Workspace(WorkspaceArgs),
+    Workspace {
+        action: String,
+        dest: Option<String>,
+        #[arg(long)]
+        direction: Option<Direction>,
+    },
     /// Move the focused window to a workspace.
     MoveToWorkspace {
         target: String,
@@ -99,28 +103,6 @@ pub enum RootSubcommand {
         #[arg(long)]
         binary: Option<PathBuf>,
     },
-}
-
-#[derive(Debug, Args)]
-pub struct FocusArgs {
-    #[arg(long)]
-    pub window: Option<String>,
-    pub target: Option<String>,
-    pub extra: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct SplitArgs {
-    pub action: String,
-    pub axis: Option<Axis>,
-}
-
-#[derive(Debug, Args)]
-pub struct WorkspaceArgs {
-    pub action: String,
-    pub dest: Option<String>,
-    #[arg(long)]
-    pub direction: Option<Direction>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -209,49 +191,40 @@ fn parse_json_arg<T: serde::de::DeserializeOwned>(arg: &str, label: &str) -> Res
 pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
     Ok(match sub {
         RootSubcommand::Direct(cmd) => cmd,
-        RootSubcommand::Focus(args) => {
-            if let Some(window) = args.window {
-                Command::FocusWindow { window }
-            } else {
-                match args.target.as_deref() {
-                    Some("layer") => Command::FocusLayer {
-                        layer: args
-                            .extra
-                            .as_deref()
-                            .and_then(|s| LayerTarget::from_str(s, false).ok())
-                            .ok_or("focus layer requires tiled|floating|other")?,
-                    },
-                    Some(dir) => Command::Focus {
-                        direction: Direction::from_str(dir, false)
-                            .map_err(|_| "invalid focus target")?,
-                    },
-                    None => return Err("invalid focus target".into()),
-                }
-            }
-        }
-        RootSubcommand::Split(args) => match args.action.as_str() {
-            "next" => Command::SplitNext {
-                axis: args
-                    .axis
-                    .ok_or("split next requires horizontal or vertical")?,
+        RootSubcommand::Focus {
+            window: Some(window),
+            ..
+        } => Command::FocusWindow { window },
+        RootSubcommand::Focus { target, extra, .. } => match target.as_deref() {
+            Some("layer") => Command::FocusLayer {
+                layer: extra
+                    .as_deref()
+                    .and_then(|s| LayerTarget::from_str(s, false).ok())
+                    .ok_or("focus layer requires tiled|floating|other")?,
             },
-            other => Command::Split {
-                axis: SplitOp::from_str(other, false)
-                    .map_err(|_| format!("unknown split subcommand '{other}'"))?,
+            Some(dir) => Command::Focus {
+                direction: Direction::from_str(dir, false).map_err(|_| "invalid focus target")?,
             },
+            None => return Err("invalid focus target".into()),
         },
-        RootSubcommand::Workspace(args) => {
-            if args.action == "move-to-output" {
-                Command::WorkspaceMoveToOutput {
-                    output: args.dest,
-                    direction: args.direction,
-                }
-            } else {
-                Command::Workspace {
-                    target: args.action.parse()?,
-                }
-            }
-        }
+        RootSubcommand::Split { action, axis } if action == "next" => Command::SplitNext {
+            axis: axis.ok_or("split next requires horizontal or vertical")?,
+        },
+        RootSubcommand::Split { action, .. } => Command::Split {
+            axis: SplitOp::from_str(&action, false)
+                .map_err(|_| format!("unknown split subcommand '{action}'"))?,
+        },
+        RootSubcommand::Workspace {
+            action,
+            dest,
+            direction,
+        } if action == "move-to-output" => Command::WorkspaceMoveToOutput {
+            output: dest,
+            direction,
+        },
+        RootSubcommand::Workspace { action, .. } => Command::Workspace {
+            target: action.parse()?,
+        },
         RootSubcommand::MoveToWorkspace { target, follow } => Command::MoveToWorkspace {
             target: target.parse()?,
             follow,
@@ -283,10 +256,10 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 rect: parse_json_arg(&json, "rect")?,
             }
         }
-        RootSubcommand::Tree(TreeSubcommand::Set { workspace, json }) => {
-            let root: TreeNodeSpec = parse_json_arg(&json, "tree")?;
-            Command::TreeSet { workspace, root }
-        }
+        RootSubcommand::Tree(TreeSubcommand::Set { workspace, json }) => Command::TreeSet {
+            workspace,
+            root: parse_json_arg(&json, "tree")?,
+        },
         RootSubcommand::Request { json } => parse_json_arg(&json, "command")?,
         RootSubcommand::Bindings(BindingsSubcommand::Passthrough { mode }) => {
             Command::BindingsPassthrough { mode }
@@ -295,17 +268,18 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             binary: binary
                 .map(|p| {
                     if p.as_os_str().is_empty() {
-                        Err("binary path must not be empty".into())
-                    } else if p.is_absolute() {
-                        Ok(p)
+                        return Err("binary path must not be empty".to_owned());
+                    }
+                    let path = if p.is_absolute() {
+                        p
                     } else {
                         std::env::current_dir()
-                            .map(|cwd| cwd.join(p))
-                            .map_err(|e| format!("failed to resolve binary path: {e}"))
-                    }
+                            .map_err(|e| format!("failed to resolve binary path: {e}"))?
+                            .join(p)
+                    };
+                    Ok(path.to_string_lossy().into_owned())
                 })
-                .transpose()?
-                .map(|p| p.to_string_lossy().into_owned()),
+                .transpose()?,
         },
         RootSubcommand::Run { .. } | RootSubcommand::Config(_) => {
             return Err("internal subcommand does not serialize to IPC Command".into());

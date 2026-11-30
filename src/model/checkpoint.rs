@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::{Axis, Rect, TreeNodeSpec};
 use crate::model::tree::{SplitTree, WindowId};
 use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable};
-use crate::model::{DesktopState, OutputId, Placement, TilingAnchor, WorkspaceState};
+use crate::model::{DesktopState, OutputId, Placement, TilingAnchor, WorkspaceState, next_node};
 
 pub const CHECKPOINT_VERSION: u32 = 1;
 
@@ -153,7 +153,6 @@ impl DesktopState {
         }
 
         let mut live_windows = std::mem::take(&mut self.windows);
-        let live_ids: BTreeSet<WindowId> = live_windows.keys().cloned().collect();
         let output_by_name: BTreeMap<String, OutputId> = self
             .outputs
             .values()
@@ -171,7 +170,16 @@ impl DesktopState {
         self.pending_warp = None;
         self.revision = cp.revision;
 
-        let mut claimed = BTreeSet::new();
+        // Removing a live record claims it exactly once, even if a stale checkpoint lists it twice.
+        let mut reclaim = |wid: &str, placement| {
+            let Some(mut rec) = live_windows.remove(wid) else {
+                return false;
+            };
+            rec.placement = placement;
+            rec.rules_applied = true;
+            self.windows.insert(rec.id.clone(), rec);
+            true
+        };
         let mut migrated_workspaces = BTreeSet::new();
         for ws_cp in cp.workspaces {
             if ws_cp.number == 0 || self.workspaces.contains_key(&ws_cp.number) {
@@ -195,60 +203,46 @@ impl DesktopState {
             ws.evacuated_from = evacuated_from;
             ws.was_visible_when_parked = self.outputs.is_empty() && ws_cp.was_visible_when_parked;
 
+            let workspace = ws.number;
             let mut leaf_ids = BTreeMap::new();
             let root = ws_cp.root.and_then(|root| {
                 prune_spec(root, &mut |wid| {
-                    if !live_ids.contains(wid) || !claimed.insert(wid.to_owned()) {
+                    let node = super::tree::NodeId(self.next_node_id);
+                    if !reclaim(wid, Placement::Tiled { workspace, node }) {
                         return false;
                     }
-                    leaf_ids.insert(wid.to_owned(), self.alloc_node_id());
+                    leaf_ids.insert(wid.to_owned(), next_node(&mut self.next_node_id));
                     true
                 })
             });
-            if let Some(pruned) = root {
+            if let Some(root) = root {
                 ws.tree = SplitTree::from_spec(
-                    &pruned,
+                    &root,
                     &leaf_ids,
-                    ws_cp.number,
-                    |w| live_ids.contains(w),
-                    &mut || self.alloc_node_id(),
+                    workspace,
+                    |w| leaf_ids.contains_key(w),
+                    &mut || next_node(&mut self.next_node_id),
                 )?;
-                for (wid, nid) in leaf_ids {
-                    live_windows.get_mut(&wid).unwrap().placement = Placement::Tiled {
-                        workspace: ws_cp.number,
-                        node: nid,
-                    };
-                }
             }
-
-            let mut ws_members: BTreeSet<WindowId> =
-                ws.tree.leaves().into_iter().map(|(_, w)| w).collect();
-            for wid in ws_cp.floats {
-                if live_ids.contains(&wid) && claimed.insert(wid.clone()) {
-                    live_windows.get_mut(&wid).unwrap().placement = Placement::Floating {
-                        workspace: ws_cp.number,
-                    };
-                    ws.floats.push(wid.clone());
-                    ws_members.insert(wid);
-                }
-            }
-            for wid in ws_cp.focus_history {
-                if ws_members.contains(&wid) && !ws.focus_history.contains(&wid) {
-                    ws.focus_history.push(wid);
-                }
-            }
-            self.workspaces.insert(ws_cp.number, ws);
+            ws.floats = ws_cp
+                .floats
+                .into_iter()
+                .filter(|w| reclaim(w, Placement::Floating { workspace }))
+                .collect();
+            let mut members: BTreeSet<_> = leaf_ids.keys().chain(&ws.floats).collect();
+            ws.focus_history = ws_cp
+                .focus_history
+                .into_iter()
+                .filter(|w| members.remove(w))
+                .collect();
+            self.workspaces.insert(workspace, ws);
         }
 
-        for wid in cp.stash {
-            if live_ids.contains(&wid) && claimed.insert(wid.clone()) {
-                live_windows.get_mut(&wid).unwrap().placement = Placement::Stashed;
-                self.stash.push(wid);
-            }
-        }
-
-        let win_meta: BTreeMap<WindowId, WindowCheckpoint> =
-            cp.windows.into_iter().map(|w| (w.id.clone(), w)).collect();
+        self.stash = cp
+            .stash
+            .into_iter()
+            .filter(|w| reclaim(w, Placement::Stashed))
+            .collect();
 
         // Assign a distinct visible_workspace to every live output in deterministic name order.
         let cp_vis: BTreeMap<String, u32> = cp
@@ -286,30 +280,28 @@ impl DesktopState {
             ws.evacuated_from = None;
         }
 
-        for wid in &claimed {
-            let mut rec = live_windows.remove(wid).unwrap();
-            rec.rules_applied = true;
-            if let Some(wc) = win_meta.get(wid) {
+        for wc in cp.windows {
+            if let Some(rec) = self.windows.get_mut(&wc.id) {
                 rec.float_rect = wc.float_rect;
-                rec.tiling_anchor = wc.tiling_anchor.clone();
+                rec.tiling_anchor = wc.tiling_anchor;
                 rec.desired_fullscreen = wc.desired_fullscreen && !rec.is_stashed();
             }
-            if let Placement::Floating { workspace } = rec.placement {
-                let usable = self.workspace_usable_rect(workspace);
-                let migrated = migrated_workspaces.contains(&workspace);
+        }
+        for ws in self.workspaces.values() {
+            let usable = self.workspace_usable_rect(ws.number);
+            for wid in &ws.floats {
+                let rec = self.windows.get_mut(wid).unwrap();
+                let rect = rec
+                    .float_rect
+                    .unwrap_or_else(|| centered_float_rect(usable));
                 rec.float_rect = Some(
-                    rec.float_rect
-                        .map(|r| {
-                            if migrated {
-                                clamp_rect_to_usable(r, usable)
-                            } else {
-                                r
-                            }
-                        })
-                        .unwrap_or_else(|| centered_float_rect(usable)),
+                    if migrated_workspaces.contains(&ws.number) && rec.float_rect.is_some() {
+                        clamp_rect_to_usable(rect, usable)
+                    } else {
+                        rect
+                    },
                 );
             }
-            self.windows.insert(wid.clone(), rec);
         }
 
         self.workspace_mru = cp

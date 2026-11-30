@@ -39,7 +39,6 @@ impl DesktopState {
         let should_float = parent.is_some() || rule_float == Some(true);
         let usable = self.workspace_usable_rect(target_ws);
 
-        self.ensure_workspace_exists(target_ws);
         let placement = if parent_stashed {
             self.stash.push(id.clone());
             Placement::Stashed
@@ -352,33 +351,31 @@ impl DesktopState {
             self.pending_warp = None;
             return None;
         }
-        let warp = self.pending_warp.take()?;
-        let pt = match warp.goal {
-            WarpGoal::OutputCenter(oid) => self.outputs.get(&oid).map(|o| o.full_rect.center()),
-            WarpGoal::FocusedWindow => {
-                if let Some(fwin) = &self.focused_window {
-                    let plan = self.compute_frame_plan();
-                    plan.windows
-                        .iter()
-                        .find(|p| p.window == *fwin && p.visible)
-                        .map(|p| {
-                            if let Some((ow, oh)) = self.windows[fwin].observed_dimensions
-                                && !self.windows[fwin].is_floating()
-                            {
-                                let w = ow.min(p.rect.width).max(1);
-                                let h = oh.min(p.rect.height).max(1);
-                                Rect::new(p.rect.x, p.rect.y, w, h).center()
-                            } else {
-                                p.rect.center()
-                            }
-                        })
-                } else {
-                    self.focused_output
-                        .and_then(|oid| self.outputs.get(&oid))
-                        .map(|o| o.full_rect.center())
+        let goal = self.pending_warp.take()?.goal;
+        let output = match (goal, self.focused_window.as_ref()) {
+            (WarpGoal::FocusedWindow, Some(w)) => {
+                let frame = self
+                    .compute_frame_plan()
+                    .windows
+                    .into_iter()
+                    .find(|p| p.visible && p.window == *w)?;
+                let mut r = frame.rect;
+                if !self.windows[w].is_floating()
+                    && let Some((width, height)) = self.windows[w].observed_dimensions
+                {
+                    r.width = width.min(r.width).max(1);
+                    r.height = height.min(r.height).max(1);
                 }
+                let p = r.center();
+                self.hover.expected_warp_pos = Some(p);
+                return Some(p);
             }
+            (WarpGoal::OutputCenter(oid), _) => Some(oid),
+            (WarpGoal::FocusedWindow, None) => self.focused_output,
         };
+        let pt = output
+            .and_then(|id| self.outputs.get(&id))
+            .map(|o| o.full_rect.center());
         if let Some(p) = pt {
             self.hover.expected_warp_pos = Some(p);
         }
@@ -476,53 +473,16 @@ impl DesktopState {
     }
 
     pub(crate) fn is_descendant_of<'a>(&'a self, mut wid: &'a str, ancestor: &str) -> bool {
-        let mut steps = 0;
-        while let Some(rec) = self.windows.get(wid) {
-            let Some(pid) = rec.parent.as_deref() else {
-                return false;
+        for _ in 0..=self.windows.len() {
+            let Some(parent) = self.windows.get(wid).and_then(|w| w.parent.as_deref()) else {
+                break;
             };
-            if pid == ancestor {
+            if parent == ancestor {
                 return true;
             }
-            wid = pid;
-            steps += 1;
-            if steps > self.windows.len() {
-                return false;
-            }
+            wid = parent;
         }
         false
-    }
-
-    pub fn is_window_eligible_for_focus(&self, wid: &str) -> bool {
-        let Some(rec) = self.windows.get(wid) else {
-            return false;
-        };
-        let Some(ws_num) = rec.workspace() else {
-            return false;
-        };
-        if !self.visible_workspaces().contains(&ws_num) {
-            return false;
-        }
-        if let Some(fs) = self.active_fullscreen_on_workspace(ws_num)
-            && wid != fs
-            && !self.is_descendant_of(wid, &fs)
-        {
-            return false;
-        }
-        if matches!(rec.placement, Placement::Tiled { .. })
-            && let Some(oid) = self.workspaces[&ws_num].assigned_output
-        {
-            let usable = self.outputs[&oid].usable_rect;
-            if let Some((_, rect)) = self.workspaces[&ws_num]
-                .tree
-                .compute_layout(usable)
-                .into_iter()
-                .find(|(w, _)| w == wid)
-            {
-                return !rect.is_empty();
-            }
-        }
-        true
     }
 
     fn initial_workspace_for_new_window(&mut self, parent: Option<&str>) -> u32 {
@@ -544,14 +504,6 @@ impl DesktopState {
         }
         self.workspaces.insert(1, WorkspaceState::new(1, None));
         1
-    }
-
-    fn ensure_workspace_exists(&mut self, ws_num: u32) {
-        if !self.workspaces.contains_key(&ws_num) {
-            let oid = self.focused_output.or_else(|| self.first_output_by_name());
-            self.workspaces
-                .insert(ws_num, WorkspaceState::new(ws_num, oid));
-        }
     }
 
     pub(crate) fn workspace_usable_rect(&self, ws_num: u32) -> Rect {
@@ -584,58 +536,38 @@ impl DesktopState {
             .or_else(|| ws.tree.first_leaf());
         let parent_axis = target.and_then(|node| ws.tree.parent_axis(node));
         let axis = forced_axis.or(parent_axis).unwrap_or(Axis::Horizontal);
-        self.insert_leaf_beside_or_root(
+        let id = self.alloc_node_id();
+        self.insert_tile(
             ws_num,
+            (id, wid),
             target.map(|n| (n, axis)),
-            wid,
+            true,
             forced_axis.is_some(),
         )
         .expect("new tiled window has a valid target")
     }
 
-    pub(crate) fn insert_leaf_beside_in_ws(
+    pub(crate) fn insert_tile(
         &mut self,
         ws_num: u32,
-        target: NodeId,
-        axis: Axis,
+        leaf: (NodeId, WindowId),
+        anchor: Option<(NodeId, Axis)>,
         after: bool,
         force_new: bool,
-        leaf: (NodeId, WindowId),
     ) -> Result<NodeId, String> {
-        let mut next_id = self.next_node_id;
-        let mut alloc = || {
-            let id = NodeId(next_id);
-            next_id += 1;
-            id
-        };
-        let res = self
+        let tree = &mut self
             .workspaces
             .get_mut(&ws_num)
             .ok_or("workspace missing")?
-            .tree
-            .insert_leaf_beside(target, axis, after, force_new, leaf, &mut alloc);
-        self.next_node_id = next_id;
-        res
-    }
-
-    pub(crate) fn insert_leaf_beside_or_root(
-        &mut self,
-        ws_num: u32,
-        target: Option<(NodeId, Axis)>,
-        wid: WindowId,
-        force_new: bool,
-    ) -> Result<NodeId, String> {
-        let nid = self.alloc_node_id();
-        if let Some((target_id, axis)) = target {
-            self.insert_leaf_beside_in_ws(ws_num, target_id, axis, true, force_new, (nid, wid))?;
-        } else {
-            self.workspaces
-                .get_mut(&ws_num)
-                .ok_or("workspace missing")?
-                .tree
-                .insert_root_leaf(nid, wid);
+            .tree;
+        match anchor {
+            Some((target, axis)) => {
+                tree.insert_leaf_beside(target, axis, after, force_new, leaf, &mut || {
+                    super::next_node(&mut self.next_node_id)
+                })
+            }
+            None => Ok(tree.insert_root_leaf(leaf.0, leaf.1)),
         }
-        Ok(nid)
     }
 
     pub(crate) fn exit_unrelated_fullscreen_if_needed(&mut self, ws_num: u32, wid: &str) {

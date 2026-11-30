@@ -67,64 +67,57 @@ impl SplitTree {
         self.root.and_then(|r| self.first_leaf_under(r))
     }
 
-    pub fn first_leaf_under(&self, start: NodeId) -> Option<NodeId> {
-        let mut cur = start;
+    pub fn first_leaf_under(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
-            match &self.nodes.get(&cur)?.kind {
-                NodeKind::Leaf { .. } => return Some(cur),
-                NodeKind::Split { children, .. } => cur = children.first()?.node,
+            match &self.node(id)?.kind {
+                NodeKind::Leaf { .. } => return Some(id),
+                NodeKind::Split { children, .. } => id = children.first()?.node,
             }
         }
     }
 
     pub fn leaves(&self) -> Vec<(NodeId, WindowId)> {
-        let mut out = Vec::new();
-        if let Some(root) = self.root {
-            self.collect_leaves(root, &mut out);
-        }
-        out
-    }
-
-    fn collect_leaves(&self, id: NodeId, out: &mut Vec<(NodeId, WindowId)>) {
-        let Some(node) = self.nodes.get(&id) else {
-            return;
-        };
-        match &node.kind {
-            NodeKind::Leaf { window } => out.push((id, window.clone())),
-            NodeKind::Split { children, .. } => {
-                for ch in children {
-                    self.collect_leaves(ch.node, out);
+        let mut leaves = Vec::new();
+        let mut pending: Vec<_> = self.root.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            match self.node(id).map(|n| &n.kind) {
+                Some(NodeKind::Leaf { window }) => leaves.push((id, window.clone())),
+                Some(NodeKind::Split { children, .. }) => {
+                    pending.extend(children.iter().rev().map(|c| c.node))
                 }
+                None => continue,
             }
         }
+        leaves
     }
 
-    pub fn node_rects(&self, root_rect: Rect) -> BTreeMap<NodeId, Rect> {
-        let mut rects = BTreeMap::new();
-        if let Some(root) = self.root {
-            self.fill_rects(root, root_rect, &mut rects);
-        }
-        rects
+    fn layout_nodes(&self, area: Rect) -> impl Iterator<Item = (NodeId, Rect)> {
+        let mut pending: Vec<_> = self.root.into_iter().map(|id| (id, area)).collect();
+        std::iter::from_fn(move || {
+            let (id, rect) = pending.pop()?;
+            if let Some(NodeKind::Split { axis, children }) = self.node(id).map(|n| &n.kind) {
+                pending.extend(allocate_children(rect, *axis, children).into_iter().rev());
+            }
+            Some((id, rect))
+        })
     }
 
-    pub fn compute_layout(&self, root_rect: Rect) -> Vec<(WindowId, Rect)> {
-        let rects = self.node_rects(root_rect);
-        self.leaves()
-            .into_iter()
-            .filter_map(|(id, win)| rects.get(&id).copied().map(|r| (win, r)))
+    pub fn node_rects(&self, area: Rect) -> BTreeMap<NodeId, Rect> {
+        self.layout_nodes(area).collect()
+    }
+
+    pub(crate) fn leaf_rects(&self, area: Rect) -> impl Iterator<Item = (NodeId, &str, Rect)> {
+        self.layout_nodes(area)
+            .filter_map(|(id, rect)| match &self.node(id)?.kind {
+                NodeKind::Leaf { window } => Some((id, window.as_str(), rect)),
+                NodeKind::Split { .. } => None,
+            })
+    }
+
+    pub fn compute_layout(&self, area: Rect) -> Vec<(WindowId, Rect)> {
+        self.leaf_rects(area)
+            .map(|(_, w, r)| (w.to_owned(), r))
             .collect()
-    }
-
-    fn fill_rects(&self, id: NodeId, rect: Rect, out: &mut BTreeMap<NodeId, Rect>) {
-        out.insert(id, rect);
-        let Some(node) = self.nodes.get(&id) else {
-            return;
-        };
-        if let NodeKind::Split { axis, children } = &node.kind {
-            for (child_id, child_rect) in allocate_children(rect, *axis, children) {
-                self.fill_rects(child_id, child_rect, out);
-            }
-        }
     }
 
     fn insert_node(&mut self, id: NodeId, parent: Option<NodeId>, kind: NodeKind) {
@@ -147,12 +140,9 @@ impl SplitTree {
 
     fn replace_slot(&mut self, parent: Option<NodeId>, old: NodeId, new: NodeId) {
         if let Some(pid) = parent {
-            let slot = self
-                .children_mut(pid)
-                .iter_mut()
-                .find(|c| c.node == old)
-                .expect("parent slot missing");
-            slot.node = new;
+            let children = self.children_mut(pid);
+            let index = child_index(children, old);
+            children[index].node = new;
         } else {
             self.root = Some(new);
         }
@@ -177,67 +167,57 @@ impl SplitTree {
         if self.nodes.contains_key(&leaf_id) {
             return Err("leaf node id already in tree".into());
         }
-        self.insert_node(leaf_id, None, NodeKind::Leaf { window });
-
         let target_parent = self.nodes[&target].parent;
-        if !force_new_split
+        let parent = if let Some(pid) = target_parent
+            && !force_new_split
             && self.parent_axis(target) == Some(axis)
-            && let Some(pid) = target_parent
         {
-            self.nodes.get_mut(&leaf_id).unwrap().parent = Some(pid);
             let children = self.children_mut(pid);
-            let idx = children
-                .iter()
-                .position(|c| c.node == target)
-                .expect("parent child link missing");
-            let avg = children.iter().map(|c| c.weight).sum::<f64>() / (children.len() as f64);
+            let idx = child_index(children, target) + usize::from(after);
+            let weight = children.iter().map(|c| c.weight).sum::<f64>() / children.len() as f64;
             children.insert(
-                if after { idx + 1 } else { idx },
+                idx,
                 SplitChild {
                     node: leaf_id,
-                    weight: avg,
+                    weight,
                 },
             );
-            return Ok(leaf_id);
-        }
-
-        let split_id = alloc_id();
-        let pair = if after {
-            [target, leaf_id]
+            pid
         } else {
-            [leaf_id, target]
+            let pid = alloc_id();
+            let pair = if after {
+                [target, leaf_id]
+            } else {
+                [leaf_id, target]
+            };
+            let children = pair
+                .into_iter()
+                .map(|node| SplitChild { node, weight: 1.0 })
+                .collect();
+            self.insert_node(pid, target_parent, NodeKind::Split { axis, children });
+            self.replace_slot(target_parent, target, pid);
+            self.nodes.get_mut(&target).unwrap().parent = Some(pid);
+            pid
         };
-        let children = pair
-            .into_iter()
-            .map(|node| SplitChild { node, weight: 1.0 })
-            .collect();
-
-        self.insert_node(split_id, target_parent, NodeKind::Split { axis, children });
-        self.nodes.get_mut(&target).unwrap().parent = Some(split_id);
-        self.nodes.get_mut(&leaf_id).unwrap().parent = Some(split_id);
-        self.replace_slot(target_parent, target, split_id);
+        self.insert_node(leaf_id, Some(parent), NodeKind::Leaf { window });
         Ok(leaf_id)
     }
 
     /// Remove leaf `node` from the tree, collapsing any single-child parent split left behind.
     /// Returns `(window_id, fallback_neighbor_or_parent)`.
     pub fn remove_leaf(&mut self, node: NodeId) -> Result<(WindowId, Option<NodeId>), String> {
-        let existing = self.nodes.get(&node).ok_or("node not in tree")?;
-        if !matches!(existing.kind, NodeKind::Leaf { .. }) {
+        let entry = self.nodes.get_mut(&node).ok_or("node not in tree")?;
+        let NodeKind::Leaf { window } = &mut entry.kind else {
             return Err("node is not a leaf".into());
-        }
-        let fallback = if let Some(pid) = existing.parent {
-            self.remove_child_and_collapse(pid, node)
+        };
+        let window = std::mem::take(window);
+        let parent = entry.parent;
+        self.nodes.remove(&node);
+        let fallback = if let Some(parent) = parent {
+            self.remove_child_and_collapse(parent, node)
         } else {
             self.root = None;
             None
-        };
-        let Some(Node {
-            kind: NodeKind::Leaf { window },
-            ..
-        }) = self.nodes.remove(&node)
-        else {
-            unreachable!()
         };
         Ok((window, fallback))
     }
@@ -245,10 +225,7 @@ impl SplitTree {
     fn remove_child_and_collapse(&mut self, parent_id: NodeId, child: NodeId) -> Option<NodeId> {
         let grand_parent = self.nodes[&parent_id].parent;
         let children = self.children_mut(parent_id);
-        let pos = children
-            .iter()
-            .position(|c| c.node == child)
-            .expect("child missing in parent");
+        let pos = child_index(children, child);
         children.remove(pos);
 
         if children.len() >= 2 {
@@ -275,8 +252,8 @@ impl SplitTree {
 
         if pa == pb {
             let children = self.children_mut(pa);
-            let ia = children.iter().position(|c| c.node == a).unwrap();
-            let ib = children.iter().position(|c| c.node == b).unwrap();
+            let ia = child_index(children, a);
+            let ib = child_index(children, b);
             // Reordering siblings retains each child's weight.
             children.swap(ia, ib);
             return Ok(());
@@ -355,17 +332,15 @@ impl SplitTree {
         {
             return Err(format!("invalid weight {w}: must be finite and > 0"));
         }
-        match spec {
+        let (id, kind) = match spec {
             TreeNodeSpec::Leaf { window, .. } => {
                 let id = claim(window)?;
-                self.insert_node(
+                (
                     id,
-                    parent,
                     NodeKind::Leaf {
                         window: window.clone(),
                     },
-                );
-                Ok(id)
+                )
             }
             TreeNodeSpec::Split { axis, children, .. } => {
                 if children.len() < 2 {
@@ -382,17 +357,17 @@ impl SplitTree {
                         weight: child.weight().unwrap_or(1.0),
                     });
                 }
-                self.insert_node(
+                (
                     id,
-                    parent,
                     NodeKind::Split {
                         axis: *axis,
                         children: built,
                     },
-                );
-                Ok(id)
+                )
             }
-        }
+        };
+        self.insert_node(id, parent, kind);
+        Ok(id)
     }
 
     pub fn set_divider_from_snapshot(
@@ -433,50 +408,49 @@ impl SplitTree {
     }
 }
 
+fn child_index(children: &[SplitChild], id: NodeId) -> usize {
+    children
+        .iter()
+        .position(|c| c.node == id)
+        .expect("parent child link missing")
+}
+
 pub fn allocate_children(rect: Rect, axis: Axis, children: &[SplitChild]) -> Vec<(NodeId, Rect)> {
-    if children.is_empty() {
-        return Vec::new();
-    }
-    let total_px = match axis {
-        Axis::Horizontal => rect.width.max(0),
-        Axis::Vertical => rect.height.max(0),
+    let (span, cross) = match axis {
+        Axis::Horizontal => (rect.width.max(0), rect.height.max(0)),
+        Axis::Vertical => (rect.height.max(0), rect.width.max(0)),
     };
-    let sum_w: f64 = children.iter().map(|c| c.weight).sum();
-
-    let mut base: Vec<i32> = Vec::with_capacity(children.len());
-    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(children.len());
-    let mut used = 0i32;
-
-    for (i, ch) in children.iter().enumerate() {
-        let exact = if sum_w > 0.0 {
-            (total_px as f64) * (ch.weight / sum_w)
-        } else {
-            0.0
-        };
-        let fl = exact.floor() as i32;
-        used += fl;
-        base.push(fl);
-        fracs.push((i, exact - (fl as f64)));
+    let total_weight: f64 = children.iter().map(|c| c.weight).sum();
+    let (mut sizes, mut fractions): (Vec<i32>, Vec<_>) = children
+        .iter()
+        .enumerate()
+        .map(|(index, c)| {
+            let exact = if total_weight > 0.0 {
+                f64::from(span) * (c.weight / total_weight)
+            } else {
+                0.0
+            };
+            let size = exact.floor() as i32;
+            (size, (index, exact - f64::from(size)))
+        })
+        .unzip();
+    // Stable sorting gives a tied remainder to the earlier child.
+    let left = (span - sizes.iter().sum::<i32>()).max(0) as usize;
+    fractions.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (index, _) in fractions.into_iter().take(left) {
+        sizes[index] += 1;
     }
-
-    let rem = (total_px - used).max(0) as usize;
-    fracs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for &(idx, _) in fracs.iter().take(rem) {
-        base[idx] += 1;
-    }
-
-    let mut out = Vec::with_capacity(children.len());
-    let mut cursor = match axis {
-        Axis::Horizontal => rect.x,
-        Axis::Vertical => rect.y,
-    };
-    for (ch, span) in children.iter().zip(base) {
-        let r = match axis {
-            Axis::Horizontal => Rect::new(cursor, rect.y, span, rect.height.max(0)),
-            Axis::Vertical => Rect::new(rect.x, cursor, rect.width.max(0), span),
-        };
-        cursor += span;
-        out.push((ch.node, r));
-    }
-    out
+    let mut offset = 0;
+    children
+        .iter()
+        .zip(sizes)
+        .map(|(c, size)| {
+            let cell = match axis {
+                Axis::Horizontal => Rect::new(rect.x + offset, rect.y, size, cross),
+                Axis::Vertical => Rect::new(rect.x, rect.y + offset, cross, size),
+            };
+            offset += size;
+            (c.node, cell)
+        })
+        .collect()
 }

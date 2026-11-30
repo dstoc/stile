@@ -1,6 +1,6 @@
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
@@ -214,11 +214,13 @@ pub enum OutputTransform {
     Flipped270,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum WorkspaceTarget {
-    Number(u32),
     NextOnOutput,
     PrevOnOutput,
+    #[serde(untagged)]
+    Number(u32),
 }
 
 impl fmt::Display for WorkspaceTarget {
@@ -227,15 +229,6 @@ impl fmt::Display for WorkspaceTarget {
             Self::Number(n) => write!(f, "{n}"),
             Self::NextOnOutput => f.write_str("next-on-output"),
             Self::PrevOnOutput => f.write_str("prev-on-output"),
-        }
-    }
-}
-
-impl Serialize for WorkspaceTarget {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match *self {
-            Self::Number(n) => serializer.serialize_u32(n),
-            _ => serializer.collect_str(self),
         }
     }
 }

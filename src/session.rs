@@ -1,17 +1,16 @@
 use std::env;
 use std::fs::OpenOptions;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use crate::cli::SessionMode;
 use crate::config::ValidatedConfig;
-use crate::river::spawn_detached_cmd;
 
 pub struct SessionController {
-    mode: SessionMode,
+    pub(crate) mode: SessionMode,
     socket_path: PathBuf,
-    activation_imported: bool,
-    startup_hooks_ran: bool,
+    children: Vec<Child>,
 }
 
 impl SessionController {
@@ -19,16 +18,14 @@ impl SessionController {
         Self {
             mode,
             socket_path,
-            activation_imported: false,
-            startup_hooks_ran: false,
+            children: Vec::new(),
         }
     }
 
-    pub fn import_activation_env(&mut self, cfg: &ValidatedConfig, children: &mut Vec<Child>) {
-        if self.mode != SessionMode::Desktop || self.activation_imported {
+    pub(crate) fn import_activation_env(&mut self, cfg: &ValidatedConfig) {
+        if self.mode != SessionMode::Desktop {
             return;
         }
-        self.activation_imported = true;
         let sock = self.socket_path.to_string_lossy().into_owned();
         let wdisp = env::var("WAYLAND_DISPLAY").unwrap_or_default();
         let mut pairs = vec![
@@ -45,71 +42,75 @@ impl SessionController {
             pairs.push(("XCURSOR_THEME", theme.clone()));
             pairs.push(("XCURSOR_SIZE", cfg.raw.cursor.size.to_string()));
         }
-        let d_args: Vec<String> = std::iter::once("--systemd".to_owned())
-            .chain(pairs.iter().map(|(k, v)| format!("{k}={v}")))
-            .collect();
-        let s_args: Vec<String> = ["--user", "import-environment"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(pairs.iter().map(|(k, _)| (*k).to_owned()))
-            .collect();
-        for (bin, args) in [
-            ("dbus-update-activation-environment", &d_args),
-            ("systemctl", &s_args),
-        ] {
-            let mut cmd = Command::new(bin);
-            cmd.args(args)
+        let mut dbus = Command::new("dbus-update-activation-environment");
+        dbus.arg("--systemd")
+            .args(pairs.iter().map(|(k, v)| format!("{k}={v}")));
+        let mut systemd = Command::new("systemctl");
+        systemd
+            .args(["--user", "import-environment"])
+            .args(pairs.iter().map(|(k, _)| k));
+        for mut cmd in [dbus, systemd] {
+            cmd.envs(pairs.iter().map(|(k, v)| (k, v)))
+                .env_remove("SWAYSOCK")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .env_remove("SWAYSOCK");
-            for (k, v) in &pairs {
-                cmd.env(k, v);
-            }
+                .stderr(Stdio::null());
             if let Ok(child) = cmd.spawn() {
-                children.push(child);
+                self.children.push(child);
             }
         }
     }
 
-    pub fn run_startup_hooks(
-        &mut self,
-        cfg: &ValidatedConfig,
-        had_existing_windows: bool,
-        children: &mut Vec<Child>,
-    ) {
-        if self.mode != SessionMode::Desktop || self.startup_hooks_ran {
-            return;
-        }
-        self.startup_hooks_ran = true;
-        if let Some(dir) = self.socket_path.parent() {
-            let marker = dir.join("exec.ran");
-            if !had_existing_windows
-                && !marker.exists()
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(marker)
-                    .is_ok()
-            {
-                self.spawn_list(&cfg.raw.session.exec, cfg, children);
-            }
-        }
-        self.spawn_list(&cfg.raw.session.exec_always, cfg, children);
-    }
-
-    pub fn on_reload_success(&self, cfg: &ValidatedConfig, children: &mut Vec<Child>) {
+    pub(crate) fn run_hooks(&mut self, cfg: &ValidatedConfig, fresh_start: bool) {
         if self.mode != SessionMode::Desktop {
             return;
         }
-        self.spawn_list(&cfg.raw.session.exec_always, cfg, children);
-    }
-
-    fn spawn_list(&self, list: &[Vec<String>], cfg: &ValidatedConfig, children: &mut Vec<Child>) {
-        for argv in list {
-            if let Err(e) = spawn_detached_cmd(argv, &self.socket_path, self.mode, cfg, children) {
+        let first_start = fresh_start
+            && OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.socket_path.with_file_name("exec.ran"))
+                .is_ok();
+        let session = &cfg.raw.session;
+        let once = if first_start {
+            session.exec.as_slice()
+        } else {
+            &[]
+        };
+        for argv in once.iter().chain(&session.exec_always) {
+            if let Err(e) = self.spawn(argv, cfg) {
                 tracing::warn!("session hook failed: {e}");
             }
         }
+    }
+
+    pub(crate) fn reap_children(&mut self) {
+        self.children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    pub(crate) fn spawn(&mut self, argv: &[String], cfg: &ValidatedConfig) -> Result<(), String> {
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err("spawn argv must not be empty".to_owned());
+        }
+        self.reap_children();
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(Stdio::null())
+            .env("STILE_SOCKET", &self.socket_path)
+            .env_remove("SWAYSOCK");
+        if self.mode == SessionMode::Desktop {
+            cmd.env("XDG_CURRENT_DESKTOP", "stile");
+        }
+        if let Some(theme) = &cfg.raw.cursor.theme {
+            cmd.env("XCURSOR_THEME", theme)
+                .env("XCURSOR_SIZE", cfg.raw.cursor.size.to_string());
+        }
+        cmd.process_group(0);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn '{}': {e}", argv[0]))?;
+        self.children.push(child);
+        Ok(())
     }
 }

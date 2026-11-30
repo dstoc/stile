@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{Seek, Write};
 use std::os::fd::AsFd;
 
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
@@ -14,10 +14,7 @@ use crate::protocol::river_input_management_v1::{
 };
 use crate::protocol::river_libinput_config_v1::{
     river_libinput_config_v1::{self, RiverLibinputConfigV1},
-    river_libinput_device_v1::{
-        self, ClickMethod, ClickMethods, ClickfingerButtonMap, NaturalScrollState,
-        RiverLibinputDeviceV1, TapButtonMap, TapState,
-    },
+    river_libinput_device_v1::{self, ClickMethods, RiverLibinputDeviceV1},
     river_libinput_result_v1::{self, RiverLibinputResultV1},
 };
 use crate::protocol::river_xkb_config_v1::{
@@ -30,42 +27,43 @@ use crate::river::{RiverApp, SeatProxyEntry};
 const DEFAULT_REPEAT_RATE: i32 = 25;
 const DEFAULT_REPEAT_DELAY: i32 = 600;
 
-const P_TAP: usize = 0;
-const P_TAP_MAP: usize = 1;
-const P_NAT_SCROLL: usize = 2;
-const P_CLICK_METHOD: usize = 3;
-const P_CLICKFINGER_MAP: usize = 4;
+#[derive(Debug, Default)]
+struct Override {
+    default: Option<u32>,
+    applied: Option<u32>,
+}
+
+impl Override {
+    fn change<T: TryFrom<u32>>(&mut self, target: Option<u32>) -> Option<T> {
+        if target == self.applied {
+            return None;
+        }
+        self.applied = target;
+        T::try_from(target.or(self.default)?).ok()
+    }
+}
 
 #[derive(Debug)]
 pub struct InputDeviceEntry {
-    pub proxy: RiverInputDeviceV1,
     pub dev_type: Option<InputDeviceType>,
     pub done: bool,
     pub applied_repeat: Option<(i32, i32)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct LibinputDeviceEntry {
-    pub proxy: RiverLibinputDeviceV1,
     pub done: bool,
     pub tap_finger_count: i32,
     pub natural_scroll_supported: bool,
     pub click_methods_supported: u32,
-    pub props: [(Option<u32>, Option<u32>); 5],
+    tap: Override,
+    tap_map: Override,
+    scroll: Override,
+    click: Override,
+    click_map: Override,
 }
 
 impl LibinputDeviceEntry {
-    fn new(proxy: RiverLibinputDeviceV1) -> Self {
-        Self {
-            done: proxy.version() < 2,
-            proxy,
-            tap_finger_count: 0,
-            natural_scroll_supported: false,
-            click_methods_supported: 0,
-            props: [(None, None); 5],
-        }
-    }
-
     fn is_touchpad(&self) -> bool {
         self.tap_finger_count > 0 || (self.click_methods_supported & 0b11) != 0
     }
@@ -76,9 +74,9 @@ pub struct InputController {
     pub input_manager: Option<RiverInputManagerV1>,
     pub xkb_config: Option<RiverXkbConfigV1>,
     pub libinput_config: Option<RiverLibinputConfigV1>,
-    pub devices: HashMap<ObjectId, InputDeviceEntry>,
-    pub xkb_keyboards: HashMap<ObjectId, RiverXkbKeyboardV1>,
-    pub libinput_devices: HashMap<ObjectId, LibinputDeviceEntry>,
+    pub devices: HashMap<RiverInputDeviceV1, InputDeviceEntry>,
+    pub xkb_keyboards: HashSet<RiverXkbKeyboardV1>,
+    pub libinput_devices: HashMap<RiverLibinputDeviceV1, LibinputDeviceEntry>,
     pub active_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
     pub pending_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
 }
@@ -92,11 +90,11 @@ impl InputController {
     ) {
         self.sync_keymap(cfg, qh);
         let repeat = desired_repeat(cfg);
-        for dev in self.devices.values_mut() {
-            apply_device_repeat(dev, repeat);
+        for (proxy, dev) in &mut self.devices {
+            apply_device_repeat(proxy, dev, repeat);
         }
-        for dev in self.libinput_devices.values_mut() {
-            dev.apply_touchpad(cfg, qh);
+        for (proxy, dev) in &mut self.libinput_devices {
+            dev.apply_touchpad(proxy, cfg, qh);
         }
         for seat in seats.values_mut() {
             if !seat.removed {
@@ -110,39 +108,34 @@ impl InputController {
             return;
         };
         let want = cfg.compiled_keymap.as_ref();
-        let unchanged = match (&self.pending_keymap, &self.active_keymap, want) {
-            (Some((_, s)), _, Some(w)) | (None, Some((_, s)), Some(w)) => {
-                s.as_deref() == Some(w.as_str())
-            }
-            (None, None, None) | (Some((_, None)), _, None) => true,
-            _ => false,
-        };
-        if unchanged {
+        let current = self.pending_keymap.as_ref().or(self.active_keymap.as_ref());
+        if current.and_then(|(_, tag)| tag.as_ref()) == want {
             return;
         }
-        let (text, tag) = match want {
-            Some(t) => (t.clone(), Some(t.clone())),
-            None => {
-                let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                let Some(km) = xkb::Keymap::new_from_names(
-                    &ctx,
-                    "",
-                    "",
-                    "",
-                    "",
-                    None,
-                    xkb::KEYMAP_COMPILE_NO_FLAGS,
-                ) else {
-                    tracing::warn!("failed to compile default XKB keymap on reload");
-                    return;
-                };
-                (km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1), None)
-            }
+        let default_text;
+        let text = if let Some(text) = want {
+            text
+        } else {
+            let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let Some(km) = xkb::Keymap::new_from_names(
+                &ctx,
+                "",
+                "",
+                "",
+                "",
+                None,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            ) else {
+                tracing::warn!("failed to compile default XKB keymap on reload");
+                return;
+            };
+            default_text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+            &default_text
         };
-        match create_sealed_keymap_fd(&text) {
+        match create_sealed_keymap_fd(text) {
             Ok(fd) => {
                 let km = xkb_cfg.create_keymap(fd.as_fd(), KeymapFormat::TextV1, qh, ());
-                if let Some((old, _)) = self.pending_keymap.replace((km, tag)) {
+                if let Some((old, _)) = self.pending_keymap.replace((km, want.cloned())) {
                     old.destroy();
                 }
             }
@@ -152,7 +145,12 @@ impl InputController {
 }
 
 impl LibinputDeviceEntry {
-    fn apply_touchpad(&mut self, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
+    fn apply_touchpad(
+        &mut self,
+        proxy: &RiverLibinputDeviceV1,
+        cfg: &ValidatedConfig,
+        qh: &QueueHandle<RiverApp>,
+    ) {
         if !self.done || !self.is_touchpad() {
             return;
         }
@@ -166,49 +164,28 @@ impl LibinputDeviceEntry {
             CfgClickMethod::ButtonAreas => 1,
             CfgClickMethod::Clickfinger => 2,
         };
-        let cf_supported = (self.click_methods_supported & ClickMethods::Clickfinger.bits()) != 0;
-        let targets = [
-            (self.tap_finger_count > 0, tp.tap.map(u32::from), "set_tap"),
-            (
-                self.tap_finger_count > 0,
-                tp.tap_button_map.map(bmap),
-                "set_tap_button_map",
-            ),
-            (
-                self.natural_scroll_supported,
-                tp.natural_scroll.map(u32::from),
-                "set_natural_scroll",
-            ),
-            (
-                self.click_methods_supported != 0,
-                tp.click_method.map(cmethod),
-                "set_click_method",
-            ),
-            (
-                cf_supported,
-                tp.clickfinger_button_map.map(bmap),
-                "set_clickfinger_button_map",
-            ),
-        ];
-        for (idx, (supported, want, label)) in targets.into_iter().enumerate() {
-            if !supported {
-                continue;
+        if self.tap_finger_count > 0 {
+            if let Some(v) = self.tap.change(tp.tap.map(u32::from)) {
+                proxy.set_tap(v, qh, "set_tap");
             }
-            let (def, applied) = &mut self.props[idx];
-            let send = match want {
-                Some(v) if *applied != Some(v) => {
-                    *applied = Some(v);
-                    Some(v)
-                }
-                None if applied.is_some() => {
-                    *applied = None;
-                    *def
-                }
-                _ => None,
-            };
-            if let Some(val) = send {
-                send_libinput_prop(&self.proxy, idx, val, qh, label);
+            if let Some(v) = self.tap_map.change(tp.tap_button_map.map(bmap)) {
+                proxy.set_tap_button_map(v, qh, "set_tap_button_map");
             }
+        }
+        if self.natural_scroll_supported
+            && let Some(v) = self.scroll.change(tp.natural_scroll.map(u32::from))
+        {
+            proxy.set_natural_scroll(v, qh, "set_natural_scroll");
+        }
+        if self.click_methods_supported != 0
+            && let Some(v) = self.click.change(tp.click_method.map(cmethod))
+        {
+            proxy.set_click_method(v, qh, "set_click_method");
+        }
+        if self.click_methods_supported & ClickMethods::Clickfinger.bits() != 0
+            && let Some(v) = self.click_map.change(tp.clickfinger_button_map.map(bmap))
+        {
+            proxy.set_clickfinger_button_map(v, qh, "set_clickfinger_button_map");
         }
     }
 }
@@ -233,22 +210,6 @@ impl SeatProxyEntry {
     }
 }
 
-fn send_libinput_prop(
-    px: &RiverLibinputDeviceV1,
-    idx: usize,
-    val: u32,
-    qh: &QueueHandle<RiverApp>,
-    label: &'static str,
-) -> Option<RiverLibinputResultV1> {
-    Some(match idx {
-        P_TAP => px.set_tap(TapState::try_from(val).ok()?, qh, label),
-        P_TAP_MAP => px.set_tap_button_map(TapButtonMap::try_from(val).ok()?, qh, label),
-        P_NAT_SCROLL => px.set_natural_scroll(NaturalScrollState::try_from(val).ok()?, qh, label),
-        P_CLICK_METHOD => px.set_click_method(ClickMethod::try_from(val).ok()?, qh, label),
-        _ => px.set_clickfinger_button_map(ClickfingerButtonMap::try_from(val).ok()?, qh, label),
-    })
-}
-
 fn desired_repeat(cfg: &ValidatedConfig) -> Option<(i32, i32)> {
     let kb = &cfg.raw.keyboard;
     (kb.repeat_rate.is_some() || kb.repeat_delay.is_some()).then(|| {
@@ -259,54 +220,41 @@ fn desired_repeat(cfg: &ValidatedConfig) -> Option<(i32, i32)> {
     })
 }
 
-fn apply_device_repeat(dev: &mut InputDeviceEntry, target: Option<(i32, i32)>) {
+fn apply_device_repeat(
+    proxy: &RiverInputDeviceV1,
+    dev: &mut InputDeviceEntry,
+    target: Option<(i32, i32)>,
+) {
     if !dev.done || dev.dev_type != Some(InputDeviceType::Keyboard) {
         return;
     }
-    match target {
-        Some((r, d)) if dev.applied_repeat != Some((r, d)) => {
-            dev.proxy.set_repeat_info(r, d);
-            dev.applied_repeat = Some((r, d));
-        }
-        None if dev.applied_repeat.is_some() => {
-            dev.proxy
-                .set_repeat_info(DEFAULT_REPEAT_RATE, DEFAULT_REPEAT_DELAY);
-            dev.applied_repeat = None;
-        }
-        _ => {}
+    if dev.applied_repeat != target {
+        let (rate, delay) = target.unwrap_or((DEFAULT_REPEAT_RATE, DEFAULT_REPEAT_DELAY));
+        proxy.set_repeat_info(rate, delay);
+        dev.applied_repeat = target;
     }
 }
 
-fn create_sealed_keymap_fd(keymap_text: &str) -> Result<std::fs::File, String> {
+fn create_sealed_keymap_fd(keymap_text: &str) -> std::io::Result<std::fs::File> {
     let fd = memfd_create(
         c"stile-xkb-keymap",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )
-    .map_err(|e| format!("memfd_create failed: {e}"))?;
+    )?;
     let mut file = std::fs::File::from(fd);
-    file.write_all(keymap_text.as_bytes())
-        .and_then(|()| file.write_all(&[0]))
-        .and_then(|()| file.seek(SeekFrom::Start(0)))
-        .map_err(|e| format!("failed to write keymap memfd: {e}"))?;
+    file.write_all(keymap_text.as_bytes())?;
+    file.write_all(&[0])?;
+    file.rewind()?;
     fcntl_add_seals(
         &file,
         SealFlags::SEAL | SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW,
-    )
-    .map_err(|e| format!("failed to seal keymap memfd: {e}"))?;
+    )?;
     Ok(file)
 }
 
 river_dispatch!(RiverInputManagerV1, (), |state, _p, event, _d, _qh| {
     if let river_input_manager_v1::Event::InputDevice { id } = event {
-        state.input_ctl.devices.insert(
-            id.id(),
-            InputDeviceEntry {
-                done: id.version() < 2,
-                proxy: id,
-                dev_type: None,
-                applied_repeat: None,
-            },
-        );
+        let done = id.version() < 2;
+        state.input_ctl.devices.insert(id, InputDeviceEntry { done, dev_type: None, applied_repeat: None });
     }
 }, children: [
     river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ()),
@@ -314,30 +262,22 @@ river_dispatch!(RiverInputManagerV1, (), |state, _p, event, _d, _qh| {
 
 river_dispatch!(RiverInputDeviceV1, (), |state, proxy, event, _d, _qh| {
     use river_input_device_v1::Event as E;
-    let oid = proxy.id();
+    if let E::Removed = event {
+        state.input_ctl.devices.remove(proxy);
+        proxy.destroy();
+        return;
+    }
+    let Some(dev) = state.input_ctl.devices.get_mut(proxy) else {
+        return;
+    };
     match event {
-        E::Removed => {
-            state.input_ctl.devices.remove(&oid);
-            proxy.destroy();
-        }
         E::Type {
             _type: WEnum::Value(t),
-        } => {
-            if let Some(dev) = state.input_ctl.devices.get_mut(&oid) {
-                dev.dev_type = Some(t);
-                if dev.done {
-                    apply_device_repeat(dev, desired_repeat(&state.state.config));
-                }
-            }
-        }
-        E::Done => {
-            if let Some(dev) = state.input_ctl.devices.get_mut(&oid) {
-                dev.done = true;
-                apply_device_repeat(dev, desired_repeat(&state.state.config));
-            }
-        }
-        _ => {}
+        } => dev.dev_type = Some(t),
+        E::Done => dev.done = true,
+        _ => return,
     }
+    apply_device_repeat(proxy, dev, desired_repeat(&state.state.config));
 });
 
 river_dispatch!(RiverXkbConfigV1, (), |state, _p, event, _d, _qh| {
@@ -345,7 +285,7 @@ river_dispatch!(RiverXkbConfigV1, (), |state, _p, event, _d, _qh| {
         if let Some((km, _)) = &state.input_ctl.active_keymap {
             id.set_keymap(km);
         }
-        state.input_ctl.xkb_keyboards.insert(id.id(), id);
+        state.input_ctl.xkb_keyboards.insert(id);
     }
 }, children: [
     river_xkb_config_v1::EVT_XKB_KEYBOARD_OPCODE => (RiverXkbKeyboardV1, ()),
@@ -353,47 +293,37 @@ river_dispatch!(RiverXkbConfigV1, (), |state, _p, event, _d, _qh| {
 
 river_dispatch!(RiverXkbKeymapV1, (), |state, proxy, event, _d, _qh| {
     use river_xkb_keymap_v1::Event as E;
-    let matches = state
-        .input_ctl
-        .pending_keymap
-        .as_ref()
-        .is_some_and(|(p, _)| p.id() == proxy.id());
+    let ctl = &mut state.input_ctl;
+    let Some((km, tag)) = ctl.pending_keymap.take_if(|(p, _)| p == proxy) else {
+        return;
+    };
     match event {
         E::Success => {
-            if matches && let Some((km, tag)) = state.input_ctl.pending_keymap.take() {
-                for kb in state.input_ctl.xkb_keyboards.values() {
-                    kb.set_keymap(&km);
-                }
-                if let Some((old, _)) = state.input_ctl.active_keymap.replace((km, tag)) {
-                    old.destroy();
-                }
-            } else {
-                proxy.destroy();
+            for kb in &ctl.xkb_keyboards {
+                kb.set_keymap(&km);
+            }
+            if let Some((old, _)) = ctl.active_keymap.replace((km, tag)) {
+                old.destroy();
             }
         }
         E::Failure { error_msg } => {
             tracing::warn!("River rejected XKB keymap: {error_msg}");
-            if matches {
-                state.input_ctl.pending_keymap = None;
-            }
-            proxy.destroy();
+            km.destroy();
         }
     }
 });
 
 river_dispatch!(RiverXkbKeyboardV1, (), |state, proxy, event, _d, _qh| {
     if let river_xkb_keyboard_v1::Event::Removed = event {
-        state.input_ctl.xkb_keyboards.remove(&proxy.id());
+        state.input_ctl.xkb_keyboards.remove(proxy);
         proxy.destroy();
     }
 });
 
-river_dispatch!(RiverLibinputConfigV1, (), |state, _p, event, _d, qh| {
+river_dispatch!(RiverLibinputConfigV1, (), |state, _p, event, _d, _qh| {
     if let river_libinput_config_v1::Event::LibinputDevice { id } = event {
-        let oid = id.id();
-        let mut entry = LibinputDeviceEntry::new(id);
-        entry.apply_touchpad(&state.state.config, qh);
-        state.input_ctl.libinput_devices.insert(oid, entry);
+        let done = id.version() < 2;
+        state.input_ctl.libinput_devices.insert(id, LibinputDeviceEntry {done, ..Default::default()});
     }
 }, children: [
     river_libinput_config_v1::EVT_LIBINPUT_DEVICE_OPCODE => (RiverLibinputDeviceV1, ()),
@@ -401,42 +331,38 @@ river_dispatch!(RiverLibinputConfigV1, (), |state, _p, event, _d, qh| {
 
 river_dispatch!(RiverLibinputDeviceV1, (), |state, proxy, event, _d, qh| {
     use river_libinput_device_v1::Event as E;
-    let oid = proxy.id();
     if let E::Removed = event {
-        state.input_ctl.libinput_devices.remove(&oid);
+        state.input_ctl.libinput_devices.remove(proxy);
         proxy.destroy();
         return;
     }
-    let Some(dev) = state.input_ctl.libinput_devices.get_mut(&oid) else {
+    let Some(dev) = state.input_ctl.libinput_devices.get_mut(proxy) else {
         return;
     };
     match event {
         E::TapSupport { finger_count } => dev.tap_finger_count = finger_count,
         E::TapDefault {
             state: WEnum::Value(s),
-        } => dev.props[P_TAP].0 = Some(s as u32),
+        } => dev.tap.default = Some(s as u32),
         E::TapButtonMapDefault {
             button_map: WEnum::Value(m),
-        } => dev.props[P_TAP_MAP].0 = Some(m as u32),
+        } => dev.tap_map.default = Some(m as u32),
         E::NaturalScrollSupport { supported } => dev.natural_scroll_supported = supported != 0,
         E::NaturalScrollDefault {
             state: WEnum::Value(s),
-        } => dev.props[P_NAT_SCROLL].0 = Some(s as u32),
+        } => dev.scroll.default = Some(s as u32),
         E::ClickMethodSupport {
             methods: WEnum::Value(m),
         } => dev.click_methods_supported = m.bits(),
         E::ClickMethodDefault {
             method: WEnum::Value(m),
-        } => dev.props[P_CLICK_METHOD].0 = Some(m as u32),
+        } => dev.click.default = Some(m as u32),
         E::ClickfingerButtonMapDefault {
             button_map: WEnum::Value(m),
-        } => dev.props[P_CLICKFINGER_MAP].0 = Some(m as u32),
-        E::Done => {
-            let first_done = !dev.done;
+        } => dev.click_map.default = Some(m as u32),
+        E::Done if !dev.done => {
             dev.done = true;
-            if first_done {
-                dev.apply_touchpad(&state.state.config, qh);
-            }
+            dev.apply_touchpad(proxy, &state.state.config, qh);
         }
         _ => {}
     }

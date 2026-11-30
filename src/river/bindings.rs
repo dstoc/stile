@@ -7,7 +7,7 @@ use wayland_client::backend::ObjectId;
 use wayland_client::{Proxy, QueueHandle, WEnum};
 use xkbcommon::xkb;
 
-use crate::command::{Command, Rect};
+use crate::command::Rect;
 use crate::config::{
     KeyChord, MOD_CTRL, MOD_MOD1, MOD_MOD3, MOD_MOD4, MOD_MOD5, MOD_SHIFT, ResolvedKeyBinding,
     ValidatedConfig,
@@ -17,6 +17,7 @@ use crate::protocol::river_layer_shell_v1::{
     river_layer_shell_seat_v1::{self, RiverLayerShellSeatV1},
     river_layer_shell_v1::RiverLayerShellV1,
 };
+use crate::protocol::river_window_management_v1::river_output_v1::RiverOutputV1;
 use crate::protocol::river_window_management_v1::river_seat_v1::Modifiers;
 use crate::protocol::river_xkb_bindings_v1::{
     river_xkb_binding_v1::{self, RiverXkbBindingV1},
@@ -153,51 +154,50 @@ impl BindingsController {
             self.cancel_repeat(loop_handle);
         }
     }
+}
 
-    pub fn start_repeat(
+impl RiverApp {
+    pub(super) fn start_repeat(
         &mut self,
         seat_id: ObjectId,
         chord: KeyChord,
-        command: Command,
-        warp: bool,
-        cfg: &ValidatedConfig,
-        loop_handle: &LoopHandle<'static, RiverApp>,
+        binding: ResolvedKeyBinding,
     ) {
-        self.cancel_repeat(loop_handle);
-        let rate = cfg.raw.keyboard.repeat_rate;
+        self.bindings.cancel_repeat(&self.loop_handle);
+        let keyboard = &self.state.config.raw.keyboard;
+        let rate = keyboard.repeat_rate;
         if rate == Some(0) {
             return;
         }
         let delay = Duration::from_millis(
-            cfg.raw
-                .keyboard
+            keyboard
                 .repeat_delay
                 .map_or(DEFAULT_REPEAT_DELAY_MS, |d| d.max(0) as u64),
         );
         let interval = Duration::from_millis(rate.map_or(DEFAULT_REPEAT_INTERVAL_MS, |r| {
             (1000 / r.max(1) as u64).max(1)
         }));
-        self.next_repeat_gen = self.next_repeat_gen.wrapping_add(1);
-        let gen_id = self.next_repeat_gen;
+        let gen_id = self.bindings.next_repeat_gen;
         if let Ok(token) =
-            loop_handle.insert_source(Timer::from_duration(delay), move |_, _, app| {
-                let ok = app
-                    .bindings
-                    .active_repeat
-                    .as_ref()
-                    .is_some_and(|r| r.gen_id == gen_id);
-                if !ok || app.state.locked || app.state.passthrough {
-                    return TimeoutAction::Drop;
-                }
-                app.pending_actions.push(PendingManageAction::KeyRepeat {
-                    command: command.clone(),
-                    warp,
-                });
-                app.wm.manage_dirty();
-                TimeoutAction::ToDuration(interval)
-            })
+            self.loop_handle
+                .insert_source(Timer::from_duration(delay), move |_, _, app| {
+                    let ok = app
+                        .bindings
+                        .active_repeat
+                        .as_ref()
+                        .is_some_and(|r| r.gen_id == gen_id);
+                    if !ok || app.state.locked || app.state.passthrough {
+                        return TimeoutAction::Drop;
+                    }
+                    app.pending_actions.push(PendingManageAction::KeyRepeat {
+                        command: binding.command.clone(),
+                        warp: binding.warp,
+                    });
+                    app.wm.manage_dirty();
+                    TimeoutAction::ToDuration(interval)
+                })
         {
-            self.active_repeat = Some(ActiveRepeat {
+            self.bindings.active_repeat = Some(ActiveRepeat {
                 gen_id,
                 seat_id,
                 chord,
@@ -205,9 +205,7 @@ impl BindingsController {
             });
         }
     }
-}
 
-impl RiverApp {
     pub(crate) fn update_layer_focus(&mut self) {
         self.state.exclusive_layer_focus = self
             .seats
@@ -268,7 +266,7 @@ pub fn escape_chord() -> KeyChord {
 
 river_dispatch!(
     RiverLayerShellOutputV1,
-    ObjectId,
+    RiverOutputV1,
     |state, _p, event, oid, _qh| {
         if let river_layer_shell_output_v1::Event::NonExclusiveArea {
             x,

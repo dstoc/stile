@@ -196,6 +196,12 @@ pub struct DesktopState {
     workspace_mru: Vec<u32>,
 }
 
+fn next_node(counter: &mut u64) -> NodeId {
+    let id = NodeId(*counter);
+    *counter += 1;
+    id
+}
+
 impl DesktopState {
     pub fn new(instance_id: impl Into<String>, config: ValidatedConfig) -> Self {
         Self {
@@ -222,9 +228,7 @@ impl DesktopState {
     }
 
     pub(crate) fn alloc_node_id(&mut self) -> NodeId {
-        let id = NodeId(self.next_node_id);
-        self.next_node_id += 1;
-        id
+        next_node(&mut self.next_node_id)
     }
 
     pub fn focused_workspace_num(&self) -> Option<u32> {

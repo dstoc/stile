@@ -4,39 +4,23 @@ use crate::model::{DesktopState, OutputId, OutputState, Placement, WorkspaceStat
 impl DesktopState {
     pub fn add_output(&mut self, id: OutputId, name: String, full_rect: Rect, usable_rect: Rect) {
         let was_empty = self.outputs.is_empty();
-        let focused_ws = self.focused_workspace_num();
-
+        let visible = self.visible_workspaces();
         let mut returned_inactive = Vec::new();
-        for (&ws_num, ws) in &self.workspaces {
-            if ws.evacuated_from.as_deref() == Some(name.as_str()) {
-                let is_focused_ws = focused_ws == Some(ws_num);
-                let is_visible_elsewhere =
-                    self.outputs.values().any(|o| o.visible_workspace == ws_num);
-                if !is_focused_ws && (!is_visible_elsewhere || was_empty) {
-                    returned_inactive.push(ws_num);
-                }
-            }
-        }
-
-        // Reattach all parked unassigned workspaces if transitioning from 0 -> 1 outputs.
         let mut parked_visible = None;
-        if was_empty {
-            for (&ws_num, ws) in &mut self.workspaces {
+        for (&num, ws) in &mut self.workspaces {
+            if was_empty {
                 ws.assigned_output = Some(id);
-                if ws.was_visible_when_parked && parked_visible.is_none() {
-                    parked_visible = Some(ws_num);
+                if ws.was_visible_when_parked {
+                    parked_visible.get_or_insert(num);
                 }
                 ws.was_visible_when_parked = false;
             }
-        }
-
-        for &ws_num in &returned_inactive {
-            if let Some(ws) = self.workspaces.get_mut(&ws_num) {
+            if ws.evacuated_from.as_ref() == Some(&name) && !visible.contains(&num) {
                 ws.assigned_output = Some(id);
                 ws.evacuated_from = None;
+                returned_inactive.push(num);
             }
         }
-
         let chosen_ws = returned_inactive
             .iter()
             .copied()
@@ -280,7 +264,7 @@ impl DesktopState {
 
         match self.windows[&fwin].placement {
             Placement::Tiled { node, .. } => {
-                self.move_tiled_leaf_to_workspace(src_ws, node, dest_num)?;
+                self.move_tile(src_ws, node, dest_num, None)?;
             }
             Placement::Floating { .. } => {
                 self.move_floating_family_to_workspace(&fwin, src_ws, dest_num, dest_oid)?;

@@ -152,3 +152,39 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
     drop(srv);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fragmented_records_and_slow_writer_cleanup() {
+    use rustix::net::sockopt::set_socket_send_buffer_size;
+    use stile::ipc::MAX_RECORD_BYTES;
+    let dir = std::env::temp_dir().join(format!("stile-frame-test-{}", std::process::id()));
+    let mut server = IpcServer::bind(dir.join("stile.sock")).unwrap();
+    let mut peer = UnixStream::connect(&server.socket_path).unwrap();
+    let batch = server.poll_requests("i", 0);
+    let (id, stream) = &batch.accepted[0];
+    set_socket_send_buffer_size(&**stream, 4096).unwrap();
+    let mut first = br#"{"version":1,"id":1,"command":{"op":"get","what":"state"}}"#.to_vec();
+    first.resize(MAX_RECORD_BYTES - 2, b' ');
+    for chunk in first.chunks(32768) {
+        peer.write_all(chunk).unwrap();
+        assert!(server.poll_requests("i", 0).requests.is_empty());
+    }
+    peer.write_all(b"\r\n\n{\"version\":1,\"id\":2,\"command\":{\"op\":\"exit\"}}\n")
+        .unwrap();
+    let mut requests = server.poll_requests("i", 0).requests;
+    requests.extend(server.poll_requests("i", 0).requests);
+    assert_eq!(
+        requests.iter().map(|r| r.request.id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+
+    server.register_subscription(*id, vec![], "i", 1, json!({}));
+    let value = json!("x".repeat(32768));
+    for rev in 2..=3 + MAX_OUTBOUND_MESSAGES as u64 {
+        server.publish_event(SubscribeTopic::Focus, "focus", "i", rev, value.clone());
+    }
+    assert_eq!(server.poll_requests("i", 100).closed, [*id]);
+    assert!(server.clients.is_empty());
+    drop(server);
+    fs::remove_dir(dir).unwrap();
+}

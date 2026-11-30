@@ -43,7 +43,8 @@ fn send(sub: RootSubcommand, path: Option<&Path>, warp: Option<bool>) -> Result<
         warp,
     };
     let response = send_request(&socket, &req).map_err(transport)?;
-    println!("{}", json!(response));
+    let line = serde_json::to_string(&response).map_err(|e| transport(e.to_string()))?;
+    println!("{line}");
     Ok(response.ok)
 }
 

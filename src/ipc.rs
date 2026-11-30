@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ pub struct IpcClientConn {
     pub id: u64,
     pub stream: Arc<UnixStream>,
     read_buf: Vec<u8>,
-    write_buf: VecDeque<Vec<u8>>,
+    write_buf: VecDeque<Arc<[u8]>>,
     write_offset: usize,
     pub subscribed: Option<BTreeSet<SubscribeTopic>>,
     pub closed: bool,
@@ -72,81 +73,65 @@ impl IpcClientConn {
         })
     }
 
-    pub fn enqueue_line(&mut self, json_line: Vec<u8>) -> bool {
-        if self.write_buf.len() >= MAX_OUTBOUND_MESSAGES {
-            // Drop slow subscriber rather than blocking or growing unboundedly.
+    pub fn enqueue_line(&mut self, line: impl Into<Arc<[u8]>>) -> bool {
+        if self.write_buf.len() == MAX_OUTBOUND_MESSAGES {
             self.closed = true;
+            // Wake the event loop so it unregisters even an idle, slow subscriber.
+            let _ = self.stream.shutdown(Shutdown::Both);
             return false;
         }
-        self.write_buf.push_back(json_line);
+        self.write_buf.push_back(line.into());
         true
     }
 
     pub fn flush_writes(&mut self) {
         while let Some(front) = self.write_buf.front() {
-            let slice = &front[self.write_offset..];
-            match (&*self.stream).write(slice) {
-                Ok(0) => {
-                    self.closed = true;
-                    return;
-                }
-                Ok(n) => {
-                    self.write_offset += n;
-                    if self.write_offset >= front.len() {
-                        self.write_buf.pop_front();
-                        self.write_offset = 0;
-                    }
-                }
+            let written = (&*self.stream).write(&front[self.write_offset..]);
+            let n = match written {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
+                Err(_) | Ok(0) => {
                     self.closed = true;
-                    return;
+                    break;
                 }
+                Ok(n) => n,
+            };
+            self.write_offset += n;
+            if self.write_offset == front.len() {
+                self.write_buf.pop_front();
+                self.write_offset = 0;
             }
         }
     }
 
     pub fn read_lines(&mut self) -> Vec<Result<String, String>> {
+        let start = self.read_buf.len();
+        let mut input = (&*self.stream).take((MAX_RECORD_BYTES - start) as u64);
+        match input.read_to_end(&mut self.read_buf) {
+            // Take also reports EOF when this poll consumes its byte budget.
+            Ok(_) => self.closed |= input.limit() != 0,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => self.closed = true,
+        }
+        let Some(last) = self.read_buf[start..].iter().rposition(|&b| b == b'\n') else {
+            if self.read_buf.len() == MAX_RECORD_BYTES {
+                self.closed = true;
+                return vec![Err("IPC request exceeds 256 KiB limit".into())];
+            }
+            return Vec::new();
+        };
+        let mut frames = self.read_buf.split_off(start + last + 1);
+        std::mem::swap(&mut frames, &mut self.read_buf);
         let mut lines = Vec::new();
-        let mut tmp = [0u8; 4096];
-        loop {
-            match (&*self.stream).read(&mut tmp) {
-                Ok(0) => {
-                    self.closed = true;
-                    break;
-                }
-                Ok(n) => {
-                    if self.read_buf.len() + n > MAX_RECORD_BYTES {
-                        lines.push(Err("IPC request exceeds 256 KiB limit".into()));
+        for line in frames.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !line.is_empty() {
+                match std::str::from_utf8(line) {
+                    Ok(line) => lines.push(Ok(line.to_owned())),
+                    Err(_) => {
+                        lines.push(Err("IPC request is not valid UTF-8".into()));
                         self.closed = true;
                         break;
                     }
-                    self.read_buf.extend_from_slice(&tmp[..n]);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.closed = true;
-                    break;
-                }
-            }
-        }
-
-        while let Some(pos) = self.read_buf.iter().position(|&b| b == b'\n') {
-            let mut raw: Vec<u8> = self.read_buf.drain(..=pos).collect();
-            raw.pop(); // '\n'
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
-            }
-            match String::from_utf8(raw) {
-                Ok(s) => {
-                    if !s.is_empty() {
-                        lines.push(Ok(s));
-                    }
-                }
-                Err(_) => {
-                    lines.push(Err("IPC request is not valid UTF-8".into()));
-                    self.closed = true;
-                    break;
                 }
             }
         }
@@ -235,7 +220,7 @@ impl IpcServer {
     pub fn poll_requests(&mut self, instance_id: &str, revision: u64) -> PollBatch {
         let accepted = self.accept_pending();
         let mut requests = Vec::new();
-        for conn in &mut self.clients {
+        for conn in self.clients.iter_mut().filter(|c| !c.closed) {
             for item in conn.read_lines() {
                 let parsed = item
                     .map_err(|msg| (0, "invalid_request", msg))
@@ -263,9 +248,7 @@ impl IpcServer {
     pub fn send_response(&mut self, client_id: u64, resp: &ResponseEnvelope) {
         if let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) {
             enqueue_json(conn, resp);
-            conn.flush_writes();
         }
-        self.clients.retain(|c| !c.closed);
     }
 
     pub fn register_subscription(
@@ -276,22 +259,10 @@ impl IpcServer {
         revision: u64,
         snapshot: Value,
     ) {
-        let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) else {
-            return;
-        };
-        conn.subscribed = Some(topics.into_iter().collect());
-        enqueue_json(
-            conn,
-            &EventEnvelope {
-                version: IPC_PROTOCOL_VERSION,
-                instance: instance_id.to_owned(),
-                revision,
-                event: "snapshot".to_owned(),
-                data: snapshot,
-            },
-        );
-        conn.flush_writes();
-        self.clients.retain(|c| !c.closed);
+        if let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            conn.subscribed = Some(topics.into_iter().collect());
+            enqueue_json(conn, &event(instance_id, revision, "snapshot", snapshot));
+        }
     }
 
     pub fn publish_event(
@@ -302,38 +273,31 @@ impl IpcServer {
         revision: u64,
         data: Value,
     ) {
-        let env = EventEnvelope {
-            version: IPC_PROTOCOL_VERSION,
-            instance: instance_id.to_owned(),
-            revision,
-            event: event_name.to_owned(),
-            data,
-        };
-        let Ok(mut bytes) = serde_json::to_vec(&env) else {
+        let envelope = event(instance_id, revision, event_name, data);
+        let Ok(frame) = json_line(&envelope).map(Arc::<[u8]>::from) else {
             return;
         };
-        bytes.push(b'\n');
         for conn in &mut self.clients {
-            if let Some(topics) = &conn.subscribed
-                && (topics.is_empty() || topics.contains(&topic))
+            if !conn.closed
+                && conn
+                    .subscribed
+                    .as_ref()
+                    .is_some_and(|topics| topics.is_empty() || topics.contains(&topic))
+                && conn.enqueue_line(frame.clone())
             {
-                conn.enqueue_line(bytes.clone());
                 conn.flush_writes();
             }
         }
-        self.clients.retain(|c| !c.closed);
     }
 
     pub fn flush_and_prune(&mut self) -> Vec<u64> {
-        let mut removed = Vec::new();
-        for conn in &mut self.clients {
-            conn.flush_writes();
-            if conn.closed {
-                removed.push(conn.id);
-            }
-        }
-        self.clients.retain(|c| !c.closed);
-        removed
+        self.clients
+            .extract_if(.., |c| {
+                c.flush_writes();
+                c.closed
+            })
+            .map(|c| c.id)
+            .collect()
     }
 }
 
@@ -376,10 +340,27 @@ pub fn parse_request_line(line: &str) -> Result<RequestEnvelope, (u64, &'static 
     Ok(req)
 }
 
-fn enqueue_json(conn: &mut IpcClientConn, val: &impl serde::Serialize) {
-    if let Ok(mut bytes) = serde_json::to_vec(val) {
-        bytes.push(b'\n');
-        conn.enqueue_line(bytes);
+fn event(instance: &str, revision: u64, name: &str, data: Value) -> EventEnvelope {
+    EventEnvelope {
+        version: IPC_PROTOCOL_VERSION,
+        instance: instance.into(),
+        revision,
+        event: name.into(),
+        data,
+    }
+}
+
+fn json_line(value: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn enqueue_json(conn: &mut IpcClientConn, value: &impl serde::Serialize) {
+    if let Ok(bytes) = json_line(value)
+        && conn.enqueue_line(bytes)
+    {
+        conn.flush_writes();
     }
 }
 
@@ -389,8 +370,7 @@ fn connect_and_write(
 ) -> Result<BufReader<UnixStream>, String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("failed to connect to {}: {e}", socket.display()))?;
-    let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-    line.push(b'\n');
+    let line = json_line(req).map_err(|e| e.to_string())?;
     stream
         .write_all(&line)
         .map_err(|e| format!("failed to write request: {e}"))?;
@@ -432,11 +412,11 @@ pub fn subscribe_stream(
 }
 
 pub fn transport_error_json(id: u64, code: &str, msg: &str) -> String {
-    serde_json::to_string(&json!({
+    json!({
         "version": IPC_PROTOCOL_VERSION,
         "id": id,
         "ok": false,
         "error": { "code": code, "message": msg }
-    }))
-    .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+    })
+    .to_string()
 }

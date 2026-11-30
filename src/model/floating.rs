@@ -126,7 +126,8 @@ impl DesktopState {
                     .first_leaf()
                     .map(|l| (l, Axis::Horizontal))
             });
-            let nid = self.insert_leaf_beside_or_root(ws_num, target, wid.to_owned(), false)?;
+            let nid = self.alloc_node_id();
+            self.insert_tile(ws_num, (nid, wid.to_owned()), target, true, false)?;
 
             let wrec = self.windows.get_mut(wid).unwrap();
             wrec.placement = Placement::Tiled {

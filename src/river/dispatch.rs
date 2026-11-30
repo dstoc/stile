@@ -1,3 +1,4 @@
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -30,7 +31,7 @@ use crate::river::{
 river_dispatch!(
     WlRegistry,
     GlobalListContents,
-    |state, registry, event, _d, qh| {
+    |state, registry, event, _d, _qh| {
         if let wl_registry::Event::Global {
             name,
             interface,
@@ -38,9 +39,7 @@ river_dispatch!(
         } = event
             && interface == "wl_output"
         {
-            let wl_out = registry.bind::<WlOutput, u32, Self>(name, version.min(4), qh, name);
-            state.output_ctl.bind_power_for_wl_output(name, &wl_out, qh);
-            state.wl_outputs.entry(name).or_insert((wl_out, None));
+            state.bind_wl_output(registry, name, version);
         }
     }
 );
@@ -80,13 +79,11 @@ river_dispatch!(RiverWindowManagerV1, (), |state, _wm, event, _d, qh| {
             state.pending_lock_change = Some(false);
         }
         river_window_manager_v1::Event::Window { id } => {
-            let oid = id.id();
-            state.windows.insert(oid, WindowProxyEntry::new(id));
+            state.windows.insert(id, WindowProxyEntry::default());
         }
         river_window_manager_v1::Event::Output { id } => {
-            let oid = id.id();
-            let layer = state.layer_shell.as_ref().map(|ls| ls.get_output(&id, qh, oid.clone()));
-            state.outputs.insert(oid, OutputProxyEntry::new(id, layer));
+            let layer = state.layer_shell.as_ref().map(|ls| ls.get_output(&id, qh, id.clone()));
+            state.outputs.insert(id, OutputProxyEntry { layer, ..Default::default() });
         }
         river_window_manager_v1::Event::Seat { id } => {
             let oid = id.id();
@@ -103,7 +100,7 @@ river_dispatch!(RiverWindowManagerV1, (), |state, _wm, event, _d, qh| {
 ]);
 
 river_dispatch!(RiverWindowV1, (), |state, proxy, event, _d, _qh| {
-    let Some(entry) = state.windows.get_mut(&proxy.id()) else {
+    let Some(entry) = state.windows.get_mut(proxy) else {
         return;
     };
     match event {
@@ -120,7 +117,7 @@ river_dispatch!(RiverWindowV1, (), |state, proxy, event, _d, _qh| {
             entry.pending.title = title;
         }
         river_window_v1::Event::Parent { parent } => {
-            entry.pending.parent = parent.map(|p| p.id());
+            entry.pending.parent = parent;
         }
         river_window_v1::Event::DimensionsHint {
             min_width,
@@ -177,7 +174,7 @@ river_dispatch!(RiverWindowV1, (), |state, proxy, event, _d, _qh| {
 });
 
 river_dispatch!(RiverOutputV1, (), |state, proxy, event, _d, _qh| {
-    let Some(out) = state.outputs.get_mut(&proxy.id()) else {
+    let Some(out) = state.outputs.get_mut(proxy) else {
         return;
     };
     match event {
@@ -201,7 +198,7 @@ river_dispatch!(RiverSeatV1, (), |state, proxy, event, _d, _qh| {
     match event {
         river_seat_v1::Event::Removed => seat.removed = true,
         river_seat_v1::Event::PointerEnter { window } => {
-            seat.entered_window = Some(window.id());
+            seat.entered_window = Some(window);
             seat.pointer_events.pointer_changed = true;
         }
         river_seat_v1::Event::PointerLeave => {
@@ -214,7 +211,7 @@ river_dispatch!(RiverSeatV1, (), |state, proxy, event, _d, _qh| {
             seat.pointer_events.pointer_changed = true;
         }
         river_seat_v1::Event::WindowInteraction { window } => {
-            seat.pointer_events.interacted_window = Some(window.id());
+            seat.pointer_events.interacted_window = Some(window);
         }
         river_seat_v1::Event::OpDelta { dx, dy } => {
             seat.pointer_events.op_delta = Some((dx, dy));
@@ -228,10 +225,10 @@ river_dispatch!(RiverSeatV1, (), |state, proxy, event, _d, _qh| {
 
 river_dispatch!(
     RiverPointerBindingV1,
-    GestureKind,
-    |state, _p, event, kind, _qh| {
+    (ObjectId, GestureKind),
+    |state, _p, event, binding, _qh| {
         if let river_pointer_binding_v1::Event::Pressed = event {
-            state.pending_pointer_press = Some(*kind);
+            state.pending_pointer_press = Some(binding.clone());
         }
     }
 );
