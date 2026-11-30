@@ -797,19 +797,11 @@ impl RiverApp {
         self.state.config = new_cfg;
         self.config_gen += 1;
         self.output_ctl.session_overrides.clear();
-        if !self.state.config.raw.outputs.is_empty()
-            && self.output_ctl.pending_batch.is_none()
-            && self.output_ctl.serial.is_some()
-        {
-            let patches = self.state.config.raw.outputs.clone();
-            let _ = self.output_ctl.start_configure(
-                patches,
-                None,
-                false,
-                self.caps.xwayland_enabled,
-                &self.qh,
-            );
+        if let Some(batch) = &mut self.output_ctl.pending_batch {
+            batch.record_overrides = false;
         }
+        self.output_ctl.defaults_pending = !self.state.config.raw.outputs.is_empty();
+        self.apply_output_defaults();
         self.input_ctl
             .apply_config(&self.state.config, &self.seats, &self.qh);
         self.session

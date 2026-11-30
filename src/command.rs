@@ -296,7 +296,7 @@ impl<'de> Deserialize<'de> for WorkspaceTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputModeSpec {
     pub width: i32,
@@ -320,6 +320,19 @@ pub struct OutputConfigPatch {
     pub transform: Option<OutputTransform>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_sync: Option<bool>,
+}
+
+impl OutputConfigPatch {
+    pub(crate) fn inherit(&mut self, previous: &Self) {
+        self.enabled = self.enabled.or(previous.enabled);
+        self.position = self.position.or(previous.position);
+        self.scale = self.scale.or(previous.scale);
+        self.transform = self.transform.or(previous.transform);
+        self.adaptive_sync = self.adaptive_sync.or(previous.adaptive_sync);
+        if self.mode.is_none() {
+            self.mode.clone_from(&previous.mode);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
