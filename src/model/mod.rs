@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{Axis, Point, Rect};
 use crate::config::ValidatedConfig;
-use tree::{NodeId, SplitTree, WindowId};
+use tree::{Layout, NodeId, WindowId};
 
 pub type OutputId = u64;
 
@@ -32,28 +32,19 @@ pub enum Placement {
     Stashed,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct WindowRecord {
     pub id: WindowId,
-    #[serde(skip)]
     pub app_id: Option<String>,
-    #[serde(skip)]
     pub title: Option<String>,
-    #[serde(skip)]
     pub parent: Option<WindowId>,
-    #[serde(skip)]
     pub placement: Placement,
     pub float_rect: Option<Rect>,
     pub tiling_anchor: Option<TilingAnchor>,
     pub desired_fullscreen: bool,
-    #[serde(skip)]
     pub observed_dimensions: Option<(i32, i32)>,
-    #[serde(skip)]
     pub min_size: (i32, i32),
-    #[serde(skip)]
     pub max_size: (i32, i32),
-    #[serde(skip)]
     pub rules_applied: bool,
 }
 
@@ -83,7 +74,7 @@ impl WindowRecord {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkspaceState<Output = OutputId, Tree = SplitTree> {
+pub struct WorkspaceState<Output = OutputId, Tree = Option<NodeId>> {
     pub number: u32,
     pub assigned_output: Option<Output>,
     pub evacuated_from: Option<String>,
@@ -105,11 +96,11 @@ impl WorkspaceState {
         }
     }
 
-    fn remove_member(&mut self, wid: &str, placement: &Placement) {
+    fn remove_member(&mut self, layout: &mut Layout, wid: &str, placement: &Placement) {
         self.focus_history.retain(|w| w != wid);
         match placement {
             Placement::Tiled(_, node) => {
-                let _ = self.tree.remove_leaf(*node);
+                layout.remove_leaf(&mut self.tree, *node);
             }
             Placement::Floating(..) => self.floats.retain(|w| w != wid),
             Placement::Stashed => {}
@@ -119,6 +110,7 @@ impl WorkspaceState {
     /// Try recent focus first, then floats in the caller's stack order, then tree order.
     fn preferred_window<'a>(
         &'a self,
+        layout: &Layout,
         floats: impl Iterator<Item = &'a WindowId>,
         matches: impl Fn(&WindowId) -> bool,
     ) -> Option<WindowId> {
@@ -128,23 +120,24 @@ impl WorkspaceState {
             .chain(floats)
             .find(|wid| matches(wid))
             .cloned()
-            .or_else(|| self.tree.leaves().into_iter().map(|(_, w)| w).find(matches))
+            .or_else(|| {
+                layout
+                    .leaves(self.tree)
+                    .map(|(_, w)| w.to_owned())
+                    .find(matches)
+            })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tree.is_empty() && self.floats.is_empty()
+        self.tree.is_none() && self.floats.is_empty()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputState {
-    #[serde(skip)]
     pub id: OutputId,
     pub name: String,
-    #[serde(skip)]
     pub full_rect: Rect,
-    #[serde(skip)]
     pub usable_rect: Rect,
     pub visible_workspace: u32,
 }
@@ -172,7 +165,7 @@ pub struct DesiredWindowPresentation {
     pub inform_fullscreen: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DesiredFramePlan {
     /// Bottom-to-top visible stacking order and presentation for every live window.
     pub windows: Vec<DesiredWindowPresentation>,
@@ -198,14 +191,8 @@ pub struct DesktopState {
     pub hover: HoverState,
     pub pending_warp: Option<WarpGoal>,
     pub revision: u64,
-    next_node_id: u64,
+    pub layout: Layout,
     workspace_mru: Vec<u32>,
-}
-
-fn next_node(counter: &mut u64) -> NodeId {
-    let id = NodeId(*counter);
-    *counter += 1;
-    id
 }
 
 impl DesktopState {
@@ -228,13 +215,9 @@ impl DesktopState {
             hover: HoverState::default(),
             pending_warp: None,
             revision: 0,
-            next_node_id: 1,
+            layout: Layout::default(),
             workspace_mru: Vec::new(),
         }
-    }
-
-    pub(crate) fn alloc_node_id(&mut self) -> NodeId {
-        next_node(&mut self.next_node_id)
     }
 
     pub fn focused_workspace_num(&self) -> Option<u32> {

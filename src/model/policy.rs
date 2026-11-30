@@ -4,8 +4,8 @@ use crate::command::{Axis, Command, Point, Rect, ToggleMode};
 use crate::model::tree::{NodeId, WindowId};
 use crate::model::workspaces::centered_float_rect;
 use crate::model::{
-    DesiredFramePlan, DesiredWindowPresentation, DesktopState, OutputId, Placement, WarpGoal,
-    WindowRecord, WorkspaceState,
+    DesiredFramePlan, DesiredWindowPresentation, DesktopState, Placement, WarpGoal, WindowRecord,
+    WorkspaceState,
 };
 
 impl DesktopState {
@@ -143,7 +143,7 @@ impl DesktopState {
         self.stash.retain(|w| w != id);
 
         if let Some(ws) = rec.workspace().and_then(|n| self.workspaces.get_mut(&n)) {
-            ws.remove_member(id, &rec.placement);
+            ws.remove_member(&mut self.layout, id, &rec.placement);
         }
         if self.focused_window.as_deref() == Some(id) {
             self.focused_window = None;
@@ -156,6 +156,14 @@ impl DesktopState {
         self.prune_empty_workspaces();
     }
 
+    pub(crate) fn command_window(&self, window: &Option<String>) -> Result<String, String> {
+        window
+            .as_ref()
+            .or(self.focused_window.as_ref())
+            .cloned()
+            .ok_or_else(|| "no target window".into())
+    }
+
     pub fn apply_command(
         &mut self,
         cmd: &Command,
@@ -166,109 +174,54 @@ impl DesktopState {
             return Err("session is locked".into());
         }
 
-        let want_warp = matches!(cmd, Command::CursorWarp { .. })
+        let explicit_warp = matches!(cmd, Command::CursorWarp { .. });
+        let want_warp = explicit_warp
             || warp_override.unwrap_or_else(|| {
                 from_keyboard && self.config.raw.keyboard.warp && cmd.default_keyboard_warp()
             });
 
-        let mut swap_target_output: Option<OutputId> = None;
-        let mut changed = match cmd {
-            Command::Focus { direction } => self.focus_direction(*direction),
-            Command::FocusWindow { window } => self.focus_window_by_id(window)?,
-            Command::FocusLayer { layer } => self.focus_layer(*layer),
-            Command::Move { direction } => self.move_direction(*direction)?,
-            Command::Split { axis } => self.split_op(*axis),
-            Command::SplitNext { axis } => {
-                self.next_split_axis = Some(*axis);
-                true
-            }
-            Command::Floating { mode, window } | Command::Fullscreen { mode, window } => {
-                let id = window
-                    .as_ref()
-                    .or(self.focused_window.as_ref())
-                    .ok_or("no target window")?
-                    .clone();
-                if matches!(cmd, Command::Floating { .. }) {
-                    self.set_window_floating(&id, *mode)?
-                } else {
-                    self.set_window_fullscreen(&id, *mode)?
-                }
-            }
-            Command::Workspace { target } => self.switch_workspace(*target)?,
-            Command::MoveToWorkspace { target, follow } => {
-                self.move_focused_to_workspace(*target, *follow)?
-            }
-            Command::WorkspaceMoveToOutput { output, direction } => {
-                self.move_workspace_to_output(output.as_deref(), *direction)?
-            }
-            Command::OutputFocus { direction } => self.focus_output_direction(*direction)?,
-            Command::OutputsSwapWorkspaces { outputs } => {
-                let (c, dst) = self.swap_outputs_workspaces(outputs.as_ref())?;
-                swap_target_output = dst;
-                c
-            }
-            Command::Floats { mode } => self.floats_op(*mode),
-            Command::CursorWarp { .. } => true,
-            Command::WindowGeometry { window, rect } => self.set_window_geometry(window, *rect)?,
-            Command::TreeSet { workspace, root } => self.set_workspace_tree(*workspace, root)?,
-            Command::BindingsPassthrough { mode } => {
-                let next = mode.resolve(self.passthrough);
-                std::mem::replace(&mut self.passthrough, next) != next
-            }
-            // The River session handles compositor, process, and IPC-only commands.
-            _ => false,
-        };
-
-        if matches!(
-            cmd,
-            Command::Focus { .. }
-                | Command::FocusWindow { .. }
-                | Command::FocusLayer { .. }
-                | Command::Move { .. }
-        ) && let Some(wid) = self.focused_window.clone()
+        let mut changed = explicit_warp || cmd.apply_to(self)?;
+        if cmd.raises_focused()
+            && let Some(wid) = self.focused_window.clone()
         {
             changed |= self.raise_floating_window(&wid);
         }
 
         if changed && want_warp {
+            let output = self
+                .focused_output
+                .filter(|_| matches!(cmd, Command::OutputsSwapWorkspaces { .. }));
             self.pending_warp =
-                Some(swap_target_output.map_or(WarpGoal::FocusedWindow, WarpGoal::OutputCenter));
+                Some(output.map_or(WarpGoal::FocusedWindow, WarpGoal::OutputCenter));
         }
 
         Ok(changed)
     }
 
     pub fn observe_pointer_position(&mut self, pos: Point, entered: Option<&str>) {
-        let displaced = self.hover.last_pointer_pos.is_some_and(|p| p != pos);
-        if displaced && self.hover.expected_warp_pos != Some(pos) {
+        let moved = self
+            .hover
+            .last_pointer_pos
+            .replace(pos)
+            .is_some_and(|p| p != pos);
+        let warped = self.hover.expected_warp_pos == Some(pos);
+        if warped {
+            self.hover.expected_warp_pos = None;
+        } else if moved {
             self.pending_warp = None;
         }
-
-        let warp_consumed = self.hover.expected_warp_pos == Some(pos);
-        if warp_consumed {
-            self.hover.expected_warp_pos = None;
-        }
-        let entered_changed = entered != self.hover.entered_window.as_deref();
-        if let Some(w) = entered {
-            self.hover.entered_window = Some(w.to_owned());
-        }
-        self.hover.last_pointer_pos = Some(pos);
-
-        if warp_consumed
-            || !displaced
-            || !entered_changed
-            || !self.config.raw.mouse.focus_follows_mouse
-            || self.locked
-            || self.grab_active
-            || self.exclusive_layer_focus
-        {
-            return;
-        }
-
         if let Some(wid) = entered
-            && self.is_window_eligible_for_focus(wid)
+            && self.hover.entered_window.as_deref() != Some(wid)
         {
-            self.focus_window_direct(wid);
+            self.hover.entered_window = Some(wid.to_owned());
+            if moved
+                && !warped
+                && self.can_warp()
+                && self.config.raw.mouse.focus_follows_mouse
+                && self.is_window_eligible_for_focus(wid)
+            {
+                self.focus_window_direct(wid);
+            }
         }
     }
 
@@ -288,9 +241,13 @@ impl DesktopState {
         false
     }
 
+    fn can_warp(&self) -> bool {
+        !self.locked && !self.grab_active && !self.exclusive_layer_focus
+    }
+
     /// Schedule a delayed warp to the currently focused window when eligible.
     pub fn schedule_focused_window_warp(&mut self) {
-        if !self.locked && !self.grab_active && !self.exclusive_layer_focus {
+        if self.can_warp() {
             self.pending_warp = Some(WarpGoal::FocusedWindow);
         }
     }
@@ -307,11 +264,10 @@ impl DesktopState {
     }
 
     pub fn take_ready_warp_target(&mut self) -> Option<Point> {
-        if self.locked || self.grab_active || self.exclusive_layer_focus {
-            self.pending_warp = None;
+        let goal = self.pending_warp.take()?;
+        if !self.can_warp() {
             return None;
         }
-        let goal = self.pending_warp.take()?;
         let pt = match (goal, self.focused_window.as_ref()) {
             (WarpGoal::FocusedWindow, Some(w)) => {
                 let frame = self
@@ -379,12 +335,14 @@ impl DesktopState {
                     focused_window = windows.last().map(|p| p.window.clone());
                 }
             } else {
-                windows.extend(ws.tree.leaf_rects(out.usable_rect).map(|(_, w, rect)| {
-                    let mut tile = DesiredWindowPresentation::shown(w.to_owned(), rect);
-                    tile.visible = !rect.is_empty();
-                    tile.tiled_edges = tile.visible;
-                    tile
-                }));
+                windows.extend(self.layout.leaf_rects(ws.tree, out.usable_rect).map(
+                    |(_, w, rect)| {
+                        let mut tile = DesiredWindowPresentation::shown(w.to_owned(), rect);
+                        tile.visible = !rect.is_empty();
+                        tile.tiled_edges = tile.visible;
+                        tile
+                    },
+                ));
                 windows
                     .extend(floats.map(|(w, r)| DesiredWindowPresentation::shown(w.to_owned(), r)));
             }
@@ -418,7 +376,7 @@ impl DesktopState {
         if !self.windows.values().any(|w| w.desired_fullscreen) {
             return None;
         }
-        ws.preferred_window(ws.floats.iter(), |wid| {
+        ws.preferred_window(&self.layout, ws.floats.iter(), |wid| {
             self.windows
                 .get(wid)
                 .is_some_and(|rec| rec.desired_fullscreen && rec.workspace() == Some(ws_num))
@@ -479,41 +437,18 @@ impl DesktopState {
             .iter()
             .chain(ws.focus_history.iter().rev())
             .find_map(|w| self.windows.get(w)?.tiled_node_on(ws_num))
-            .or_else(|| ws.tree.first_leaf());
-        let parent_axis = target.and_then(|node| ws.tree.parent_axis(node));
+            .or_else(|| self.layout.first_leaf(ws.tree));
+        let parent_axis = target.and_then(|node| self.layout.parent_axis(node));
         let axis = forced_axis.or(parent_axis).unwrap_or(Axis::Horizontal);
-        let id = self.alloc_node_id();
-        self.insert_tile(
-            ws_num,
-            (id, wid),
+        let id = self.layout.leaf(wid);
+        self.layout.insert(
+            &mut self.workspaces.get_mut(&ws_num).unwrap().tree,
+            id,
             target.map(|n| (n, axis)),
             true,
             forced_axis.is_some(),
-        )
-        .expect("new tiled window has a valid target")
-    }
-
-    pub(crate) fn insert_tile(
-        &mut self,
-        ws_num: u32,
-        leaf: (NodeId, WindowId),
-        anchor: Option<(NodeId, Axis)>,
-        after: bool,
-        force_new: bool,
-    ) -> Result<NodeId, String> {
-        let tree = &mut self
-            .workspaces
-            .get_mut(&ws_num)
-            .ok_or("workspace missing")?
-            .tree;
-        match anchor {
-            Some((target, axis)) => {
-                tree.insert_leaf_beside(target, axis, after, force_new, leaf, &mut || {
-                    super::next_node(&mut self.next_node_id)
-                })
-            }
-            None => Ok(tree.insert_root_leaf(leaf.0, leaf.1)),
-        }
+        );
+        id
     }
 
     pub(crate) fn exit_unrelated_fullscreen_if_needed(&mut self, ws_num: u32, wid: &str) {

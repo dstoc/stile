@@ -7,12 +7,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::command::{Axis, TreeNodeSpec};
+use crate::command::{Axis, Rect, TreeNodeSpec};
 use crate::model::floating::restored_float_rect;
-use crate::model::tree::{Node, NodeId, NodeKind, SplitTree, WindowId};
-use crate::model::{
-    DesktopState, OutputId, OutputState, Placement, WindowRecord, WorkspaceState, next_node,
-};
+use crate::model::tree::WindowId;
+use crate::model::{DesktopState, OutputId, Placement, TilingAnchor, WorkspaceState};
 
 pub const CHECKPOINT_VERSION: u32 = 1;
 
@@ -21,15 +19,31 @@ pub const CHECKPOINT_VERSION: u32 = 1;
 pub struct DesktopCheckpoint<'a> {
     pub version: u32,
     pub revision: u64,
-    pub outputs: Vec<Cow<'a, OutputState>>,
+    pub outputs: Vec<OutputCheckpoint<'a>>,
     pub workspaces: Vec<WorkspaceCheckpoint>,
-    pub windows: Vec<Cow<'a, WindowRecord>>,
+    pub windows: Vec<WindowCheckpoint<'a>>,
     pub stash: Vec<WindowId>,
     pub focused_output: Option<String>,
     pub focused_window: Option<WindowId>,
     pub next_split_axis: Option<Axis>,
     pub passthrough: bool,
     pub workspace_mru: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputCheckpoint<'a> {
+    pub name: Cow<'a, str>,
+    pub visible_workspace: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowCheckpoint<'a> {
+    pub id: Cow<'a, str>,
+    pub float_rect: Option<Rect>,
+    pub tiling_anchor: Option<Cow<'a, TilingAnchor>>,
+    pub desired_fullscreen: bool,
 }
 
 pub type WorkspaceCheckpoint = WorkspaceState<String, Option<TreeNodeSpec>>;
@@ -86,7 +100,7 @@ impl DesktopState {
                 assigned_output: output_name(ws.assigned_output),
                 evacuated_from: ws.evacuated_from.clone(),
                 was_visible_when_parked: ws.was_visible_when_parked,
-                tree: ws.tree.to_spec(),
+                tree: self.layout.to_spec(ws.tree),
                 floats: ws.floats.clone(),
                 focus_history: ws.focus_history.clone(),
             })
@@ -94,9 +108,25 @@ impl DesktopState {
         DesktopCheckpoint {
             version: CHECKPOINT_VERSION,
             revision: self.revision,
-            outputs: self.outputs.values().map(Cow::Borrowed).collect(),
+            outputs: self
+                .outputs
+                .values()
+                .map(|o| OutputCheckpoint {
+                    name: Cow::Borrowed(&o.name),
+                    visible_workspace: o.visible_workspace,
+                })
+                .collect(),
             workspaces,
-            windows: self.windows.values().map(Cow::Borrowed).collect(),
+            windows: self
+                .windows
+                .values()
+                .map(|w| WindowCheckpoint {
+                    id: Cow::Borrowed(&w.id),
+                    float_rect: w.float_rect,
+                    tiling_anchor: w.tiling_anchor.as_ref().map(Cow::Borrowed),
+                    desired_fullscreen: w.desired_fullscreen,
+                })
+                .collect(),
             stash: self.stash.clone(),
             focused_output: output_name(self.focused_output),
             focused_window: self.focused_window.clone(),
@@ -129,6 +159,9 @@ impl DesktopState {
         };
         let saved_focus = cp.focused_output.as_ref().and_then(lookup).or(fallback_oid);
 
+        for root in self.workspaces.values().filter_map(|ws| ws.tree) {
+            root.remove_subtree(&mut self.layout.0);
+        }
         self.workspaces.clear();
         self.stash.clear();
         self.next_split_axis = cp.next_split_axis;
@@ -168,8 +201,13 @@ impl DesktopState {
                 kept
             };
             let root = ws.tree.take().and_then(|spec| {
-                restore_node(spec, &mut self.next_node_id, &mut |id, node| {
-                    claim(id, Placement::Tiled(workspace, node))
+                self.layout.build(spec, &mut |layout, wid| {
+                    let id = layout.leaf(wid.clone());
+                    if claim(&wid, Placement::Tiled(workspace, id)) {
+                        return Some(id);
+                    }
+                    id.remove(&mut layout.0);
+                    None
                 })
             });
             ws.floats
@@ -178,7 +216,7 @@ impl DesktopState {
             self.workspaces.insert(
                 workspace,
                 WorkspaceState {
-                    tree: SplitTree { root },
+                    tree: root,
                     assigned_output: owner.or(fallback_oid),
                     number: workspace,
                     evacuated_from: ws.evacuated_from,
@@ -196,14 +234,14 @@ impl DesktopState {
             .collect();
 
         // Assign a distinct visible_workspace to every live output in deterministic name order.
-        let cp_vis: BTreeMap<String, u32> = cp
+        let cp_vis: BTreeMap<_, _> = cp
             .outputs
             .into_iter()
-            .map(|o| (o.name.clone(), o.visible_workspace))
+            .map(|o| (o.name, o.visible_workspace))
             .collect();
         let mut used_visible = BTreeSet::new();
         for (name, oid) in outputs {
-            let preferred = cp_vis.get(&name).copied().filter(|&n| n >= 1);
+            let preferred = cp_vis.get(name.as_str()).copied().filter(|&n| n >= 1);
             let chosen = preferred
                 .filter(|n| !used_visible.contains(n))
                 .or_else(|| {
@@ -216,9 +254,9 @@ impl DesktopState {
         }
 
         for wc in cp.windows {
-            if let Some(rec) = self.windows.get_mut(&wc.id) {
+            if let Some(rec) = self.windows.get_mut(wc.id.as_ref()) {
                 rec.float_rect = wc.float_rect;
-                rec.tiling_anchor = wc.tiling_anchor.clone();
+                rec.tiling_anchor = wc.tiling_anchor.map(Cow::into_owned);
                 rec.desired_fullscreen = wc.desired_fullscreen && !rec.is_stashed();
             }
         }
@@ -259,44 +297,4 @@ impl DesktopState {
         self.pending_warp = None;
         Ok(())
     }
-}
-
-/// Recover only surviving leaves, collapsing splits and inheriting their saved weights.
-fn restore_node(
-    spec: TreeNodeSpec,
-    counter: &mut u64,
-    claim: &mut impl FnMut(&str, NodeId) -> bool,
-) -> Option<Node> {
-    let weight = spec
-        .weight()
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .unwrap_or(1.0);
-    let kind = match spec {
-        TreeNodeSpec::Leaf { window, .. } => {
-            if !claim(&window, NodeId(*counter)) {
-                return None;
-            }
-            NodeKind::Leaf(window)
-        }
-        TreeNodeSpec::Split { axis, children, .. } => {
-            let mut live: Vec<_> = children
-                .into_iter()
-                .filter_map(|c| restore_node(c, counter, claim))
-                .collect();
-            match live.len() {
-                0 => return None,
-                1 => {
-                    let mut child = live.pop().unwrap();
-                    child.weight = weight;
-                    return Some(child);
-                }
-                _ => NodeKind::Split(axis, live),
-            }
-        }
-    };
-    Some(Node {
-        id: next_node(counter),
-        kind,
-        weight,
-    })
 }

@@ -13,6 +13,14 @@ pub struct RuntimeCapabilities {
     pub session_mode: crate::cli::SessionMode,
 }
 
+// Project named public fields directly, then add computed fields or wire aliases.
+macro_rules! view {
+    ($record:expr; $($field:ident),*; $($extra:tt)*) => {{
+        let record = &$record;
+        json!({ $((stringify!($field)): record.$field,)* $($extra)* })
+    }};
+}
+
 pub fn query_state_json(
     state: &DesktopState,
     what: QueryKind,
@@ -22,21 +30,15 @@ pub fn query_state_json(
     let output_name = |id| state.outputs.get(&id).map(|o| &o.name);
     let focused_output = state.focused_output.and_then(output_name);
     match what {
-        QueryKind::State => json!({
+        QueryKind::State => view!(state; revision, locked, passthrough, exclusive_layer_focus,
+            active_modifiers, focused_window, next_split_axis;
             "instance": state.instance_id,
-            "revision": state.revision,
-            "locked": state.locked,
-            "passthrough": state.passthrough,
-            "exclusive_layer_focus": state.exclusive_layer_focus,
-            "active_modifiers": state.active_modifiers,
             "mod_mask": state.config.mod_mask,
             "focused_output": focused_output,
             "focused_workspace": state.focused_workspace_num(),
-            "focused_window": state.focused_window,
-            "next_split_axis": state.next_split_axis,
             "window_count": state.windows.len(),
-            "stash_count": state.stash.len(),
-        }),
+            "stash_count": state.stash.len()
+        ),
         QueryKind::Windows | QueryKind::Focused => {
             let mut frames = state.compute_frame_plan().windows;
             if what == QueryKind::Focused {
@@ -62,7 +64,7 @@ pub fn query_state_json(
                     json!({
                         "workspace": ws.number,
                         "output": name,
-                        "root": ws.tree.to_spec(),
+                        "root": state.layout.to_spec(ws.tree),
                         "floats": ws.floats,
                     })
                 } else {
@@ -70,7 +72,7 @@ pub fn query_state_json(
                         "number": ws.number,
                         "output": name,
                         "visible": output.is_some_and(|o| o.visible_workspace == ws.number),
-                        "tiled_count": ws.tree.leaves().len(),
+                        "tiled_count": state.layout.leaves(ws.tree).count(),
                         "float_count": ws.floats.len(),
                         "focus_history": ws.focus_history,
                     })
@@ -121,16 +123,8 @@ pub fn query_state_json(
             }
             json!({ "visible": visible, "stashed": state.stash })
         }
-        QueryKind::Config => json!({
-            "version": state.config.raw.version,
-            "mod": state.config.raw.mod_key,
-            "keyboard": state.config.raw.keyboard,
-            "mouse": state.config.raw.mouse,
-            "cursor": state.config.raw.cursor,
-            "touchpad": state.config.raw.touchpad,
-            "window_rules": state.config.raw.window_rules,
-            "outputs": state.config.raw.outputs,
-        }),
+        QueryKind::Config => view!(state.config.raw; version, keyboard, mouse, cursor, touchpad,
+            window_rules, outputs; "mod": state.config.raw.mod_key),
         QueryKind::Capabilities => json!(caps),
     }
 }
@@ -142,19 +136,14 @@ fn window_json(state: &DesktopState, p: &DesiredWindowPresentation) -> Value {
         Placement::Floating(..) => "floating",
         Placement::Stashed => "stashed",
     };
-    json!({
-        "id": w.id,
-        "app_id": w.app_id,
-        "title": w.title,
-        "parent": w.parent,
+    view!(w; id, app_id, title, parent, float_rect;
         "workspace": w.workspace(),
         "placement": placement_kind,
         "focused": state.focused_window.as_ref() == Some(&w.id),
         "visible": p.visible,
         "requested_rect": p.rect,
         "observed_dimensions": w.observed_dimensions.map(|(width, height)| json!({ "width": width, "height": height })),
-        "float_rect": w.float_rect,
         "fullscreen": w.desired_fullscreen,
-        "native_fullscreen": p.native_fullscreen_output.is_some(),
-    })
+        "native_fullscreen": p.native_fullscreen_output.is_some()
+    )
 }

@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
-use std::ops::RangeInclusive;
+mod objects;
+use objects::*;
+use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -9,18 +10,15 @@ use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use serde_json::{Value, json};
-use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::{Connection, Proxy, QueueHandle};
 
 use crate::cli::SessionMode;
 use crate::command::{
     Command, CommandResult, Point, QueryKind, Rect, RequestEnvelope, Revision, SubscribeTopic,
 };
 use crate::config::{
-    KeyChord, PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate,
-    resolve_config_path,
+    KeyChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
 };
 use crate::interaction::{ActiveGrab, GestureKind};
 use crate::ipc::{IpcClient, IpcServer, default_server_socket_path};
@@ -28,40 +26,31 @@ use crate::model::checkpoint::{
     DesktopCheckpoint, checkpoint_path, take_checkpoint, write_checkpoint_atomic,
 };
 use crate::model::query::{RuntimeCapabilities, query_state_json};
-use crate::model::{DesiredWindowPresentation, DesktopState, OutputId};
-use crate::protocol::river_layer_shell_v1::{
-    river_layer_shell_output_v1::RiverLayerShellOutputV1,
-    river_layer_shell_seat_v1::RiverLayerShellSeatV1, river_layer_shell_v1::RiverLayerShellV1,
-};
-use crate::protocol::river_window_management_v1::{
-    river_node_v1::RiverNodeV1,
-    river_output_v1::RiverOutputV1,
-    river_pointer_binding_v1::RiverPointerBindingV1,
-    river_seat_v1::RiverSeatV1,
-    river_window_manager_v1::RiverWindowManagerV1,
-    river_window_v1::{self, RiverWindowV1},
-};
-use crate::protocol::river_xkb_bindings_v1::river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1;
+use crate::model::{DesiredFramePlan, DesktopState, OutputId};
 use crate::session::SessionController;
-use bindings::{BindingSlot, BindingsController, LayerFocus};
+use bindings::BindingsController;
 use input_ctl::InputController;
 use output_ctl::OutputController;
 use preview::DropPreview;
 
-macro_rules! river_dispatch {
-    ($proxy:path, $data:ty, |$state:ident, $p:ident, $ev:ident, $d:ident, $qh:ident| $body:block $(, children: [$($child:tt)*])?) => {
-        impl wayland_client::Dispatch<$proxy, $data> for crate::river::RiverApp {
+// Each registered interface selects its event patterns, optional live record, and child objects.
+macro_rules! protocol_events {
+    ($( $proxy:ident [$data:ty] |$state:pat_param, $p:pat_param, $d:pat_param, $qh:pat_param|
+        $( [let $entry:pat = $lookup:expr] )* { $($arms:tt)* } $(=> children [$($child:tt)*])? )+) => {$(
+        impl wayland_client::Dispatch<$proxy, $data> for $crate::river::RiverApp {
             fn event(
-                $state: &mut Self,
-                $p: &$proxy,
-                $ev: <$proxy as wayland_client::Proxy>::Event,
-                $d: &$data,
-                _: &wayland_client::Connection,
-                $qh: &wayland_client::QueueHandle<Self>,
-            ) $body
-            $(wayland_client::event_created_child!(crate::river::RiverApp, $proxy, [$($child)*]);)?
+                state: &mut Self, proxy: &$proxy, event: <$proxy as wayland_client::Proxy>::Event,
+                data: &$data, _: &wayland_client::Connection, queue: &wayland_client::QueueHandle<Self>,
+            ) {
+                #[allow(dead_code)]
+                type E = <$proxy as wayland_client::Proxy>::Event;
+                let ($state, $p, $d, $qh) = (state, proxy, data, queue);
+                $(let Some($entry) = $lookup else { return };)*
+                match event { $($arms)* #[allow(unreachable_patterns)] _ => {} }
+            }
+            $(wayland_client::event_created_child!($crate::river::RiverApp, $proxy, [$($child)*]);)?
         }
-    };
+    )+};
 }
 
 pub mod bindings;
@@ -83,7 +72,6 @@ pub struct WindowMetadata {
 pub struct WindowProxyEntry {
     pub node: Option<RiverNodeV1>,
     pub id: String,
-    pub closed: bool,
     pub pending: Option<WindowMetadata>,
     pub observed_dimensions: Option<(i32, i32)>,
     pub hidden: bool,
@@ -99,11 +87,9 @@ pub struct OutputProxyEntry {
     pub layer: Option<RiverLayerShellOutputV1>,
     pub usable: Option<Rect>,
     pub wl_output_name: Option<u32>,
-    pub name: Option<String>,
     pub model_id: Option<OutputId>,
     pub pos: Option<(i32, i32)>,
     pub dims: Option<(i32, i32)>,
-    pub removed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -118,22 +104,23 @@ pub struct PointerEvents {
 #[derive(Debug, Default)]
 pub struct SeatProxyEntry {
     pub layer_seat: Option<RiverLayerShellSeatV1>,
-    pub layer_focus: LayerFocus,
+    pub layer_focus: Option<LayerFocus>,
     pub kb_seat: Option<RiverXkbBindingsSeatV1>,
-    pub slots: HashMap<KeyChord, BindingSlot>,
+    pub slots: HashMap<KeyChord, (RiverXkbBindingV1, bool)>,
+    pub held: HashMap<KeyChord, Option<ResolvedKeyBinding>>,
     pub applied_cursor: Option<(String, u32)>,
     pub removed: bool,
     pub pointer_pos: Option<Point>,
     pub entered_window: Option<RiverWindowV1>,
     pub pointer_events: PointerEvents,
-    pub pointer_bindings: Vec<(PointerChord, RiverPointerBindingV1)>,
+    pub buttons: Vec<RiverPointerBindingV1>,
     pub pointer_enabled: bool,
 }
 
 #[derive(Debug)]
 pub enum PendingManageAction {
     Ipc(ReplyTo, Command, Option<bool>),
-    Window(String, river_window_v1::Event),
+    Window(String, WindowEvent),
     KeyRepeat(ResolvedKeyBinding),
 }
 
@@ -152,6 +139,12 @@ impl DesktopState {
     }
 }
 
+#[derive(PartialEq)]
+enum Shutdown {
+    Stop,
+    ExitSession,
+}
+
 pub struct RiverApp {
     pub qh: QueueHandle<Self>,
     pub loop_handle: LoopHandle<'static, Self>,
@@ -159,11 +152,10 @@ pub struct RiverApp {
     pub session: SessionController,
     pub state: DesktopState,
     pub caps: RuntimeCapabilities,
+    extensions: Globals,
     pub ipc: IpcServer,
-    pub wm: RiverWindowManagerV1,
     pub output_ctl: OutputController,
     pub input_ctl: InputController,
-    pub layer_shell: Option<RiverLayerShellV1>,
     pub default_layer_output: Option<RiverOutputV1>,
     pub bindings: BindingsController,
     pub config_gen: u64,
@@ -178,11 +170,11 @@ pub struct RiverApp {
     pub(crate) next_output_id: OutputId,
     pub(crate) next_temp_wid: u64,
     pub fatal_error: Option<String>,
-    pub stopped: bool,
+    shutdown: Option<Shutdown>,
     pub exec_path: Option<PathBuf>,
     pub restart_binary: Option<PathBuf>,
-    pub(crate) pending_checkpoint: Option<DesktopCheckpoint<'static>>,
-    pub(crate) initial_adopted: bool,
+    // None after the initial adoption, Some(None) on a fresh launch.
+    startup: Option<Option<DesktopCheckpoint<'static>>>,
     published: Published,
 }
 
@@ -190,53 +182,23 @@ pub struct RiverApp {
 #[derive(Default)]
 struct Transaction {
     actions: Vec<PendingManageAction>,
+    closed: Vec<RiverWindowV1>,
+    removed_outputs: Vec<RiverOutputV1>,
+    removed_seats: Vec<RiverSeatV1>,
     pointer_press: Option<(RiverSeatV1, GestureKind)>,
     lock_change: Option<bool>,
     responses: Vec<(ReplyTo, CommandResult)>,
     warp_ready: bool,
-    render_order: Vec<(RiverWindowV1, DesiredWindowPresentation)>,
-}
-
-struct Protocols<'a> {
-    globals: &'a GlobalList,
-    qh: &'a QueueHandle<RiverApp>,
-    versions: BTreeMap<&'static str, u32>,
-}
-
-impl Protocols<'_> {
-    fn required<P: Proxy + 'static>(&self, range: RangeInclusive<u32>) -> Result<P, String>
-    where
-        RiverApp: Dispatch<P, ()>,
-    {
-        self.globals
-            .bind(self.qh, range, ())
-            .map_err(|e| format!("missing {}: {e}", P::interface().name))
-    }
-
-    fn optional<P: Proxy + 'static>(&mut self, max: u32) -> Option<P>
-    where
-        RiverApp: Dispatch<P, ()>,
-    {
-        let name = P::interface().name;
-        let version = self.globals.contents().with_list(|list| {
-            list.iter()
-                .rfind(|g| g.interface == name)
-                .map_or(0, |g| g.version)
-        });
-        self.versions.insert(name, version);
-        self.globals.bind(self.qh, 1..=max, ()).ok()
-    }
+    frame: DesiredFramePlan,
 }
 
 impl RiverApp {
     fn load_config(path: &Option<PathBuf>) -> Result<ValidatedConfig, String> {
-        match path {
-            Some(p) => load_and_validate(p),
-            None => match resolve_config_path(None) {
-                Ok(p) if p.exists() => load_and_validate(&p),
-                _ => Ok(ValidatedConfig::default()),
-            },
-        }
+        let default = || resolve_config_path(None).ok().filter(|p| p.exists());
+        path.clone()
+            .or_else(default)
+            .as_deref()
+            .map_or_else(|| Ok(ValidatedConfig::default()), load_and_validate)
     }
 
     pub fn run(config_path: Option<PathBuf>, session_mode: SessionMode) -> Result<(), String> {
@@ -250,35 +212,10 @@ impl RiverApp {
             registry_queue_init::<Self>(&conn).map_err(|e| format!("registry error: {e}"))?;
         let qh = queue.handle();
 
-        let mut protocols = Protocols {
-            globals: &globals,
-            qh: &qh,
-            versions: BTreeMap::new(),
-        };
-        let wm: RiverWindowManagerV1 = protocols.required(4..=6)?;
-        protocols
-            .versions
-            .insert(RiverWindowManagerV1::interface().name, wm.version());
-        let preview = DropPreview::new(&protocols, &wm)?;
-        let mut output_ctl = OutputController {
-            manager: protocols.optional(4),
-            power_manager: protocols.optional(1),
-            defaults_pending: !cfg.raw.outputs.is_empty(),
-            ..Default::default()
-        };
-        let input_ctl = InputController {
-            input_manager: protocols.optional(2),
-            xkb_config: protocols.optional(3),
-            libinput_config: protocols.optional(2),
-            ..Default::default()
-        };
-        let layer_shell = protocols.optional(1);
-        let bindings = BindingsController {
-            global: protocols.optional(3),
-            ..Default::default()
-        };
+        let (extensions, versions) = Globals::bind(&globals, &qh)?;
+        let preview = DropPreview::new(&extensions, &qh);
         let caps = RuntimeCapabilities {
-            versions: protocols.versions,
+            versions,
             xwayland_enabled: std::env::var_os("DISPLAY").is_some(),
             shortcuts_inhibit: false,
             session_mode,
@@ -286,19 +223,14 @@ impl RiverApp {
 
         let socket_path = default_server_socket_path(&wayland_display)?;
         let ipc = IpcServer::bind(socket_path.clone())?;
-        let pending_checkpoint = match take_checkpoint(&checkpoint_path(&socket_path)) {
-            Some(Ok(cp)) => {
-                output_ctl.defaults_pending = false;
-                Some(cp)
-            }
-            Some(Err(e)) => {
-                tracing::warn!("ignoring corrupt restart checkpoint: {e}");
-                None
-            }
-            None => None,
+        let checkpoint = take_checkpoint(&checkpoint_path(&socket_path))
+            .transpose()
+            .inspect_err(|error| tracing::warn!("ignoring corrupt restart checkpoint: {error}"))
+            .unwrap_or(None);
+        let output_ctl = OutputController {
+            defaults_pending: checkpoint.is_none() && !cfg.raw.outputs.is_empty(),
+            ..Default::default()
         };
-        let instance_id = format!("stile-{}", std::process::id());
-        let state = DesktopState::new(instance_id, cfg);
 
         let mut event_loop: EventLoop<'static, Self> =
             EventLoop::try_new().map_err(|e| format!("event loop init error: {e}"))?;
@@ -312,7 +244,7 @@ impl RiverApp {
                     .map_err(|e| format!("failed to install signal handler: {e}"))?,
                 |evt, _, app| match evt.signal() {
                     Signal::SIGCHLD => app.session.reap_children(),
-                    _ => app.stopped = true,
+                    _ => app.shutdown = Some(Shutdown::Stop),
                 },
             )
             .map_err(|e| format!("failed to register signal source: {e}"))?;
@@ -335,15 +267,14 @@ impl RiverApp {
             loop_handle: loop_handle.clone(),
             config_path,
             session,
-            state,
+            state: DesktopState::new(format!("stile-{}", std::process::id()), cfg),
             caps,
             ipc,
-            wm,
             output_ctl,
-            input_ctl,
-            layer_shell,
+            input_ctl: InputController::default(),
+            extensions,
             default_layer_output: None,
-            bindings,
+            bindings: BindingsController::default(),
             config_gen: 1,
             outputs: HashMap::new(),
             seats: HashMap::new(),
@@ -355,11 +286,10 @@ impl RiverApp {
             next_output_id: 1,
             next_temp_wid: 1,
             fatal_error: None,
-            stopped: false,
+            shutdown: None,
             exec_path,
             restart_binary: None,
-            pending_checkpoint,
-            initial_adopted: false,
+            startup: Some(checkpoint),
             published: Published::initial(),
         };
 
@@ -377,18 +307,21 @@ impl RiverApp {
         if let Some(err) = app.fatal_error.take() {
             return Err(err);
         }
-        app.input_ctl
-            .apply_config(&app.state.config, &mut app.seats, &app.qh);
+        app.apply_input_config();
         app.session.import_activation_env(&app.state.config);
 
         WaylandSource::new(conn.clone(), queue)
             .insert(loop_handle)
             .map_err(|e| format!("failed to insert WaylandSource: {e}"))?;
 
-        while !app.stopped {
-            event_loop
-                .dispatch(None, &mut app)
-                .map_err(|e| format!("event loop error: {e}"))?;
+        while app.shutdown != Some(Shutdown::Stop) {
+            if let Err(e) = event_loop.dispatch(None, &mut app) {
+                // An explicit session exit disconnects all clients, including this manager.
+                if app.shutdown.is_some() {
+                    break;
+                }
+                return Err(format!("event loop error: {e}"));
+            }
             let _ = conn.flush();
         }
 
@@ -399,14 +332,13 @@ impl RiverApp {
         }
         if let Some(bin) = app.restart_binary.take() {
             let mut cmd = std::process::Command::new(&bin);
-            cmd.args([
-                "run",
-                "--session",
-                match app.session.mode {
-                    SessionMode::Desktop => "desktop",
-                    SessionMode::Nested => "nested",
-                },
-            ]);
+            use clap::ValueEnum;
+            let mode = app
+                .session
+                .mode
+                .to_possible_value()
+                .expect("a session has a CLI name");
+            cmd.args(["run", "--session", mode.get_name()]);
             if let Some(path) = &app.config_path {
                 cmd.arg("--config").arg(path);
             }
@@ -451,7 +383,7 @@ impl RiverApp {
         self.output_ctl.globals.entry(name).or_insert_with(|| {
             let wl: WlOutput = registry.bind(name, version.min(4), &self.qh, name);
             let power = self
-                .output_ctl
+                .extensions
                 .power_manager
                 .as_ref()
                 .map(|mgr| mgr.get_output_power(&wl, &self.qh, name));
@@ -471,11 +403,10 @@ impl RiverApp {
     }
 
     fn register_ipc_client(&mut self, client: Rc<IpcClient>) {
-        let mut partial = Vec::new();
         if let Err(err) = self.loop_handle.insert_source(
             Generic::new(client, Interest::BOTH, Mode::Edge),
             move |_, peer, app| {
-                let (requests, action) = peer.receive(&mut partial, app.state.ipc_revision());
+                let (requests, action) = peer.receive(app.state.ipc_revision());
                 app.handle_ipc_requests(peer, requests);
                 Ok(action)
             },
@@ -515,11 +446,14 @@ impl RiverApp {
             }
         }
         if need_manage {
-            self.wm.manage_dirty();
+            self.extensions.wm.manage_dirty();
         }
     }
 
-    pub(crate) fn run_cleanup_bindings(&mut self, cleanups: Vec<ResolvedKeyBinding>) {
+    pub(crate) fn run_cleanup_bindings(
+        &mut self,
+        cleanups: impl IntoIterator<Item = ResolvedKeyBinding>,
+    ) {
         for b in cleanups {
             if let Command::Spawn { argv } = &b.command {
                 if let Err(e) = self.session.spawn(argv, &self.state.config) {

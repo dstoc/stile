@@ -37,20 +37,20 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     s.add_window("b".into(), None, None, None);
 
     let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
-    let tree_before = s.workspaces[&1].tree.clone();
+    let tree_before = (s.workspaces[&1].tree, s.layout.clone());
 
     // Drag to center of "b" (around x=1440, y=540 -> dx=1240, dy=40).
     assert!(update_grab(&mut s, &mut grab, 1240, 40));
     // Tree remains unchanged until release.
-    assert_eq!(s.workspaces[&1].tree, tree_before);
+    assert_eq!((s.workspaces[&1].tree, s.layout.clone()), tree_before);
     // A center drop previews the entire target, then exchanges both leaves on release.
     assert_eq!(grab.preview_rect(), Some(Rect::new(960, 0, 960, 1080)));
 
     assert!(finish_grab(&mut s, grab));
     common::check_invariants(&s).unwrap();
-    let layout = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let layout = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
     assert_eq!(layout[0].0, "b");
     assert_eq!(layout[1].0, "a");
 
@@ -59,9 +59,9 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     assert!(update_grab(&mut s, &mut grab2, 1240, 500));
     assert!(finish_grab(&mut s, grab2));
     common::check_invariants(&s).unwrap();
-    let layout2 = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let layout2 = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
     assert_eq!(layout2[0].1.height, 540);
     assert_eq!(layout2[1].1.height, 540);
 }
@@ -108,9 +108,9 @@ fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
     .unwrap();
     s.add_window("c".into(), None, None, None);
 
-    let initial = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let initial = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
     // Pointer near top-left corner of "c" (c is at x=960..1920, y=540..1080):
     // top-left quadrant picks left horiz divider (between a and [b,c]) and top vert divider (between b and c).
     let mut grab = begin_grab(
@@ -122,25 +122,24 @@ fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
     )
     .unwrap();
     assert!(update_grab(&mut s, &mut grab, 200, 100));
-    let mid = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let mid = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
     assert_eq!(mid[0].1.width, initial[0].1.width + 200);
     assert_eq!(mid[1].1.height, initial[1].1.height + 100);
 
     // Reversing back to (0, 0) or cancelling restores initial geometry exactly!
     assert!(update_grab(&mut s, &mut grab, 0, 0));
-    let back = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let back = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
     assert_eq!(back, initial);
 
     assert!(update_grab(&mut s, &mut grab, 150, -50));
     cancel_grab(&mut s, grab);
     assert_eq!(
-        s.workspaces[&1]
-            .tree
-            .compute_layout(Rect::new(0, 0, 1920, 1080)),
+        s.layout
+            .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080)),
         initial
     );
     common::check_invariants(&s).unwrap();

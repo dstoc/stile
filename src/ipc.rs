@@ -55,6 +55,7 @@ fn socket_path(runtime: &str, wayland_display: &str) -> Result<PathBuf, String> 
 #[derive(Debug)]
 pub struct IpcClient {
     stream: UnixStream,
+    input: RefCell<Vec<u8>>,
     outbox: RefCell<VecDeque<(Rc<[u8]>, usize)>>,
 }
 
@@ -73,6 +74,7 @@ impl IpcClient {
                 stream.set_nonblocking(true).ok()?;
                 Some(Rc::new(Self {
                     stream,
+                    input: RefCell::default(),
                     outbox: RefCell::default(),
                 }))
             })
@@ -110,46 +112,41 @@ impl IpcClient {
         }
     }
 
-    pub fn receive(
-        &self,
-        partial: &mut Vec<u8>,
-        at: Revision<'_>,
-    ) -> (Vec<RequestEnvelope>, PostAction) {
+    pub fn receive(&self, at: Revision<'_>) -> (Vec<RequestEnvelope>, PostAction) {
         self.flush();
-        let remaining = MAX_RECORD_BYTES - partial.len();
-        let mut input = BufReader::new((&self.stream).take(remaining as u64));
+        let invalid =
+            |message: &str| self.send_json(&at.reply(0, Err(("invalid_request", message.into()))));
+        let mut input = self.input.borrow_mut();
+        let previous = input.len();
+        let budget = (MAX_RECORD_BYTES - previous) as u64;
+        let mut wire = (&self.stream).take(budget);
+        let mut action = match wire.read_to_end(&mut input) {
+            Ok(n) if n as u64 == budget => PostAction::Reregister,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => PostAction::Continue,
+            _ => PostAction::Remove,
+        };
         let mut requests = Vec::new();
-        let reject =
-            |id, code, message: &str| self.send_json(&at.reply(id, Err((code, message.into()))));
-        let action = loop {
-            match input.read_until(b'\n', partial) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break PostAction::Continue,
-                Err(_) => break PostAction::Remove,
-                Ok(_) if !partial.ends_with(b"\n") => {
-                    if partial.len() == MAX_RECORD_BYTES {
-                        reject(0, "invalid_request", "IPC request exceeds 256 KiB limit");
-                    } else if input.get_ref().limit() == 0 {
-                        // Re-arm when there could already be more records on this socket.
-                        break PostAction::Reregister;
-                    }
-                    break PostAction::Remove;
-                }
-                Ok(_) => {}
-            }
-            partial.pop();
-            let bytes = partial.strip_suffix(b"\r").unwrap_or(partial);
-            let Ok(line) = std::str::from_utf8(bytes) else {
-                reject(0, "invalid_request", "IPC request is not valid UTF-8");
-                break PostAction::Remove;
+        let mut start = 0;
+        // Only the newly received bytes can contain record terminators.
+        for end in (previous..input.len()).filter(|i| input[*i] == b'\n') {
+            let record = &input[start..end];
+            start = end + 1;
+            let Ok(line) = std::str::from_utf8(record.strip_suffix(b"\r").unwrap_or(record)) else {
+                invalid("IPC request is not valid UTF-8");
+                return (requests, PostAction::Remove);
             };
             if !line.is_empty() {
                 match parse_request_line(line) {
-                    Ok(request) => requests.push(request),
-                    Err((id, code, msg)) => reject(id, code, &msg),
+                    Ok(req) => requests.push(req),
+                    Err((id, code, msg)) => self.send_json(&at.reply(id, Err((code, msg)))),
                 }
             }
-            partial.clear();
-        };
+        }
+        input.drain(..start);
+        if input.len() == MAX_RECORD_BYTES {
+            invalid("IPC request exceeds 256 KiB limit");
+            action = PostAction::Remove;
+        }
         (requests, action)
     }
 }

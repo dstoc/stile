@@ -1,15 +1,8 @@
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_surface::WlSurface;
+use super::objects::*;
 
-use super::Protocols;
+use super::RiverApp;
 use crate::command::Rect;
-use crate::protocol::river_window_management_v1::river_node_v1::RiverNodeV1;
-use crate::protocol::river_window_management_v1::river_shell_surface_v1::RiverShellSurfaceV1;
-use crate::protocol::river_window_management_v1::river_window_manager_v1::RiverWindowManagerV1;
-use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
-use crate::protocol::viewporter::wp_viewport::WpViewport;
-use crate::protocol::viewporter::wp_viewporter::WpViewporter;
+use wayland_client::QueueHandle;
 
 pub struct DropPreview {
     surface: WlSurface,
@@ -21,37 +14,37 @@ pub struct DropPreview {
 }
 
 impl DropPreview {
-    pub(super) fn new(
-        protocols: &Protocols<'_>,
-        wm: &RiverWindowManagerV1,
-    ) -> Result<Self, String> {
-        let qh = protocols.qh;
-        let compositor: WlCompositor = protocols.required(4..=6)?;
-        let spbm: WpSinglePixelBufferManagerV1 = protocols.required(1..=1)?;
-        let viewporter: WpViewporter = protocols.required(1..=1)?;
+    pub(super) fn new(globals: &Globals, qh: &QueueHandle<RiverApp>) -> Self {
+        let compositor = &globals.compositor;
         let surface = compositor.create_surface(qh, ());
         let empty = compositor.create_region(qh, ());
         surface.set_input_region(Some(&empty));
         empty.destroy();
 
-        let buffer =
-            spbm.create_u32_rgba_buffer(0x3333_3333, 0x8888_8888, 0xFFFF_FFFF, 0x5555_5555, qh, ());
-        let viewport = viewporter.get_viewport(&surface, qh, ());
-        let shell_surface = wm.get_shell_surface(&surface, qh, ());
+        let buffer = globals.single_pixel.create_u32_rgba_buffer(
+            0x3333_3333,
+            0x8888_8888,
+            0xFFFF_FFFF,
+            0x5555_5555,
+            qh,
+            (),
+        );
+        let viewport = globals.viewporter.get_viewport(&surface, qh, ());
+        let shell_surface = globals.wm.get_shell_surface(&surface, qh, ());
         let node = shell_surface.get_node(qh, ());
 
-        Ok(Self {
+        Self {
             surface,
             buffer,
             viewport,
             shell_surface,
             node,
             last_rect: None,
-        })
+        }
     }
 
     pub fn sync_in_render(&mut self, rect: Option<Rect>) {
-        let rect = rect.filter(|r| r.width > 0 && r.height > 0);
+        let rect = rect.filter(|r| !r.is_empty());
         if rect.is_some() {
             self.node.place_top();
         }

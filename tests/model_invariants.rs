@@ -169,12 +169,13 @@ fn checkpoint_roundtrip_preserves_full_desktop_state() {
     )
     .unwrap();
     s.revision = 42;
-    let layout_before = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080));
+    let layout_before = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
 
     let raw_json = serde_json::to_string(&s.to_checkpoint()).unwrap();
     let cp: stile::model::checkpoint::DesktopCheckpoint = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(cp, s.to_checkpoint());
 
     let mut s2 = DesktopState::new("restarted", s.config.clone());
     s2.add_output(
@@ -209,9 +210,8 @@ fn checkpoint_roundtrip_preserves_full_desktop_state() {
     assert!(s2.windows["t4"].desired_fullscreen);
     assert_eq!(s2.windows["t4"].workspace(), s.windows["t4"].workspace());
     assert_eq!(
-        s2.workspaces[&1]
-            .tree
-            .compute_layout(Rect::new(0, 0, 1920, 1080)),
+        s2.layout
+            .compute_layout(s2.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080)),
         layout_before
     );
 }
@@ -635,11 +635,10 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
             }
             8 | 16 => {
                 if let Some(ws_num) = s.focused_workspace_num() {
-                    let mut leaves: Vec<String> = s.workspaces[&ws_num]
-                        .tree
-                        .leaves()
-                        .into_iter()
-                        .map(|(_, w)| w)
+                    let mut leaves: Vec<String> = s
+                        .layout
+                        .leaves(s.workspaces[&ws_num].tree)
+                        .map(|(_, w)| w.to_owned())
                         .collect();
                     if !leaves.is_empty() {
                         for i in (1..leaves.len()).rev() {

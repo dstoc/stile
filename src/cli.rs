@@ -7,12 +7,7 @@ use crate::command::{
     Axis, Command, Direction, LayerTarget, PowerMode, SplitOp, ToggleMode, WarpTarget,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SessionMode {
-    Desktop,
-    Nested,
-}
+crate::command::keywords! { pub SessionMode default Desktop: Desktop, Nested; }
 
 #[derive(Debug, Parser)]
 #[command(name = "stile", about = "Stile Wayland window manager and CLI")]
@@ -39,31 +34,42 @@ impl Cli {
     }
 }
 
-// Each entry is a Clap subcommand followed by its IPC operation. Run and config
-// stay local to the process and therefore have no operation.
+// Long options and defaulted enum arguments use the same declarations as wire commands.
+// Nested groups delegate to their leaf operation. Local commands omit the IPC conversion.
 macro_rules! cli_commands {
-    ($($name:ident {
+    ($name:ident {
         $($(#[$doc:meta])* $variant:ident $(($arg:ident: $ty:ty))?
-          $({ $($(#[$attr:meta])* $field:ident: $field_ty:ty),* $(,)? })?
+          $(: $nested:ident $group:ident $children:tt)?
+          $({ $($(--$option:ident)? $($field:ident)?: $field_ty:ty $(= $default:ident)?),* $(,)? })?
           $(=> $op:expr)?),* $(,)?
-    })+) => { $(
+    }) => {
         #[derive(Debug, Subcommand)]
         pub enum $name {
-            $($(#[$doc])* $variant $(($ty))? $({ $($(#[$attr])* $field: $field_ty),* })?),*
+            $(
+                $(#[$doc])* $(#[command($nested)])?
+                $variant $(($ty))? $(($group))? $({ $(
+                    $(#[arg(value_enum, default_value_t = <$field_ty>::$default())])?
+                    $(#[arg(long)] $option)? $($field)?: $field_ty
+                ),* })?
+            ),*
         }
         impl $name {
             fn command(self) -> Result<Command, String> {
-                Ok(match self {
-                    $(cli_commands!(@pattern $variant $(($arg))? $({$($field),*})? [ $($op)? ])
-                        => cli_commands!(@command $($op)?)),*
-                })
+                match self {
+                    $(cli_commands!(@pattern $variant $(($arg))? $([$nested])?
+                        $({$($($option)? $($field)?),*})? [ $($op)? ])
+                        => cli_commands!(@command $([$nested])? $($op)?)),*
+                }
             }
         }
-    )+ };
+        $($(cli_commands! { $group $children })?)*
+    };
+    (@pattern $variant:ident [$nested:ident] []) => { Self::$variant($nested) };
     (@pattern $variant:ident $args:tt []) => { Self::$variant { .. } };
     (@pattern $variant:ident $args:tt [$op:expr]) => { Self::$variant $args };
-    (@command $op:expr) => { $op };
-    (@command) => { return Err("internal subcommand does not serialize to IPC Command".into()) };
+    (@command [$nested:ident]) => { $nested.command() };
+    (@command $op:expr) => { Ok($op) };
+    (@command) => { Err("internal subcommand does not serialize to IPC Command".into()) };
 }
 
 cli_commands! {
@@ -71,16 +77,10 @@ cli_commands! {
         #[command(flatten)]
         Direct(cmd: Command) => cmd,
         /// Run the Stile window manager client against River.
-        Run {
-            #[arg(long)]
-            config: Option<PathBuf>,
-            #[arg(long, value_enum, default_value_t = SessionMode::Desktop)]
-            session: SessionMode,
-        },
+        Run { --config: Option<PathBuf>, --session: SessionMode = default },
         /// Focus a direction, layer, or explicit window ID.
         Focus {
-            #[arg(long)]
-            window: Option<String>,
+            --window: Option<String>,
             target: Option<String>,
             extra: Option<String>,
         } => match (window, target.as_deref()) {
@@ -105,107 +105,61 @@ cli_commands! {
         Workspace {
             action: String,
             dest: Option<String>,
-            #[arg(long)]
-            direction: Option<Direction>,
+            --direction: Option<Direction>,
         } => if action == "move-to-output" {
             Command::WorkspaceMoveToOutput { output: dest, direction }
         } else {
             Command::Workspace { target: action.parse()? }
         },
         /// Move the focused window to a workspace.
-        MoveToWorkspace {
-            target: String,
-            #[arg(long)]
-            follow: bool,
-        } => Command::MoveToWorkspace { target: target.parse()?, follow },
+        MoveToWorkspace { target: String, --follow: bool }
+            => Command::MoveToWorkspace { target: target.parse()?, follow },
         /// Focus, power, or configure a single output.
-        #[command(subcommand)]
-        Output(sub: OutputSubcommand) => sub.command()?,
-        /// Swap visible workspaces or configure multiple outputs in one batch.
-        #[command(subcommand)]
-        Outputs(sub: OutputsSubcommand) => sub.command()?,
-        /// Warp the cursor to a target.
-        #[command(subcommand)]
-        Cursor(sub: CursorSubcommand) => sub.command()?,
-        /// Window operations (such as floating geometry override).
-        #[command(subcommand)]
-        Window(sub: WindowSubcommand) => sub.command()?,
-        /// Replace a workspace's tiled layout tree atomically from JSON.
-        #[command(subcommand)]
-        Tree(sub: TreeSubcommand) => sub.command()?,
-        /// Execute a raw JSON command object.
-        Request {
-            #[arg(long)]
-            json: String,
-        } => parse_json_arg(&json, "command")?,
-        /// Manage keyboard/mouse binding passthrough mode.
-        #[command(subcommand)]
-        Bindings(sub: BindingsSubcommand) => sub.command()?,
-        /// Offline config validation.
-        #[command(subcommand)]
-        Config(sub: ConfigSubcommand),
-        /// Checkpoint layout state and re-exec Stile in place.
-        Restart {
-            #[arg(long)]
-            binary: Option<PathBuf>,
-        } => Command::Restart { binary: binary.map(absolute_binary).transpose()? },
-    }
-
-    OutputSubcommand {
-        Focus { direction: Direction } => Command::OutputFocus { direction },
-        Power { mode: PowerMode, output: Option<String> } => Command::OutputPower { mode, output },
-        Configure {
-            #[arg(long)]
-            json: String,
-        } => Command::OutputConfigure { output: parse_json_arg(&json, "output")? },
-    }
-    OutputsSubcommand {
-        SwapWorkspaces { outputs: Vec<String> } => Command::OutputsSwapWorkspaces {
-            outputs: if outputs.is_empty() { None } else {
-                Some(outputs.try_into().map_err(|_| "swap-workspaces takes either 0 or 2 output names")?)
-            },
+        Output: subcommand OutputSubcommand {
+            Focus { direction: Direction } => Command::OutputFocus { direction },
+            Power { mode: PowerMode, output: Option<String> }
+                => Command::OutputPower { mode, output },
+            Configure { --json: String }
+                => Command::OutputConfigure { output: parse_json_arg(&json, "output")? },
         },
-        Configure {
-            #[arg(long)]
-            json: String,
-        } => Command::OutputsConfigure { outputs: parse_json_arg(&json, "outputs")? },
+        /// Swap visible workspaces or configure multiple outputs in one batch.
+        Outputs: subcommand OutputsSubcommand {
+            SwapWorkspaces { outputs: Vec<String> } => Command::OutputsSwapWorkspaces {
+                outputs: if outputs.is_empty() { None } else {
+                    Some(outputs.try_into().map_err(|_| "swap-workspaces takes either 0 or 2 output names")?)
+                },
+            },
+            Configure { --json: String }
+                => Command::OutputsConfigure { outputs: parse_json_arg(&json, "outputs")? },
+        },
+        /// Warp the cursor to a target.
+        Cursor: subcommand CursorSubcommand {
+            Warp { target: WarpTarget = default } => Command::CursorWarp { target },
+        },
+        /// Window operations (such as floating geometry override).
+        Window: subcommand WindowSubcommand {
+            Geometry { --window: String, --json: String }
+                => Command::WindowGeometry { window, rect: parse_json_arg(&json, "rect")? },
+        },
+        /// Replace a workspace's tiled layout tree atomically from JSON.
+        Tree: subcommand TreeSubcommand {
+            Set { --workspace: Option<u32>, --json: String }
+                => Command::TreeSet { workspace, root: parse_json_arg(&json, "tree")? },
+        },
+        /// Execute a raw JSON command object.
+        Request { --json: String } => parse_json_arg(&json, "command")?,
+        /// Manage keyboard/mouse binding passthrough mode.
+        Bindings: subcommand BindingsSubcommand {
+            Passthrough { mode: ToggleMode = default } => Command::BindingsPassthrough { mode },
+        },
+        /// Offline config validation.
+        Config: subcommand ConfigSubcommand {
+            Check { --config: Option<PathBuf> },
+        },
+        /// Checkpoint layout state and re-exec Stile in place.
+        Restart { --binary: Option<PathBuf> }
+                => Command::Restart { binary: binary.map(absolute_binary).transpose()? },
     }
-    CursorSubcommand {
-        Warp {
-            #[arg(value_enum, default_value_t)]
-            target: WarpTarget,
-        } => Command::CursorWarp { target },
-    }
-    WindowSubcommand {
-        Geometry {
-            #[arg(long)]
-            window: String,
-            #[arg(long)]
-            json: String,
-        } => Command::WindowGeometry { window, rect: parse_json_arg(&json, "rect")? },
-    }
-    TreeSubcommand {
-        Set {
-            #[arg(long)]
-            workspace: Option<u32>,
-            #[arg(long)]
-            json: String,
-        } => Command::TreeSet { workspace, root: parse_json_arg(&json, "tree")? },
-    }
-    BindingsSubcommand {
-        Passthrough {
-            #[arg(value_enum, default_value_t)]
-            mode: ToggleMode,
-        } => Command::BindingsPassthrough { mode },
-    }
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ConfigSubcommand {
-    Check {
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
 }
 
 fn absolute_binary(path: PathBuf) -> Result<String, String> {

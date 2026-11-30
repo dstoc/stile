@@ -37,9 +37,9 @@ fn leaf_move_to_workspace_and_adjacent_split_swap() {
         )
         .unwrap()
     );
-    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080))
+    let rects: std::collections::BTreeMap<_, _> = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080))
         .into_iter()
         .collect();
     assert!(rects["w2"].x < rects["w1"].x && rects["w3"].x < rects["w1"].x);
@@ -99,7 +99,7 @@ fn tree_set_reorganizes_rebalances_and_roundtrips() {
     s.add_window("c".into(), None, None, None);
 
     // Roundtripping the current spec is an idempotent no-op.
-    let spec = s.workspaces[&1].tree.to_spec().unwrap();
+    let spec = s.layout.to_spec(s.workspaces[&1].tree).unwrap();
     assert!(
         !s.apply_command(
             &Command::TreeSet {
@@ -150,9 +150,9 @@ fn tree_set_reorganizes_rebalances_and_roundtrips() {
     );
     common::check_invariants(&s).unwrap();
 
-    let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
-        .tree
-        .compute_layout(Rect::new(0, 0, 1920, 1080))
+    let rects: std::collections::BTreeMap<_, _> = s
+        .layout
+        .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080))
         .into_iter()
         .collect();
     assert_eq!(rects["c"], Rect::new(0, 0, 480, 360));
@@ -177,7 +177,7 @@ fn tree_set_strict_validation_is_atomic() {
     .unwrap();
     s.add_window("other".into(), None, None, None);
 
-    let before = s.workspaces[&1].tree.clone();
+    let before = (s.workspaces[&1].tree, s.layout.clone());
     let leaf = |w: &str, weight: Option<f64>| TreeNodeSpec::Leaf {
         window: w.into(),
         weight,
@@ -252,10 +252,10 @@ fn tree_set_strict_validation_is_atomic() {
             s.set_workspace_tree(Some(1), &root).is_err(),
             "expected invalid tree {root:?} to be rejected"
         );
-        assert_eq!(s.workspaces[&1].tree, before);
+        assert_eq!((s.workspaces[&1].tree, s.layout.clone()), before);
     }
     assert!(s.set_workspace_tree(Some(99), &leaf("a", None)).is_err());
-    assert_eq!(s.workspaces[&1].tree, before);
+    assert_eq!((s.workspaces[&1].tree, s.layout.clone()), before);
     common::check_invariants(&s).unwrap();
 }
 
@@ -267,7 +267,7 @@ fn same_axis_insertion_distributes_space_and_reverses_on_close() {
     s.add_window("c".into(), None, None, None);
 
     let area = Rect::new(0, 0, 1920, 1080);
-    let rects = s.workspaces[&1].tree.compute_layout(area);
+    let rects = s.layout.compute_layout(s.workspaces[&1].tree, area);
     assert_eq!(rects.len(), 3);
     for (_, r) in &rects {
         assert_eq!(r.width, 640);
@@ -299,9 +299,8 @@ fn same_axis_insertion_distributes_space_and_reverses_on_close() {
     .unwrap();
 
     let by_win = |st: &DesktopState| -> std::collections::BTreeMap<_, _> {
-        st.workspaces[&1]
-            .tree
-            .compute_layout(area)
+        st.layout
+            .compute_layout(st.workspaces[&1].tree, area)
             .into_iter()
             .collect()
     };

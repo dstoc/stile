@@ -24,13 +24,13 @@ fn at(number: u64) -> Revision<'static> {
 
 fn poll_requests(
     server: &IpcServer,
-    clients: &mut Vec<(Rc<IpcClient>, Vec<u8>)>,
+    clients: &mut Vec<Rc<IpcClient>>,
     revision: u64,
 ) -> Vec<(Rc<IpcClient>, stile::command::RequestEnvelope)> {
-    clients.extend(IpcClient::accept(&server.listener).map(|peer| (peer, Vec::new())));
+    clients.extend(IpcClient::accept(&server.listener));
     let mut ready = Vec::new();
-    clients.retain_mut(|(peer, partial)| {
-        let (requests, action) = peer.receive(partial, at(revision));
+    clients.retain_mut(|peer| {
+        let (requests, action) = peer.receive(at(revision));
         ready.extend(requests.into_iter().map(|r| (peer.clone(), r)));
         action != calloop::PostAction::Remove
     });
@@ -160,7 +160,7 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
     assert_eq!(err_resp.error.unwrap().code, "not_found");
 
     // Verify EventEnvelope roundtrip.
-    let ev = EventEnvelope {
+    let ev: EventEnvelope = EventEnvelope {
         version: IPC_PROTOCOL_VERSION,
         instance: "inst".into(),
         revision: 1,
@@ -184,18 +184,17 @@ fn fragmented_records_and_slow_writer_cleanup() {
     let mut server = IpcServer::bind(dir.join("stile.sock")).unwrap();
     let mut peer = UnixStream::connect(&server.socket_path).unwrap();
     let client = IpcClient::accept(&server.listener).next().unwrap();
-    let mut partial = Vec::new();
     set_socket_send_buffer_size(&*client, 4096).unwrap();
     let mut first = br#"{"version":1,"id":1,"command":{"op":"get","what":"state"}}"#.to_vec();
     first.resize(MAX_RECORD_BYTES - 2, b' ');
     for chunk in first.chunks(32768) {
         peer.write_all(chunk).unwrap();
-        assert!(client.receive(&mut partial, at(0)).0.is_empty());
+        assert!(client.receive(at(0)).0.is_empty());
     }
     peer.write_all(b"\r\n\n{\"version\":1,\"id\":2,\"command\":{\"op\":\"exit\"}}\n")
         .unwrap();
-    let mut requests = client.receive(&mut partial, at(0)).0;
-    requests.extend(client.receive(&mut partial, at(0)).0);
+    let mut requests = client.receive(at(0)).0;
+    requests.extend(client.receive(at(0)).0);
     assert_eq!(requests.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
 
     server.register_subscription(&client, vec![], at(1), json!({}));
@@ -203,10 +202,7 @@ fn fragmented_records_and_slow_writer_cleanup() {
     for rev in 2..=3 + MAX_OUTBOUND_MESSAGES as u64 {
         server.publish_event(SubscribeTopic::Focus, "focus", at(rev), value.clone());
     }
-    assert_eq!(
-        client.receive(&mut partial, at(100)).1,
-        calloop::PostAction::Remove
-    );
+    assert_eq!(client.receive(at(100)).1, calloop::PostAction::Remove);
     let retired = Rc::downgrade(&client);
     drop(client);
     assert!(retired.upgrade().is_none());

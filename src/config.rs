@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use xkbcommon::xkb;
 
@@ -9,16 +10,27 @@ use crate::command::{Command, OutputConfigPatch};
 
 pub const CONFIG_VERSION: u32 = 1;
 
-pub const MOD_SHIFT: u32 = 1;
-pub const MOD_CTRL: u32 = 4;
-pub const MOD_MOD1: u32 = 8;
-pub const MOD_MOD3: u32 = 32;
-pub const MOD_MOD4: u32 = 64;
-pub const MOD_MOD5: u32 = 128;
+crate::command::keywords! {
+    #[repr(u32)]
+    ModifierName:
+        Shift = 1 => MOD_SHIFT,
+        Ctrl ["control"] = 4 => MOD_CTRL,
+        Mod1 ["alt"] = 8 => MOD_MOD1,
+        Mod3 = 32 => MOD_MOD3,
+        Mod4 ["super", "logo"] = 64 => MOD_MOD4,
+        Mod5 = 128 => MOD_MOD5;
 
-pub const BTN_LEFT: u32 = 0x110;
-pub const BTN_RIGHT: u32 = 0x111;
-pub const BTN_MIDDLE: u32 = 0x112;
+    #[repr(u32)]
+    PointerButton:
+        Left ["leftbutton", "buttonleft", "btn_left"] = 0x110 => BTN_LEFT,
+        Right ["rightbutton", "buttonright", "btn_right"] = 0x111 => BTN_RIGHT,
+        Middle ["middlebutton", "buttonmiddle", "btn_middle"] = 0x112 => BTN_MIDDLE;
+
+    #[repr(u32)]
+    pub TapButtonMap: Lrm = 0, Lmr = 1;
+    #[repr(u32)]
+    pub ClickMethod: None = 0, ButtonAreas = 1, Clickfinger = 2;
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,23 +115,6 @@ config_table! {
         exec: Vec<Vec<String>>,
         exec_always: Vec<Vec<String>>,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u32)]
-pub enum TapButtonMap {
-    Lrm = 0,
-    Lmr = 1,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u32)]
-pub enum ClickMethod {
-    None = 0,
-    ButtonAreas = 1,
-    Clickfinger = 2,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,11 +206,8 @@ pub fn parse_and_validate(toml_str: &str) -> Result<ValidatedConfig, String> {
 }
 
 pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
-    if raw.version != CONFIG_VERSION {
-        return Err(format!(
-            "unsupported config version {} (expected {})",
-            raw.version, CONFIG_VERSION
-        ));
+    require! {
+        raw.version == CONFIG_VERSION => "unsupported config version {} (expected {CONFIG_VERSION})", raw.version;
     }
 
     let primary = raw.mod_key.trim().to_ascii_lowercase();
@@ -227,30 +219,23 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         ("repeat_rate", raw.keyboard.repeat_rate),
         ("repeat_delay", raw.keyboard.repeat_delay),
     ] {
-        if value.is_some_and(|v| v < 0) {
-            return Err(format!("keyboard.{name} must be >= 0"));
-        }
+        require! { value.is_none_or(|v| v >= 0) => "keyboard.{name} must be >= 0"; }
     }
-    if raw.cursor.size == 0 {
-        return Err("cursor.size must be > 0".into());
-    }
+    require! { raw.cursor.size > 0 => "cursor.size must be > 0"; }
 
     for (name, commands) in [
         ("exec", &raw.session.exec),
         ("exec_always", &raw.session.exec_always),
     ] {
         for (i, argv) in commands.iter().enumerate() {
-            if argv.first().is_none_or(String::is_empty) {
-                return Err(format!(
-                    "session.{name}[{i}] must contain a non-empty program argv[0]"
-                ));
+            require! {
+                argv.first().is_some_and(|program| !program.is_empty()) =>
+                    "session.{name}[{i}] must contain a non-empty program argv[0]";
             }
         }
     }
     for (idx, rule) in raw.window_rules.iter().enumerate() {
-        if rule.app_id.trim().is_empty() {
-            return Err(format!("window_rules[{idx}].app_id must not be empty"));
-        }
+        require! { !rule.app_id.trim().is_empty() => "window_rules[{idx}].app_id must not be empty"; }
     }
 
     validate_output_patches(&raw.outputs)?;
@@ -259,8 +244,8 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         .map_err(|e| format!("mouse.move '{}': {e}", raw.mouse.r#move))?;
     let resize_binding = parse_pointer_chord(&raw.mouse.resize, mod_mask)
         .map_err(|e| format!("mouse.resize '{}': {e}", raw.mouse.resize))?;
-    if move_binding == resize_binding {
-        return Err("mouse.move and mouse.resize must not share the same chord".into());
+    require! {
+        move_binding != resize_binding => "mouse.move and mouse.resize must not share the same chord";
     }
 
     let bindings = resolve_bindings(&raw.bindings, mod_mask, raw.keyboard.warp)?;
@@ -340,43 +325,27 @@ fn resolve_bindings(
 
 pub(crate) fn validate_output_patches(outputs: &[OutputConfigPatch]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    for out in outputs {
-        if out.name.trim().is_empty() {
-            return Err("output configuration name must not be empty".into());
+    for output in outputs {
+        let name = &output.name;
+        require! {
+            !name.trim().is_empty() => "output configuration name must not be empty";
+            seen.insert(name) => "duplicate output name '{name}' in [[outputs]]";
+            output.scale.is_none_or(|v| v.is_finite() && v > 0.0) => "output '{name}' scale must be finite and > 0";
         }
-        if !seen.insert(out.name.as_str()) {
-            return Err(format!(
-                "duplicate output name '{}' in [[outputs]]",
-                out.name
-            ));
-        }
-        if let Some(scale) = out.scale
-            && (!scale.is_finite() || scale <= 0.0)
-        {
-            return Err(format!(
-                "output '{}' scale must be finite and > 0",
-                out.name
-            ));
-        }
-        if let Some(mode) = &out.mode
-            && (mode.width <= 0 || mode.height <= 0 || mode.refresh_mhz <= 0)
-        {
-            return Err(format!(
-                "output '{}' mode width, height, and refresh_mhz must be > 0",
-                out.name
-            ));
+        if let Some(mode) = output.mode {
+            require! {
+                mode.width > 0 && mode.height > 0 && mode.refresh_mhz > 0 =>
+                    "output '{name}' mode width, height, and refresh_mhz must be > 0";
+            }
         }
     }
     Ok(())
 }
 
 fn primary_bit(name: &str) -> Option<u32> {
-    match name {
-        "super" | "logo" | "mod4" => Some(MOD_MOD4),
-        "alt" | "mod1" => Some(MOD_MOD1),
-        "mod3" => Some(MOD_MOD3),
-        "mod5" => Some(MOD_MOD5),
-        _ => None,
+    match ModifierName::from_str(name, true).ok()? {
+        ModifierName::Shift | ModifierName::Ctrl => None,
+        primary => Some(primary as u32),
     }
 }
 
@@ -388,11 +357,12 @@ fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
     }
     let mut mask = 0;
     for part in parts {
-        let bit = match part.to_ascii_lowercase().as_str() {
-            "mod" => mod_mask,
-            "shift" => MOD_SHIFT,
-            "ctrl" | "control" => MOD_CTRL,
-            other => primary_bit(other).ok_or_else(|| format!("unknown modifier '{other}'"))?,
+        let bit = if part.eq_ignore_ascii_case("mod") {
+            mod_mask
+        } else {
+            ModifierName::from_str(part, true)
+                .map_err(|_| format!("unknown modifier '{}'", part.to_ascii_lowercase()))?
+                as u32
         };
         if mask & bit != 0 {
             return Err(format!("duplicate modifier '{part}' in chord"));
@@ -411,29 +381,22 @@ pub fn parse_key_chord(raw: &str, mod_mask: u32) -> Result<KeyChord, String> {
 }
 
 pub fn resolve_keysym(name: &str) -> Result<u32, String> {
-    let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
-    if sym.raw() != 0 {
-        return Ok(sym.raw());
+    let mut sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
+    // Preserve exact single-letter keysyms such as "H". Named keysyms may use mixed case.
+    if sym.raw() == 0 && name.len() > 1 {
+        sym = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE);
     }
-    // Multi-character names like "Space" in config map cleanly via case-insensitive fallback,
-    // while single-character keysyms remain case-sensitive ("h" vs "H").
-    if name.len() > 1 {
-        let ci = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE);
-        if ci.raw() != 0 {
-            return Ok(ci.raw());
-        }
+    match sym.raw() {
+        0 => Err(format!("unknown XKB keysym '{name}'")),
+        code => Ok(code),
     }
-    Err(format!("unknown XKB keysym '{name}'"))
 }
 
 pub fn parse_pointer_chord(raw: &str, mod_mask: u32) -> Result<PointerChord, String> {
     let (modifiers, btn_part) = split_chord(raw, mod_mask)?;
-    let button = match btn_part.to_ascii_lowercase().as_str() {
-        "leftbutton" | "buttonleft" | "btn_left" | "left" => BTN_LEFT,
-        "rightbutton" | "buttonright" | "btn_right" | "right" => BTN_RIGHT,
-        "middlebutton" | "buttonmiddle" | "btn_middle" | "middle" => BTN_MIDDLE,
-        other => return Err(format!("unknown pointer button '{other}'")),
-    };
+    let button = PointerButton::from_str(btn_part, true)
+        .map_err(|_| format!("unknown pointer button '{}'", btn_part.to_ascii_lowercase()))?
+        as u32;
     Ok(PointerChord { modifiers, button })
 }
 

@@ -5,16 +5,16 @@ use crate::model::{DesktopState, Placement, TilingAnchor};
 
 impl DesktopState {
     /// Move a window between workspaces or into the stash, preserving transient stack order.
-    fn relocate_float(&mut self, wid: WindowId, destination: Option<u32>) {
-        let usable = destination.map(|ws| self.workspace_usable_rect(ws));
+    fn relocate_float(&mut self, wid: WindowId, destination: Option<(u32, Rect)>) {
         let rec = self.windows.get_mut(&wid).unwrap();
         if let Some(source) = rec.workspace() {
-            self.workspaces
-                .get_mut(&source)
-                .unwrap()
-                .remove_member(&wid, &rec.placement);
+            self.workspaces.get_mut(&source).unwrap().remove_member(
+                &mut self.layout,
+                &wid,
+                &rec.placement,
+            );
         }
-        if let Some((number, usable)) = destination.zip(usable) {
+        if let Some((number, usable)) = destination {
             rec.float_rect = if rec.is_stashed() {
                 Some(restored_float_rect(rec.float_rect, usable, true))
             } else {
@@ -35,8 +35,9 @@ impl DesktopState {
     }
 
     pub(super) fn move_floating_family(&mut self, root: &str, source: u32, destination: u32) {
+        let target = (destination, self.workspace_usable_rect(destination));
         for wid in self.collect_floating_family(source, root) {
-            self.relocate_float(wid, Some(destination));
+            self.relocate_float(wid, Some(target));
         }
     }
 
@@ -62,8 +63,8 @@ impl DesktopState {
             let rect =
                 restored_float_rect(rec.float_rect, self.workspace_usable_rect(number), true);
             let ws = self.workspaces.get_mut(&number).unwrap();
-            let axis = ws.tree.parent_axis(node);
-            let (_, sibling_window) = ws.tree.remove_leaf(node)?;
+            let axis = self.layout.parent_axis(node);
+            let sibling_window = self.layout.remove_leaf(&mut ws.tree, node);
             ws.floats.push(wid.to_owned());
             let rec = self.windows.get_mut(wid).unwrap();
             rec.placement = Placement::Floating(number);
@@ -81,9 +82,13 @@ impl DesktopState {
             });
             let ws = self.workspaces.get_mut(&number).unwrap();
             ws.floats.retain(|w| w != wid);
-            let target = anchor.or_else(|| ws.tree.first_leaf().map(|n| (n, Axis::Horizontal)));
-            let node = self.alloc_node_id();
-            self.insert_tile(number, (node, wid.to_owned()), target, true, false)?;
+            let target = anchor.or_else(|| {
+                self.layout
+                    .first_leaf(ws.tree)
+                    .map(|n| (n, Axis::Horizontal))
+            });
+            let node = self.layout.leaf(wid.to_owned());
+            self.layout.insert(&mut ws.tree, node, target, true, false);
             self.windows.get_mut(wid).unwrap().placement = Placement::Tiled(number, node);
         }
         Ok(true)
@@ -114,11 +119,9 @@ impl DesktopState {
             .windows
             .get_mut(wid)
             .ok_or_else(|| format!("window '{wid}' not found"))?;
-        if !rec.is_floating() {
-            return Err("window geometry override is only valid for floating windows".into());
-        }
-        if rect.width <= 0 || rect.height <= 0 {
-            return Err("floating window dimensions must be > 0".into());
+        require! {
+            rec.is_floating() => "window geometry override is only valid for floating windows";
+            !rect.is_empty() => "floating window dimensions must be > 0";
         }
         let changed = rec.float_rect != Some(rect);
         rec.float_rect = Some(rect);
@@ -144,10 +147,11 @@ impl DesktopState {
             if self.stash.is_empty() {
                 return false;
             }
+            let target = (ws_num, self.workspace_usable_rect(ws_num));
             let restored = std::mem::take(&mut self.stash);
             let last = restored.last().unwrap().clone();
             for wid in restored {
-                self.relocate_float(wid, Some(ws_num));
+                self.relocate_float(wid, Some(target));
             }
             self.focus_window_direct(&last);
             self.prune_empty_workspaces();
@@ -176,7 +180,7 @@ pub(super) fn restored_float_rect(rect: Option<Rect>, usable: Rect, clamp: bool)
 }
 
 impl ToggleMode {
-    pub(super) fn resolve(self, current: bool) -> bool {
+    pub(crate) fn resolve(self, current: bool) -> bool {
         match self {
             Self::Toggle => !current,
             Self::On => true,

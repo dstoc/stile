@@ -1,11 +1,12 @@
 use crate::command::{Direction, Rect, WorkspaceTarget};
+
 use crate::model::{DesktopState, OutputId, OutputState, Placement, WorkspaceState};
 
 impl DesktopState {
     pub fn add_output(&mut self, id: OutputId, name: String, full_rect: Rect, usable_rect: Rect) {
         let was_empty = self.outputs.is_empty();
         let visible = self.visible_workspaces();
-        let mut returned_inactive = Vec::new();
+        let mut returned_inactive = None;
         let mut parked_visible = None;
         for (&num, ws) in &mut self.workspaces {
             if was_empty {
@@ -18,13 +19,16 @@ impl DesktopState {
             if ws.evacuated_from.as_ref() == Some(&name) && !visible.contains(&num) {
                 ws.assigned_output = Some(id);
                 ws.evacuated_from = None;
-                returned_inactive.push(num);
+                let rank = self
+                    .workspace_mru
+                    .iter()
+                    .position(|&n| n == num)
+                    .unwrap_or(0);
+                returned_inactive = returned_inactive.max(Some((rank, num)));
             }
         }
         let chosen_ws = returned_inactive
-            .iter()
-            .copied()
-            .max_by_key(|ws_num| self.mru_rank(*ws_num))
+            .map(|(_, number)| number)
             .or(parked_visible)
             .or_else(|| self.assigned_workspaces(id).next())
             .unwrap_or_else(|| self.new_workspace(id));
@@ -87,9 +91,6 @@ impl DesktopState {
                 out.visible_workspace = removed.visible_workspace;
             }
         }
-        if fallback.is_none() {
-            self.focused_window = None;
-        }
         self.repair_focus_after_change();
         self.prune_empty_workspaces();
     }
@@ -97,7 +98,7 @@ impl DesktopState {
     pub(crate) fn first_output_by_name(&self) -> Option<OutputId> {
         self.outputs
             .values()
-            .min_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)))
+            .min_by_key(|o| (&o.name, o.id))
             .map(|o| o.id)
     }
 
@@ -119,8 +120,7 @@ impl DesktopState {
 
     fn new_workspace(&mut self, oid: OutputId) -> u32 {
         let number = self.lowest_unused_workspace_number();
-        self.workspaces
-            .insert(number, WorkspaceState::new(number, Some(oid)));
+        self.assign_if_new(number, oid);
         number
     }
 
@@ -248,8 +248,9 @@ impl DesktopState {
         self.assign_if_new(dest_num, src_oid);
 
         match self.windows[&fwin].placement {
-            Placement::Tiled(_, node) => {
-                self.move_tile(src_ws, node, dest_num, None)?;
+            Placement::Tiled(..) => {
+                self.move_tile(&fwin, dest_num, None)
+                    .expect("destination workspace assigned");
             }
             Placement::Floating(..) => {
                 self.move_floating_family(&fwin, src_ws, dest_num);
@@ -302,42 +303,36 @@ impl DesktopState {
         Ok(true)
     }
 
-    pub fn focus_output_direction(&mut self, dir: Direction) -> Result<bool, String> {
-        let Some(src_oid) = self.focused_output else {
-            return Ok(false);
+    pub fn focus_output_direction(&mut self, dir: Direction) -> bool {
+        let Some(dest) = self
+            .focused_output
+            .and_then(|src| self.neighbor_output_in_direction(src, dir))
+        else {
+            return false;
         };
-        let Some(dest_oid) = self.neighbor_output_in_direction(src_oid, dir) else {
-            return Ok(false);
-        };
-        self.select_workspace(dest_oid, self.outputs[&dest_oid].visible_workspace);
-        Ok(true)
+        self.select_workspace(dest, self.outputs[&dest].visible_workspace);
+        true
     }
 
-    pub fn swap_outputs_workspaces(
-        &mut self,
-        pair: Option<&[String; 2]>,
-    ) -> Result<(bool, Option<OutputId>), String> {
+    pub fn swap_outputs_workspaces(&mut self, pair: Option<&[String; 2]>) -> Result<bool, String> {
         let (oid_a, oid_b) = match pair {
-            Some([a, b]) => {
-                let (oa, ob) = (self.output_named(a)?, self.output_named(b)?);
-                if oa == ob {
-                    return Ok((false, self.focused_output));
-                }
-                (oa, ob)
+            Some([a, b]) => (self.output_named(a)?, self.output_named(b)?),
+            None if self.outputs.len() > 2 => {
+                return Err(
+                    "more than two active outputs: specify two output names explicitly".into(),
+                );
             }
             None => {
-                if self.outputs.len() < 2 {
-                    return Ok((false, self.focused_output));
-                }
-                if self.outputs.len() > 2 {
-                    return Err(
-                        "more than two active outputs: specify two output names explicitly".into(),
-                    );
-                }
                 let mut ids = self.outputs.keys().copied();
-                (ids.next().unwrap(), ids.next().unwrap())
+                let Some(pair) = ids.next().zip(ids.next()) else {
+                    return Ok(false);
+                };
+                pair
             }
         };
+        if oid_a == oid_b {
+            return Ok(false);
+        }
 
         let ws_a = self.outputs[&oid_a].visible_workspace;
         let ws_b = self.outputs[&oid_b].visible_workspace;
@@ -352,7 +347,7 @@ impl DesktopState {
 
         self.repair_focus_after_change();
         self.prune_empty_workspaces();
-        Ok((true, self.focused_output))
+        Ok(true)
     }
 
     pub fn neighbor_output_in_direction(

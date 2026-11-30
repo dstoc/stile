@@ -1,26 +1,12 @@
+use super::objects::*;
 use std::collections::{HashMap, HashSet};
 use std::io::{Seek, Write};
 use std::os::fd::AsFd;
 
-use crate::protocol::river_window_management_v1::river_seat_v1::RiverSeatV1;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use wayland_client::{Proxy, QueueHandle, WEnum};
 
 use crate::config::ValidatedConfig;
-use crate::protocol::river_input_management_v1::{
-    river_input_device_v1::{self, RiverInputDeviceV1, Type as InputDeviceType},
-    river_input_manager_v1::{self, RiverInputManagerV1},
-};
-use crate::protocol::river_libinput_config_v1::{
-    river_libinput_config_v1::{self, RiverLibinputConfigV1},
-    river_libinput_device_v1::{self, ClickMethods, RiverLibinputDeviceV1},
-    river_libinput_result_v1::{self, RiverLibinputResultV1},
-};
-use crate::protocol::river_xkb_config_v1::{
-    river_xkb_config_v1::{self, KeymapFormat, RiverXkbConfigV1},
-    river_xkb_keyboard_v1::{self, RiverXkbKeyboardV1},
-    river_xkb_keymap_v1::{self, RiverXkbKeymapV1},
-};
 use crate::river::{RiverApp, SeatProxyEntry};
 
 const DEFAULT_REPEAT: (i32, i32) = (25, 600);
@@ -50,9 +36,6 @@ pub struct InputDeviceEntry {
 
 #[derive(Default)]
 pub struct InputController {
-    pub input_manager: Option<RiverInputManagerV1>,
-    pub xkb_config: Option<RiverXkbConfigV1>,
-    pub libinput_config: Option<RiverLibinputConfigV1>,
     pub devices: HashMap<RiverInputDeviceV1, InputDeviceEntry>,
     pub xkb_keyboards: HashSet<RiverXkbKeyboardV1>,
     pub libinput_devices: HashMap<RiverLibinputDeviceV1, LibinputDeviceEntry>,
@@ -60,40 +43,38 @@ pub struct InputController {
     pub pending_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
 }
 
-impl InputController {
-    pub fn apply_config(
-        &mut self,
-        cfg: &ValidatedConfig,
-        seats: &mut HashMap<RiverSeatV1, SeatProxyEntry>,
-        qh: &QueueHandle<RiverApp>,
-    ) {
-        self.sync_keymap(cfg, qh);
-        for (proxy, dev) in &mut self.devices {
+impl RiverApp {
+    pub(super) fn apply_input_config(&mut self) {
+        self.sync_keymap();
+        let cfg = &self.state.config;
+        for (proxy, dev) in &mut self.input_ctl.devices {
             dev.apply_repeat(proxy, cfg);
         }
-        for (proxy, dev) in &mut self.libinput_devices {
-            dev.apply_touchpad(proxy, cfg, qh);
+        for (proxy, dev) in &mut self.input_ctl.libinput_devices {
+            dev.apply_touchpad(proxy, cfg, &self.qh);
         }
-        for (proxy, seat) in seats {
+        for (proxy, seat) in &mut self.seats {
             if !seat.removed {
                 seat.apply_cursor(proxy, cfg);
             }
         }
     }
 
-    fn sync_keymap(&mut self, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
-        let Some(xkb_cfg) = &self.xkb_config else {
+    fn sync_keymap(&mut self) {
+        let cfg = &self.state.config;
+        let ctl = &mut self.input_ctl;
+        let Some(xkb_cfg) = &self.extensions.xkb_config else {
             return;
         };
         let want = cfg.compiled_keymap.as_ref();
-        let current = self.pending_keymap.as_ref().or(self.active_keymap.as_ref());
+        let current = ctl.pending_keymap.as_ref().or(ctl.active_keymap.as_ref());
         if current.and_then(|(_, tag)| tag.as_ref()) == want {
             return;
         }
         match keymap_file(cfg) {
             Ok(fd) => {
-                let km = xkb_cfg.create_keymap(fd.as_fd(), KeymapFormat::TextV1, qh, ());
-                if let Some((old, _)) = self.pending_keymap.replace((km, want.cloned())) {
+                let km = xkb_cfg.create_keymap(fd.as_fd(), KeymapFormat::TextV1, &self.qh, ());
+                if let Some((old, _)) = ctl.pending_keymap.replace((km, want.cloned())) {
                     old.destroy();
                 }
             }
@@ -128,8 +109,8 @@ macro_rules! touchpad_options {
                 )*
             }
 
-            fn update(&mut self, event: river_libinput_device_v1::Event, proxy: &RiverLibinputDeviceV1, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
-                use river_libinput_device_v1::Event as E;
+            fn update(&mut self, event: LibinputEvent, proxy: &RiverLibinputDeviceV1, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
+                use LibinputEvent as E;
                 match event {
                     $( E::$event { $arg: WEnum::Value(v) } => self.$field.default = Some(v as u32), )*
                     E::TapSupport { finger_count } => self.tap_supported = finger_count > 0,
@@ -223,58 +204,43 @@ fn keymap_file(cfg: &ValidatedConfig) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-river_dispatch!(RiverInputManagerV1, (), |state, _p, event, _d, _qh| {
-    if let river_input_manager_v1::Event::InputDevice { id } = event {
-        let done = id.version() < 2;
-        state.input_ctl.devices.insert(id, InputDeviceEntry { done, ..Default::default() });
-    }
-}, children: [
-    river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ()),
-]);
-
-river_dispatch!(RiverInputDeviceV1, (), |state, proxy, event, _d, _qh| {
-    use river_input_device_v1::Event as E;
-    if let E::Removed = event {
-        state.input_ctl.devices.remove(proxy);
-        proxy.destroy();
-        return;
-    }
-    let Some(dev) = state.input_ctl.devices.get_mut(proxy) else {
-        return;
-    };
-    match event {
-        E::Type {
-            _type: WEnum::Value(t),
-        } => dev.keyboard = t == InputDeviceType::Keyboard,
-        E::Done => dev.done = true,
-        _ => return,
-    }
-    dev.apply_repeat(proxy, &state.state.config);
-});
-
-river_dispatch!(RiverXkbConfigV1, (), |state, _p, event, _d, _qh| {
-    if let river_xkb_config_v1::Event::XkbKeyboard { id } = event {
-        if let Some((km, _)) = &state.input_ctl.active_keymap {
-            id.set_keymap(km);
+protocol_events! {
+    RiverInputManagerV1 [()] |app, _, _, _| {
+        E::InputDevice { id } => {
+            let done = id.version() < 2;
+            app.input_ctl.devices.insert(id, InputDeviceEntry { done, ..Default::default() });
         }
-        state.input_ctl.xkb_keyboards.insert(id);
+    } => children [EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ()),]
+    RiverInputDeviceV1 [()] |app, proxy, _, _| {
+        E::Removed => {
+            app.input_ctl.devices.remove(proxy);
+            proxy.destroy();
+        }
+        event => {
+            let Some(dev) = app.input_ctl.devices.get_mut(proxy) else { return };
+            match event {
+                E::Type { _type: WEnum::Value(t) } => dev.keyboard = t == InputDeviceType::Keyboard,
+                E::Done => dev.done = true,
+                _ => return,
+            }
+            dev.apply_repeat(proxy, &app.state.config);
+        }
     }
-}, children: [
-    river_xkb_config_v1::EVT_XKB_KEYBOARD_OPCODE => (RiverXkbKeyboardV1, ()),
-]);
-
-river_dispatch!(RiverXkbKeymapV1, (), |state, proxy, event, _d, _qh| {
-    use river_xkb_keymap_v1::Event as E;
-    let ctl = &mut state.input_ctl;
-    let Some((km, tag)) = ctl.pending_keymap.take_if(|(p, _)| p == proxy) else {
-        return;
-    };
-    match event {
+    RiverXkbConfigV1 [()] |app, _, _, _| {
+        E::XkbKeyboard { id } => {
+            if let Some((km, _)) = &app.input_ctl.active_keymap {
+                id.set_keymap(km);
+            }
+            app.input_ctl.xkb_keyboards.insert(id);
+        }
+    } => children [EVT_XKB_KEYBOARD_OPCODE => (RiverXkbKeyboardV1, ()),]
+    RiverXkbKeymapV1 [()] |app, proxy, _, _|
+        [let (km, tag) = app.input_ctl.pending_keymap.take_if(|(pending, _)| pending == proxy)] {
         E::Success => {
-            for kb in &ctl.xkb_keyboards {
+            for kb in &app.input_ctl.xkb_keyboards {
                 kb.set_keymap(&km);
             }
-            if let Some((old, _)) = ctl.active_keymap.replace((km, tag)) {
+            if let Some((old, _)) = app.input_ctl.active_keymap.replace((km, tag)) {
                 old.destroy();
             }
         }
@@ -283,46 +249,31 @@ river_dispatch!(RiverXkbKeymapV1, (), |state, proxy, event, _d, _qh| {
             km.destroy();
         }
     }
-});
-
-river_dispatch!(RiverXkbKeyboardV1, (), |state, proxy, event, _d, _qh| {
-    if let river_xkb_keyboard_v1::Event::Removed = event {
-        state.input_ctl.xkb_keyboards.remove(proxy);
-        proxy.destroy();
-    }
-});
-
-river_dispatch!(RiverLibinputConfigV1, (), |state, _p, event, _d, _qh| {
-    if let river_libinput_config_v1::Event::LibinputDevice { id } = event {
-        let done = id.version() < 2;
-        state.input_ctl.libinput_devices.insert(id, LibinputDeviceEntry {done, ..Default::default()});
-    }
-}, children: [
-    river_libinput_config_v1::EVT_LIBINPUT_DEVICE_OPCODE => (RiverLibinputDeviceV1, ()),
-]);
-
-river_dispatch!(RiverLibinputDeviceV1, (), |state, proxy, event, _d, qh| {
-    use river_libinput_device_v1::Event as E;
-    if let E::Removed = event {
-        state.input_ctl.libinput_devices.remove(proxy);
-        proxy.destroy();
-        return;
-    }
-    let Some(dev) = state.input_ctl.libinput_devices.get_mut(proxy) else {
-        return;
-    };
-    dev.update(event, proxy, &state.state.config, qh);
-});
-
-river_dispatch!(
-    RiverLibinputResultV1,
-    &'static str,
-    |_state, _proxy, event, label, _qh| {
-        use river_libinput_result_v1::Event as E;
-        match event {
-            E::Unsupported => tracing::debug!("libinput setting {label} unsupported on device"),
-            E::Invalid => tracing::warn!("libinput setting {label} rejected as invalid"),
-            E::Success => {}
+    RiverXkbKeyboardV1 [()] |app, proxy, _, _| {
+        E::Removed => {
+            app.input_ctl.xkb_keyboards.remove(proxy);
+            proxy.destroy();
         }
     }
-);
+    RiverLibinputConfigV1 [()] |app, _, _, _| {
+        E::LibinputDevice { id } => {
+            let done = id.version() < 2;
+            app.input_ctl.libinput_devices.insert(id, LibinputDeviceEntry { done, ..Default::default() });
+        }
+    } => children [EVT_LIBINPUT_DEVICE_OPCODE => (RiverLibinputDeviceV1, ()),]
+    RiverLibinputDeviceV1 [()] |app, proxy, _, qh| {
+        E::Removed => {
+            app.input_ctl.libinput_devices.remove(proxy);
+            proxy.destroy();
+        }
+        event => {
+            if let Some(dev) = app.input_ctl.libinput_devices.get_mut(proxy) {
+                dev.update(event, proxy, &app.state.config, qh);
+            }
+        }
+    }
+    RiverLibinputResultV1 [&'static str] |_, _, label, _| {
+        E::Unsupported => tracing::debug!("libinput setting {label} unsupported on device"),
+        E::Invalid => tracing::warn!("libinput setting {label} rejected as invalid"),
+    }
+}

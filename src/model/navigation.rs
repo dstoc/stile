@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use crate::command::{Axis, Direction, LayerTarget, Rect, SplitOp, TreeNodeSpec};
-use crate::model::tree::{NodeId, SplitTree, WindowId};
+use crate::model::tree::{NodeId, WindowId};
 use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable, pick_directional_rect};
 use crate::model::{DesktopState, OutputState, Placement};
 
@@ -44,18 +44,13 @@ impl DesktopState {
             self.is_window_eligible_for_focus(w)
                 && floating_filter.is_none_or(|f| self.windows[w].is_floating() == f)
         };
-        ws.preferred_window(ws.floats.iter().rev(), eligible)
-    }
-
-    fn focus_candidate(&mut self, candidate: Option<WindowId>) -> bool {
-        candidate.is_some_and(|wid| {
-            self.focus_window_direct(&wid);
-            true
-        })
+        ws.preferred_window(&self.layout, ws.floats.iter().rev(), eligible)
     }
 
     pub(crate) fn focus_workspace_mru(&mut self, ws_num: u32) {
-        if !self.focus_candidate(self.pick_workspace_mru(ws_num, None)) {
+        if let Some(wid) = self.pick_workspace_mru(ws_num, None) {
+            self.focus_window_direct(&wid);
+        } else {
             self.focused_window = None;
         }
     }
@@ -74,10 +69,8 @@ impl DesktopState {
         }
     }
 
-    pub(crate) fn focus_layer(&mut self, layer: LayerTarget) -> bool {
-        let Some(ws_num) = self.focused_workspace_num() else {
-            return false;
-        };
+    pub(crate) fn focus_layer(&mut self, layer: LayerTarget) -> Option<()> {
+        let ws_num = self.focused_workspace_num()?;
         let cur_is_float = self
             .focused_window
             .as_ref()
@@ -88,9 +81,10 @@ impl DesktopState {
             LayerTarget::Other => !cur_is_float,
         };
         if want_float == cur_is_float && self.focused_window.is_some() {
-            return false;
+            return None;
         }
-        self.focus_candidate(self.pick_workspace_mru(ws_num, Some(want_float)))
+        self.focus_window_direct(&self.pick_workspace_mru(ws_num, Some(want_float))?);
+        Some(())
     }
 
     /// Tiled and floating candidates use their ordinary geometry even in a fullscreen group.
@@ -102,16 +96,13 @@ impl DesktopState {
         let ws = &self.workspaces[&out.visible_workspace];
         let usable = out.usable_rect;
         let rects: Box<dyn Iterator<Item = (&str, Rect)>> = if floating {
-            Box::new(ws.floats.iter().map(move |w| {
-                (
-                    w.as_str(),
-                    self.windows[w]
-                        .float_rect
-                        .unwrap_or_else(|| centered_float_rect(usable)),
-                )
-            }))
+            Box::new(self.float_rects(ws, usable))
         } else {
-            Box::new(ws.tree.leaf_rects(usable).map(|(_, w, r)| (w, r)))
+            Box::new(
+                self.layout
+                    .leaf_rects(ws.tree, usable)
+                    .map(|(_, w, r)| (w, r)),
+            )
         };
         let full = self.active_fullscreen_on_workspace(ws.number);
         rects.filter(move |(w, r)| {
@@ -135,25 +126,19 @@ impl DesktopState {
             })
     }
 
-    pub(crate) fn focus_direction(&mut self, dir: Direction) -> bool {
-        let Some(fout) = self.focused_output else {
-            return false;
-        };
+    pub(crate) fn focus_direction(&mut self, dir: Direction) -> Option<()> {
+        let fout = self.focused_output?;
         let out = &self.outputs[&fout];
         let Some(fwin) = self.focused_window.as_deref() else {
-            let Some(next) = self.neighbor_output_in_direction(fout, dir) else {
-                return false;
-            };
+            let next = self.neighbor_output_in_direction(fout, dir)?;
             self.focused_output = Some(next);
             self.focus_workspace_mru(self.outputs[&next].visible_workspace);
-            return true;
+            return Some(());
         };
 
         let floating = self.windows[fwin].is_floating();
         let mut local: Vec<_> = self.focusable_layer(out, floating).collect();
-        let Some(index) = local.iter().position(|(w, _)| *w == fwin) else {
-            return false;
-        };
+        let index = local.iter().position(|(w, _)| *w == fwin)?;
         let (_, src) = local.swap_remove(index);
         let pick = |origin| pick_directional_rect(origin, dir, local.iter().copied(), |w| *w);
         let target = pick(src)
@@ -177,8 +162,9 @@ impl DesktopState {
                 };
                 pick(axis.orient(wrapped))
             })
-            .map(str::to_owned);
-        self.focus_candidate(target)
+            .map(str::to_owned)?;
+        self.focus_window_direct(&target);
+        Some(())
     }
 
     pub(crate) fn move_direction(&mut self, dir: Direction) -> Result<bool, String> {
@@ -205,11 +191,11 @@ impl DesktopState {
             return Ok(cur != clamped);
         };
 
-        let ws = self.workspaces.get_mut(&ws_num).unwrap();
-        if ws.tree.move_sibling(leaf, dir) {
+        let ws = &self.workspaces[&ws_num];
+        if self.layout.move_sibling(leaf, dir).is_some() {
             return Ok(true);
         }
-        let cells: Vec<_> = ws.tree.leaf_rects(usable).collect();
+        let cells: Vec<_> = self.layout.leaf_rects(ws.tree, usable).collect();
         let Some(&(_, _, src_rect)) = cells.iter().find(|(n, _, _)| *n == leaf) else {
             return Ok(false);
         };
@@ -218,15 +204,16 @@ impl DesktopState {
         if let Some((target_node, _)) =
             pick_directional_rect(src_rect, dir, eligible, |(_, wid)| *wid)
         {
-            return self.move_tile(
-                ws_num,
-                leaf,
-                ws_num,
-                Some(TileDrop {
-                    node: target_node,
-                    side: Some((dir.axis(), !dir.is_positive())),
-                }),
-            );
+            return Ok(self
+                .move_tile(
+                    &fwin,
+                    ws_num,
+                    Some(TileDrop {
+                        node: target_node,
+                        side: Some((dir.axis(), !dir.is_positive())),
+                    }),
+                )
+                .is_some());
         }
 
         let Some(dest_oid) = ws
@@ -236,86 +223,71 @@ impl DesktopState {
             return Ok(false);
         };
         let dest_ws = self.outputs[&dest_oid].visible_workspace;
-        self.move_tile(ws_num, leaf, dest_ws, None)?;
+        self.move_tile(&fwin, dest_ws, None)
+            .expect("neighbor has an assigned workspace");
         self.focused_output = Some(dest_oid);
         self.focus_window_direct(&fwin);
         self.prune_empty_workspaces();
         Ok(true)
     }
 
-    pub(crate) fn move_tile(
-        &mut self,
-        src: u32,
-        node: NodeId,
-        dst: u32,
-        drop: Option<TileDrop>,
-    ) -> Result<bool, String> {
-        if src == dst && drop.is_none_or(|target| node == target.node) {
-            return Ok(false);
-        }
-        let ws = self
-            .workspaces
-            .get_mut(&dst)
-            .ok_or_else(|| format!("workspace {dst} not found"))?;
+    pub(crate) fn move_tile(&mut self, wid: &str, dst: u32, drop: Option<TileDrop>) -> Option<()> {
+        let Placement::Tiled(src, node) = self.windows.get(wid)?.placement else {
+            return None;
+        };
+        let dest = self.workspaces.get(&dst)?;
         let (axis, after) = drop
             .and_then(|d| d.side)
             .unwrap_or((Axis::Horizontal, true));
-        let anchor = if let Some(target) = drop {
-            if ws.tree.node(target.node).and_then(|n| n.window()).is_none() {
-                return Err(format!("node {} is not a leaf", target.node.0));
+        let anchor = match drop {
+            Some(target) => {
+                let wid = self.layout.node(target.node)?.window()?;
+                if target.node == node || self.windows[wid].tiled_node_on(dst) != Some(target.node)
+                {
+                    return None;
+                }
+                if src == dst && target.side.is_none() {
+                    return self.layout.swap_leaves(node, target.node);
+                }
+                Some(target.node)
             }
-            if src == dst && target.side.is_none() {
-                return Ok(ws.tree.swap_leaves(node, target.node).is_some());
-            }
-            Some(target.node)
-        } else {
-            ws.tree.first_leaf()
+            None if src == dst => return None,
+            None => self.layout.first_leaf(dest.tree),
         };
-        let source = self
-            .workspaces
-            .get_mut(&src)
-            .ok_or_else(|| format!("workspace {src} not found"))?;
-        let (wid, _) = source.tree.remove_leaf(node)?;
+        let source = self.workspaces.get_mut(&src).expect("placed workspace");
+        self.layout.detach(&mut source.tree, node);
         if src != dst {
-            source.focus_history.retain(|w| w != &wid);
+            source.focus_history.retain(|w| w != wid);
+            self.windows.get_mut(wid).unwrap().placement = Placement::Tiled(dst, node);
         }
-        self.insert_tile(
-            dst,
-            (node, wid.clone()),
+        let dest = self.workspaces.get_mut(&dst).unwrap();
+        if src != dst {
+            dest.focus_history.push(wid.to_owned());
+        }
+        self.layout.insert(
+            &mut dest.tree,
+            node,
             anchor.map(|n| (n, axis)),
             after,
             false,
-        )?;
-        if src != dst {
-            self.windows.get_mut(&wid).unwrap().placement = Placement::Tiled(dst, node);
-            self.workspaces
-                .get_mut(&dst)
-                .unwrap()
-                .focus_history
-                .push(wid);
-        }
-        Ok(true)
+        );
+        Some(())
     }
 
-    pub(crate) fn split_op(&mut self, op: SplitOp) -> bool {
-        let Some(fwin) = &self.focused_window else {
-            return false;
+    pub(crate) fn split_op(&mut self, op: SplitOp) -> Option<()> {
+        let Placement::Tiled(_, node) = self.windows[self.focused_window.as_ref()?].placement
+        else {
+            return None;
         };
-        let Placement::Tiled(workspace, node) = self.windows[fwin].placement else {
-            return false;
-        };
-        let tree = &mut self.workspaces.get_mut(&workspace).unwrap().tree;
-        let Some(axis) = tree.parent_axis_mut(node) else {
-            let cur = self.next_split_axis.unwrap_or(Axis::Horizontal);
-            self.next_split_axis = Some(apply_split_op(op, cur));
-            return true;
-        };
-        let new_axis = apply_split_op(op, *axis);
-        if *axis == new_axis {
-            return false;
+        if let Some(axis) = self.layout.parent_axis_mut(node) {
+            let new_axis = apply_split_op(op, *axis);
+            return (new_axis != std::mem::replace(axis, new_axis)).then_some(());
         }
-        *axis = new_axis;
-        true
+        self.next_split_axis = Some(apply_split_op(
+            op,
+            self.next_split_axis.unwrap_or(Axis::Horizontal),
+        ));
+        Some(())
     }
 
     pub fn set_workspace_tree(
@@ -328,24 +300,64 @@ impl DesktopState {
             .ok_or("no active workspace")?;
         let ws = self
             .workspaces
-            .get(&ws_num)
+            .get_mut(&ws_num)
             .ok_or_else(|| format!("workspace {ws_num} not found"))?;
-        let existing: BTreeMap<WindowId, NodeId> =
-            ws.tree.leaves().into_iter().map(|(n, w)| (w, n)).collect();
-
-        let mut next_id = self.next_node_id;
-        let new_tree = SplitTree::from_spec(
-            root,
-            &existing,
-            ws_num,
-            |w| self.windows.contains_key(w),
-            &mut || super::next_node(&mut next_id),
-        )?;
-        if ws.tree.to_spec().as_ref() == new_tree.to_spec().as_ref() {
+        let mut remaining: BTreeSet<_> = self.layout.leaves(ws.tree).map(|(_, w)| w).collect();
+        let mut spec = root.clone();
+        let mut pending = vec![(&mut spec, true)];
+        while let Some((node, is_root)) = pending.pop() {
+            let value = node.weight().unwrap_or(1.0);
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("invalid weight {value}: must be finite and > 0"));
+            }
+            let weight = match node {
+                TreeNodeSpec::Leaf { window, weight } => {
+                    if !remaining.remove(window.as_str()) {
+                        return Err(match self.windows.get(window) {
+                            None => format!("unknown window '{window}'"),
+                            Some(w) if w.tiled_node_on(ws_num).is_some() => {
+                                format!("duplicate window '{window}' in tree")
+                            }
+                            Some(_) => {
+                                format!("window '{window}' is not tiled on workspace {ws_num}")
+                            }
+                        });
+                    }
+                    weight
+                }
+                TreeNodeSpec::Split {
+                    children, weight, ..
+                } => {
+                    if children.len() < 2 {
+                        return Err(format!(
+                            "split must have at least 2 children (got {})",
+                            children.len()
+                        ));
+                    }
+                    pending.extend(children.iter_mut().rev().map(|c| (c, false)));
+                    weight
+                }
+            };
+            *weight = (!is_root).then_some(value);
+        }
+        if let Some(w) = remaining.first() {
+            return Err(format!(
+                "tiled window '{w}' on workspace {ws_num} is missing from tree"
+            ));
+        }
+        if self.layout.to_spec(ws.tree).as_ref() == Some(&spec) {
             return Ok(false);
         }
-        self.next_node_id = next_id;
-        self.workspaces.get_mut(&ws_num).unwrap().tree = new_tree;
+        let previous = ws.tree;
+        ws.tree = self
+            .layout
+            .build(spec, &mut |_, w| self.windows[&w].tiled_node_on(ws_num));
+        // Appending a surviving leaf automatically detaches it from the old split.
+        if let Some(old) = previous
+            && self.layout.0[old].get().window().is_none()
+        {
+            old.remove_subtree(&mut self.layout.0);
+        }
         Ok(true)
     }
 }

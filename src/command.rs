@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rect {
     pub x: i32,
@@ -55,93 +55,41 @@ pub struct Point {
     pub y: i32,
 }
 
-// These values share one naming convention in CLI arguments, IPC and config files.
-macro_rules! command_keywords {
-    ($( $(#[$extra:meta])* pub enum $name:ident $variants:tt )+) => {
-        $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-            #[serde(rename_all = "snake_case")]
-            $(#[$extra])*
-            pub enum $name $variants
-        )+
-    };
+// One vocabulary can be a Clap argument, a serialized name, or a protocol code.
+// A declared alias is accepted in textual input. Serialization always uses the canonical name.
+macro_rules! keywords {
+    ($($(#[$extra:meta])* $vis:vis $name:ident $(default $default:ident)?:
+        $($variant:ident $(as $wire:literal)? $([$($alias:literal),+])?
+          $(= $code:expr $(=> $constant:ident)?)?),+ $(,)?;)+) => { $(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, clap::ValueEnum)]
+        #[serde(rename_all = "snake_case")]
+        $(#[$extra])*
+        $vis enum $name {
+            $(
+                $(#[serde(rename = $wire)] #[value(name = $wire)])?
+                $($(#[serde(alias = $alias)] #[value(alias = $alias)])+)?
+                $variant $(= $code)?,
+            )+
+        }
+        $(impl Default for $name { fn default() -> Self { Self::$default } })?
+        $($($(pub const $constant: u32 = $name::$variant as u32;)?)?)+
+    )+ };
 }
+pub(crate) use keywords;
 
-command_keywords! {
-    pub enum Direction {
-        Left,
-        Right,
-        Up,
-        Down,
-    }
+keywords! {
+    pub Direction: Left, Right, Up, Down;
+    pub Axis: Horizontal, Vertical;
+    pub SplitOp: Horizontal, Vertical, Toggle;
+    pub ToggleMode default Toggle: Toggle, On, Off;
+    pub LayerTarget: Tiled, Floating, Other;
+    pub FloatsOp default Toggle: Toggle, Stash, Restore;
+    pub PowerMode: On, Off;
+    pub WarpTarget default Focused: Focused;
 
-    pub enum Axis {
-        Horizontal,
-        Vertical,
-    }
-
-    pub enum SplitOp {
-        Horizontal,
-        Vertical,
-        Toggle,
-    }
-
-    #[derive(Default)]
-    pub enum ToggleMode {
-        #[default]
-        Toggle,
-        On,
-        Off,
-    }
-
-    pub enum LayerTarget {
-        Tiled,
-        Floating,
-        Other,
-    }
-
-    #[derive(Default)]
-    pub enum FloatsOp {
-        #[default]
-        Toggle,
-        Stash,
-        Restore,
-    }
-
-    pub enum PowerMode {
-        On,
-        Off,
-    }
-
-    #[derive(Default)]
-    pub enum WarpTarget {
-        #[default]
-        Focused,
-    }
-
-    pub enum QueryKind {
-        State,
-        Windows,
-        Workspaces,
-        Outputs,
-        Tree,
-        Focused,
-        Floats,
-        Config,
-        Capabilities,
-    }
-
+    pub QueryKind: State, Windows, Workspaces, Outputs, Tree, Focused, Floats, Config, Capabilities;
     #[derive(PartialOrd, Ord)]
-    pub enum SubscribeTopic {
-        Focus,
-        Workspace,
-        Output,
-        Window,
-        Modifiers,
-        Lock,
-        Passthrough,
-        Config,
-    }
+    pub SubscribeTopic: Focus, Workspace, Output, Window, Modifiers, Lock, Passthrough, Config;
 }
 
 impl Direction {
@@ -177,10 +125,7 @@ impl Axis {
 // The IPC spellings and Wayland enum variants form one bidirectional mapping.
 macro_rules! output_transforms {
     ($( $name:ident = $wire:literal => $wayland:ident; )*) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-        pub enum OutputTransform {
-            $( #[serde(rename = $wire)] $name, )*
-        }
+        keywords! { pub OutputTransform: $($name as $wire),+; }
         impl From<OutputTransform> for Transform {
             fn from(value: OutputTransform) -> Self {
                 match value { $(OutputTransform::$name => Self::$wayland,)* }
@@ -321,101 +266,110 @@ impl TreeNodeSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, clap::Subcommand)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
+bitflags::bitflags! {
+    struct CommandPolicy: u8 {
+        const WHILE_LOCKED = 1;
+        const KEYBOARD_WARP = 2;
+        const CLEAR_DEFER = 4;
+        const RAISE_FOCUSED = 8;
+        const ACTIVATE = Self::KEYBOARD_WARP.bits() | Self::CLEAR_DEFER.bits();
+        const FOCUS = Self::ACTIVATE.bits() | Self::RAISE_FOCUSED.bits();
+    }
+}
+
+// Fields define the serialized command, its seat policy, and the optional model operation.
+macro_rules! command_catalog {
+    (|$desktop:ident| $($(#[$doc:meta])* $name:ident $([$cli:ident])? $(($policy:ident))?
+        { $($(#[$attr:meta])* $(--$option:ident)? $($field:ident)?: $ty:ty $(= $default:ident)?),* $(,)? } $(=> $execute:expr)?),* $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, clap::Subcommand)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        pub enum Command {
+            $($(#[$doc])* $(#[command($cli)])? $name { $(
+                $(#[$attr])* $(#[serde(default)] #[arg(value_enum, default_value_t = <$ty>::$default())])?
+                $(#[arg(long)] $option)? $($field)?: $ty
+            ),* }),*
+        }
+        impl Command {
+            pub(crate) fn apply_to(&self, $desktop: &mut crate::model::DesktopState) -> Result<bool, String> {
+                Ok(match self {
+                    $(command_catalog!(@pattern $name {$($($option)? $($field)?),*} [$($execute)?])
+                        => command_catalog!(@apply $($execute)?)),*
+                })
+            }
+
+            fn policy(&self) -> CommandPolicy {
+                match self { $(Self::$name { .. } => command_catalog!(@policy $($policy)?)),* }
+            }
+        }
+    };
+    (@pattern $name:ident $fields:tt []) => { Command::$name { .. } };
+    (@pattern $name:ident $fields:tt [$execute:expr]) => { Command::$name $fields };
+    (@apply $execute:expr) => { $execute };
+    (@apply) => { false };
+    (@policy $policy:ident) => { CommandPolicy::$policy };
+    (@policy) => { CommandPolicy::empty() };
+}
+
+command_catalog! { |desktop|
     /// Query current window manager state as JSON.
-    Get { what: QueryKind },
-    #[command(skip)]
-    Focus { direction: Direction },
-    #[command(skip)]
-    FocusWindow { window: String },
-    #[command(skip)]
-    FocusLayer { layer: LayerTarget },
+    Get (WHILE_LOCKED) { what: QueryKind },
+    Focus [skip] (FOCUS) { direction: Direction } => desktop.focus_direction(*direction).is_some(),
+    FocusWindow [skip] (FOCUS) { window: String } => desktop.focus_window_by_id(window)?,
+    FocusLayer [skip] (FOCUS) { layer: LayerTarget } => desktop.focus_layer(*layer).is_some(),
     /// Move the focused window in a direction.
-    Move { direction: Direction },
-    #[command(skip)]
-    Split { axis: SplitOp },
-    #[command(skip)]
-    SplitNext { axis: Axis },
+    Move (FOCUS) { direction: Direction } => desktop.move_direction(*direction)?,
+    Split [skip] (KEYBOARD_WARP) { axis: SplitOp } => desktop.split_op(*axis).is_some(),
+    SplitNext [skip] (KEYBOARD_WARP) { axis: Axis } => {
+        desktop.next_split_axis = Some(*axis);
+        true
+    },
     /// Control floating state.
-    Floating {
-        #[serde(default)]
-        #[arg(value_enum, default_value_t)]
-        mode: ToggleMode,
-        #[arg(long)]
-        window: Option<String>,
-    },
+    Floating (ACTIVATE) { mode: ToggleMode = default, --window: Option<String> }
+        => desktop.set_window_floating(&desktop.command_window(window)?, *mode)?,
     /// Control fullscreen state.
-    Fullscreen {
-        #[serde(default)]
-        #[arg(value_enum, default_value_t)]
-        mode: ToggleMode,
-        #[arg(long)]
-        window: Option<String>,
-    },
+    Fullscreen (ACTIVATE) { mode: ToggleMode = default, --window: Option<String> }
+        => desktop.set_window_fullscreen(&desktop.command_window(window)?, *mode)?,
     /// Close the focused or specified window.
-    Close {
-        #[arg(long)]
-        window: Option<String>,
-    },
-    #[command(skip)]
-    Workspace { target: WorkspaceTarget },
-    #[command(skip)]
-    MoveToWorkspace {
+    Close (KEYBOARD_WARP) { --window: Option<String> },
+    Workspace [skip] (ACTIVATE) { target: WorkspaceTarget } => desktop.switch_workspace(*target)?,
+    MoveToWorkspace [skip] (ACTIVATE) {
         target: WorkspaceTarget,
         #[serde(default)]
         follow: bool,
-    },
-    #[command(skip)]
-    WorkspaceMoveToOutput {
+    } => desktop.move_focused_to_workspace(*target, *follow)?,
+    WorkspaceMoveToOutput [skip] (ACTIVATE) {
         output: Option<String>,
         direction: Option<Direction>,
-    },
-    #[command(skip)]
-    OutputFocus { direction: Direction },
-    #[command(skip)]
-    OutputsSwapWorkspaces { outputs: Option<[String; 2]> },
-    #[command(skip)]
-    OutputPower {
+    } => desktop.move_workspace_to_output(output.as_deref(), *direction)?,
+    OutputFocus [skip] (ACTIVATE) { direction: Direction }
+        => desktop.focus_output_direction(*direction),
+    OutputsSwapWorkspaces [skip] (ACTIVATE) { outputs: Option<[String; 2]> }
+        => desktop.swap_outputs_workspaces(outputs.as_ref())?,
+    OutputPower [skip] (WHILE_LOCKED) {
         mode: PowerMode,
         output: Option<String>,
     },
-    #[command(skip)]
-    OutputConfigure { output: OutputConfigPatch },
-    #[command(skip)]
-    OutputsConfigure { outputs: Vec<OutputConfigPatch> },
+    OutputConfigure [skip] { output: OutputConfigPatch },
+    OutputsConfigure [skip] { outputs: Vec<OutputConfigPatch> },
     /// Toggle, stash, or restore the global floating stash.
-    Floats {
-        #[serde(default)]
-        #[arg(value_enum, default_value_t)]
-        mode: FloatsOp,
-    },
-    #[command(skip)]
-    CursorWarp {
-        #[serde(default)]
-        target: WarpTarget,
-    },
-    #[command(skip)]
-    WindowGeometry { window: String, rect: Rect },
-    #[command(skip)]
-    TreeSet {
+    Floats (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode),
+    CursorWarp [skip] (ACTIVATE) { target: WarpTarget = default },
+    WindowGeometry [skip] (KEYBOARD_WARP) { window: String, rect: Rect }
+        => desktop.set_window_geometry(window, *rect)?,
+    TreeSet [skip] (KEYBOARD_WARP) {
         workspace: Option<u32>,
         root: TreeNodeSpec,
+    } => desktop.set_workspace_tree(*workspace, root)?,
+    BindingsPassthrough [skip] { mode: ToggleMode = default } => {
+        let next = mode.resolve(desktop.passthrough);
+        std::mem::replace(&mut desktop.passthrough, next) != next
     },
-    #[command(skip)]
-    BindingsPassthrough {
-        #[serde(default)]
-        mode: ToggleMode,
-    },
-    #[command(skip)]
-    Spawn { argv: Vec<String> },
+    Spawn [skip] { argv: Vec<String> },
     /// Subscribe to ordered revisioned state events.
-    Subscribe { topics: Vec<SubscribeTopic> },
+    Subscribe (WHILE_LOCKED) { topics: Vec<SubscribeTopic> },
     /// Reload configuration live.
     Reload {},
-    #[command(skip)]
-    Restart {
+    Restart [skip] {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary: Option<String>,
     },
@@ -425,27 +379,19 @@ pub enum Command {
 
 impl Command {
     pub fn is_allowed_when_locked(&self) -> bool {
-        matches!(
-            self,
-            Self::Get { .. } | Self::Subscribe { .. } | Self::OutputPower { .. }
-        )
+        self.policy().contains(CommandPolicy::WHILE_LOCKED)
     }
 
-    /// Default warp eligibility when executed by a keyboard binding without an explicit `warp` override.
     pub fn default_keyboard_warp(&self) -> bool {
-        !matches!(
-            self,
-            Self::Get { .. }
-                | Self::Subscribe { .. }
-                | Self::Spawn { .. }
-                | Self::OutputPower { .. }
-                | Self::OutputConfigure { .. }
-                | Self::OutputsConfigure { .. }
-                | Self::BindingsPassthrough { .. }
-                | Self::Reload {}
-                | Self::Restart { .. }
-                | Self::Exit {}
-        )
+        self.policy().contains(CommandPolicy::KEYBOARD_WARP)
+    }
+
+    pub(crate) fn raises_focused(&self) -> bool {
+        self.policy().contains(CommandPolicy::RAISE_FOCUSED)
+    }
+
+    pub fn clears_layer_defer(&self) -> bool {
+        self.policy().contains(CommandPolicy::CLEAR_DEFER)
     }
 
     pub fn validates_non_empty_argv(&self) -> Result<(), String> {
@@ -469,22 +415,22 @@ pub struct RequestEnvelope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorBody {
-    pub code: String,
+pub struct ErrorBody<S = String> {
+    pub code: S,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResponseEnvelope {
+pub struct ResponseEnvelope<S = String> {
     pub version: u32,
     pub id: u64,
     pub ok: bool,
-    pub instance: String,
+    pub instance: S,
     pub revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ErrorBody>,
+    pub error: Option<ErrorBody<S>>,
 }
 
 pub type CommandResult = Result<serde_json::Value, (&'static str, String)>;
@@ -495,45 +441,39 @@ pub struct Revision<'a> {
     pub number: u64,
 }
 
-impl Revision<'_> {
-    pub fn reply(self, id: u64, outcome: CommandResult) -> ResponseEnvelope {
+impl<'a> Revision<'a> {
+    pub fn reply(self, id: u64, outcome: CommandResult) -> ResponseEnvelope<&'a str> {
         let (result, error) = match outcome {
             Ok(value) => (Some(value), None),
-            Err((code, message)) => (
-                None,
-                Some(ErrorBody {
-                    code: code.into(),
-                    message,
-                }),
-            ),
+            Err((code, message)) => (None, Some(ErrorBody { code, message })),
         };
         ResponseEnvelope {
             version: IPC_PROTOCOL_VERSION,
             id,
             ok: error.is_none(),
-            instance: self.instance.into(),
+            instance: self.instance,
             revision: self.number,
             result,
             error,
         }
     }
 
-    pub fn event(self, name: &str, data: serde_json::Value) -> EventEnvelope {
+    pub fn event(self, name: &'a str, data: serde_json::Value) -> EventEnvelope<&'a str> {
         EventEnvelope {
             version: IPC_PROTOCOL_VERSION,
-            instance: self.instance.into(),
+            instance: self.instance,
             revision: self.number,
-            event: name.into(),
+            event: name,
             data,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventEnvelope {
+pub struct EventEnvelope<S = String> {
     pub version: u32,
-    pub instance: String,
+    pub instance: S,
     pub revision: u64,
-    pub event: String,
+    pub event: S,
     pub data: serde_json::Value,
 }

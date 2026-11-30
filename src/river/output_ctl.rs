@@ -1,3 +1,4 @@
+use super::objects::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -6,19 +7,6 @@ use wayland_client::{Proxy, WEnum};
 
 use crate::command::{OutputConfigPatch, OutputModeSpec, OutputTransform, PowerMode};
 use crate::model::DesktopState;
-use crate::protocol::wlr_output_management::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1;
-use crate::protocol::wlr_output_management::zwlr_output_configuration_v1::{
-    self, ZwlrOutputConfigurationV1,
-};
-use crate::protocol::wlr_output_management::zwlr_output_head_v1::{
-    self, AdaptiveSyncState, ZwlrOutputHeadV1,
-};
-use crate::protocol::wlr_output_management::zwlr_output_manager_v1::{self, ZwlrOutputManagerV1};
-use crate::protocol::wlr_output_management::zwlr_output_mode_v1::{self, ZwlrOutputModeV1};
-use crate::protocol::wlr_output_power_management::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
-use crate::protocol::wlr_output_power_management::zwlr_output_power_v1::{
-    self, Mode as WlrPowerMode, ZwlrOutputPowerV1,
-};
 use crate::river::RiverApp;
 
 #[derive(Debug, Default)]
@@ -58,8 +46,6 @@ pub struct WlOutputInfo {
 
 #[derive(Default)]
 pub struct OutputController {
-    pub manager: Option<ZwlrOutputManagerV1>,
-    pub power_manager: Option<ZwlrOutputPowerManagerV1>,
     pub serial: Option<u32>,
     pub heads: HashMap<ZwlrOutputHeadV1, WlrHeadInfo>,
     pub globals: HashMap<u32, WlOutputInfo>,
@@ -161,9 +147,7 @@ impl RiverApp {
         ipc_reply: Option<super::ReplyTo>,
     ) -> Result<(), String> {
         let ctl = &self.output_ctl;
-        if ctl.pending_batch.is_some() {
-            return Err("another output configuration transaction is already in flight".into());
-        }
+        require! { ctl.pending_batch.is_none() => "another output configuration transaction is already in flight"; }
         crate::config::validate_output_patches(&patches)?;
         for patch in &mut patches {
             if let Some(previous) = ctl.session_overrides.get(&patch.name) {
@@ -186,8 +170,9 @@ impl RiverApp {
         testing: bool,
     ) -> Result<(), String> {
         let ctl = &mut self.output_ctl;
-        let mgr = ctl
-            .manager
+        let mgr = self
+            .extensions
+            .output_manager
             .as_ref()
             .ok_or("zwlr_output_manager_v1 is not advertised")?;
         let serial = ctl
@@ -214,11 +199,9 @@ impl RiverApp {
                     .iter()
                     .find(|(_, mode)| *mode == spec)
                     .map(|(proxy, _)| proxy);
-                if found.is_none() && !head.modes.is_empty() {
-                    return Err(format!(
-                        "unsupported mode {}x{}@{}mHz for output '{name}'",
-                        spec.width, spec.height, spec.refresh_mhz
-                    ));
+                require! {
+                    found.is_some() || head.modes.is_empty() =>
+                        "unsupported mode {}x{}@{}mHz for output '{name}'", spec.width, spec.height, spec.refresh_mhz;
                 }
                 found
             } else {
@@ -227,8 +210,8 @@ impl RiverApp {
                     proxy
                 })
             };
-            if requested_vrr.is_some() && mgr.version() < 4 {
-                return Err("adaptive_sync requires zwlr_output_manager_v1 version 4".into());
+            require! {
+                requested_vrr.is_none() || mgr.version() >= 4 => "adaptive_sync requires zwlr_output_manager_v1 version 4";
             }
             if layout.enabled == Some(false) {
                 disabled.push(proxy);
@@ -242,9 +225,7 @@ impl RiverApp {
         if let Some((name, _)) = requested.first_key_value() {
             return Err(format!("unknown output '{name}'"));
         }
-        if enabled.is_empty() {
-            return Err("refusing configuration that disables the last enabled output".into());
-        }
+        require! { !enabled.is_empty() => "refusing configuration that disables the last enabled output"; }
         // Normalize every position before creating the protocol configuration.
         for (_, layout, _) in &mut enabled {
             let pos = layout.position.get_or_insert([0, 0]);
@@ -302,9 +283,9 @@ impl RiverApp {
         &mut self,
         batch: PendingOutputBatch,
         testing: bool,
-        event: zwlr_output_configuration_v1::Event,
+        event: ConfigEvent,
     ) {
-        use zwlr_output_configuration_v1::Event as E;
+        use ConfigEvent as E;
         if matches!(event, E::Succeeded) && testing {
             let reply = batch.ipc_reply.clone();
             if let Err(msg) = self.submit_output_batch(batch, false)
@@ -357,121 +338,65 @@ impl RiverApp {
     }
 }
 
-river_dispatch!(ZwlrOutputManagerV1, (), |state, _p, event, _d, _qh| {
-    match event {
-        zwlr_output_manager_v1::Event::Head { head } => {
-            state.output_ctl.heads.entry(head).or_insert_with(|| WlrHeadInfo {
+protocol_events! {
+    ZwlrOutputManagerV1 [()] |app, _, _, _| {
+        E::Head { head } => {
+            app.output_ctl.heads.entry(head).or_insert_with(|| WlrHeadInfo {
                 observed: OutputConfigPatch::initial_head(),
                 ..Default::default()
             });
         }
-        zwlr_output_manager_v1::Event::Done { serial } => {
-            state.output_ctl.serial = Some(serial);
-            state.apply_output_defaults();
+        E::Done { serial } => {
+            app.output_ctl.serial = Some(serial);
+            app.apply_output_defaults();
         }
-        _ => {}
-    }
-}, children: [
-    zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
-]);
-
-river_dispatch!(ZwlrOutputHeadV1, (), |state, proxy, event, _d, _qh| {
-    if let zwlr_output_head_v1::Event::Finished = event {
-        state.output_ctl.heads.remove(proxy);
-        if proxy.version() >= 3 { proxy.release(); }
-        return;
-    }
-
-    let Some(head) = state.output_ctl.heads.get_mut(proxy) else {
-        return;
-    };
-    match event {
-        zwlr_output_head_v1::Event::Name { name } => head.name = Some(name),
-        zwlr_output_head_v1::Event::Description { description } => {
-            head.description = description;
+    } => children [EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),]
+    ZwlrOutputHeadV1 [()] |app, proxy, _, _| {
+        E::Finished => {
+            app.output_ctl.heads.remove(proxy);
+            if proxy.version() >= 3 { proxy.release(); }
         }
-        zwlr_output_head_v1::Event::Mode { mode } => {
-            let owner = mode.data::<OnceLock<ZwlrOutputHeadV1>>().expect("mode registered with owner data");
-            let _ = owner.set(proxy.clone());
-            head.modes.entry(mode).or_default();
-        }
-        zwlr_output_head_v1::Event::Enabled { enabled } => head.observed.enabled = Some(enabled != 0),
-        zwlr_output_head_v1::Event::CurrentMode { mode } => head.current_mode = Some(mode),
-        zwlr_output_head_v1::Event::Position { x, y } => head.observed.position = Some([x, y]),
-        zwlr_output_head_v1::Event::Transform {
-            transform: WEnum::Value(t),
-        } => {
-            head.observed.transform = Some(t.into());
-        }
-        zwlr_output_head_v1::Event::Scale { scale } => head.observed.scale = Some(scale),
-        zwlr_output_head_v1::Event::AdaptiveSync {
-            state: WEnum::Value(s),
-        } => {
-            head.observed.adaptive_sync = Some(matches!(s, AdaptiveSyncState::Enabled));
-        }
-        _ => {}
-    }
-}, children: [
-    zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, OnceLock::<ZwlrOutputHeadV1>::new()),
-]);
-
-river_dispatch!(
-    ZwlrOutputModeV1,
-    OnceLock<ZwlrOutputHeadV1>,
-    |state, proxy, event, owner, _qh| {
-        use zwlr_output_mode_v1::Event as E;
-        let Some(head) = owner
-            .get()
-            .and_then(|id| state.output_ctl.heads.get_mut(id))
-        else {
-            return;
-        };
-        let modes = &mut head.modes;
-        let Some(m) = modes.get_mut(proxy) else {
-            return;
-        };
-        match event {
-            E::Size { width, height } => {
-                m.width = width;
-                m.height = height;
-            }
-            E::Refresh { refresh } => m.refresh_mhz = refresh,
-            E::Finished => {
-                modes.remove(proxy);
-                if proxy.version() >= 3 {
-                    proxy.release();
+        event => {
+            let Some(head) = app.output_ctl.heads.get_mut(proxy) else { return };
+            match event {
+                E::Name { name } => head.name = Some(name),
+                E::Description { description } => head.description = description,
+                E::Mode { mode } => {
+                    let owner = mode.data::<OnceLock<ZwlrOutputHeadV1>>().expect("mode registered with owner data");
+                    let _ = owner.set(proxy.clone());
+                    head.modes.entry(mode).or_default();
                 }
+                E::Enabled { enabled } => head.observed.enabled = Some(enabled != 0),
+                E::CurrentMode { mode } => head.current_mode = Some(mode),
+                E::Position { x, y } => head.observed.position = Some([x, y]),
+                E::Transform { transform: WEnum::Value(t) } => head.observed.transform = Some(t.into()),
+                E::Scale { scale } => head.observed.scale = Some(scale),
+                E::AdaptiveSync { state: WEnum::Value(s) } =>
+                    head.observed.adaptive_sync = Some(matches!(s, AdaptiveSyncState::Enabled)),
+                _ => {}
             }
-            _ => {}
+        }
+    } => children [EVT_MODE_OPCODE => (ZwlrOutputModeV1, OnceLock::<ZwlrOutputHeadV1>::new()),]
+    ZwlrOutputModeV1 [OnceLock<ZwlrOutputHeadV1>] |app, proxy, owner, _|
+        [let head = owner.get().and_then(|id| app.output_ctl.heads.get_mut(id))]
+        [let mode = head.modes.get_mut(proxy)] {
+        E::Size { width, height } => (mode.width, mode.height) = (width, height),
+        E::Refresh { refresh } => mode.refresh_mhz = refresh,
+        E::Finished => {
+            head.modes.remove(proxy);
+            if proxy.version() >= 3 { proxy.release(); }
         }
     }
-);
-
-river_dispatch!(
-    ZwlrOutputConfigurationV1,
-    bool,
-    |state, proxy, event, testing, _qh| {
-        proxy.destroy();
-        if let Some(batch) = state.output_ctl.pending_batch.take() {
-            state.finish_output_batch(batch, *testing, event);
-            state.apply_output_defaults();
+    ZwlrOutputConfigurationV1 [bool] |app, config, testing, _| {
+        event => {
+            config.destroy();
+            if let Some(batch) = app.output_ctl.pending_batch.take() {
+                app.finish_output_batch(batch, *testing, event);
+                app.apply_output_defaults();
+            }
         }
     }
-);
-
-river_dispatch!(
-    ZwlrOutputPowerV1,
-    u32,
-    |state, _p, event, wl_global, _qh| {
-        if let zwlr_output_power_v1::Event::Mode {
-            mode: WEnum::Value(m),
-        } = event
-            && let Some(out) = state.output_ctl.globals.get_mut(wl_global)
-        {
-            out.on = matches!(m, WlrPowerMode::On);
-        }
+    ZwlrOutputPowerV1 [u32] |app, _, global, _| [let out = app.output_ctl.globals.get_mut(global)] {
+        E::Mode { mode: WEnum::Value(m) } => out.on = matches!(m, WlrPowerMode::On),
     }
-);
-
-wayland_client::delegate_noop!(RiverApp: ignore ZwlrOutputConfigurationHeadV1);
-wayland_client::delegate_noop!(RiverApp: ignore ZwlrOutputPowerManagerV1);
+}
