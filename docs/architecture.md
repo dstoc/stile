@@ -1,35 +1,11 @@
-# Stile Architecture
+# Window-policy core
 
-Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manager_v1` v6) written in Rust (`edition = 2024`, toolchain `1.98.1`). River owns display scanout, DRM/VKMS/headless backends, input devices, layer-shell surfaces, clipboard/data-control, lock rendering, and Xwayland; Stile owns workspace/tree layout, focus and pointer-interaction policy, TOML configuration, IPC control, and session lifecycle coordination.
+River owns Wayland clients, output discovery, input delivery and rendering. Stile retains the split-tree, navigation, floating and workspace model under `src/model/`. The existing model computes the scene used by both presentation and queries. The branch removes the restart checkpoint.
 
-## Module Map
+The adapter in `src/river/` listens to River's window-manager, pointer-binding and XKB binding protocols and to `wl_output` names. Window-manager events feed model state. A manage cycle applies queued commands, proposes dimensions, updates fullscreen state, and reconciles focus and input bindings. A render cycle shows and orders visible surfaces, positions them and clips tiled clients that exceed the allocation. The entire output rectangle is available for layout. Each seat receives the configured press chords. The compositor's lock events gate ordinary input commands.
 
-- [src/model/](file:///home/user/stile/src/model/mod.rs) — Pure in-memory policy state (`DesktopState`), binary/n-ary split trees (`tree.rs`), workspace assignment and output hotplug parking (`workspaces.rs`), directional navigation/move/wrap (`navigation.rs`), floats and global stash (`floating.rs`), command/rule policy and warp scheduling (`policy.rs`), JSON restart checkpoint/reconcile (`checkpoint.rs`), and JSON query formatting (`query.rs`).
-- [src/interaction.rs](file:///home/user/stile/src/interaction.rs) — Pointer move/resize grab state machine, tiled drag center/edge drop previews, and ancestor divider capture.
-- [src/river/](file:///home/user/stile/src/river/mod.rs) — Event loop (`calloop` + `calloop-wayland-source`) driving River Wayland protocols:
-  - [dispatch.rs](file:///home/user/stile/src/river/dispatch.rs): Wayland registry and window, output, seat and pointer events. Each `SeatProxyEntry` owns its layer-shell and XKB objects, binding slots, focus deferral and applied cursor theme.
-  - [manage.rs](file:///home/user/stile/src/river/manage.rs): Manage/render phase sequencing (`manage_finish` / `render_finish`), SSD + clip boxes, fullscreen transient-dialog demotion, live reload, and delayed pointer warp.
-  - [bindings.rs](file:///home/user/stile/src/river/bindings.rs): `river_xkb_bindings_v1` physical press/release tracking, held-binding retention across reload, `calloop::timer` repeat, single-fire armed cleanup, modifier watch, and `river_layer_shell_v1` non-exclusive areas and focus deferral.
-  - [input_ctl.rs](file:///home/user/stile/src/river/input_ctl.rs): `river_input_manager_v1` repeat rate/delay, `river_xkb_config_v1` NUL-terminated sealed `memfd` keymap upload, `river_libinput_config_v1` touchpad settings, and `set_xcursor_theme`.
-  - [output_ctl.rs](file:///home/user/stile/src/river/output_ctl.rs): `zwlr_output_manager_v1` batch test/apply. Both phases resolve requested fields, saved session overrides and advertised state against the latest heads and serial, then validate the enabled layout and normalize its coordinates. Soft power uses `zwlr_output_power_manager_v1`.
-  - [preview.rs](file:///home/user/stile/src/river/preview.rs): Compositor-positioned single-pixel drop-preview shell surface.
-- [src/ipc.rs](file:///home/user/stile/src/ipc.rs) — Local Unix stream socket (`0700` dir / `0600` socket), `256 KiB` request cap, ordered revisioned `subscribe` streams with `64`-message bounded outbound queue dropping slow subscribers.
-- [src/config.rs](file:///home/user/stile/src/config.rs), [src/command.rs](file:///home/user/stile/src/command.rs), [src/cli.rs](file:///home/user/stile/src/cli.rs) — Strict `version = 1` TOML parser/validator, press/release actions and passthrough membership indexed by normalized chord, typed `Command` model shared by TOML bindings and JSON IPC, and `clap` CLI.
-- [src/session.rs](file:///home/user/stile/src/session.rs) — Desktop vs. nested startup/reload hooks and activation environment import.
+A seat tracks its pointer position and active operation. River supplies cumulative deltas. Tiled moves commit on release, while floating geometry and split dividers update during the drag. A lock, a disappearing target or removal of the seat cancels the grab.
 
-## Sequencing & Session Boundaries
+The command schema supplies the types for both TOML key bindings and JSON requests. The socket keeps the line-based protocol, per-user permissions and record bounds. The CLI sends one command and reads one response. There is no subscription stream in this profile.
 
-- Window management mutations run inside River's manage phase (`on_manage_start` -> `manage_finish`) and surface geometry/stacking/visibility/clipping commit during render (`on_render_start` -> `render_finish`). IPC reads (`get`, `subscribe`) answer immediately outside manage; output configuration runs asynchronously via `zwlr_output_manager_v1` `test` then `apply`.
-- `SessionMode::Nested` skips global D-Bus/systemd environment import, `session.exec`, and `session.exec_always`.
-- When locked (`SessionLocked`), Stile drains armed `cleanup = true` release bindings once, cancels active grabs/repeats, disables normal key/pointer bindings, and restricts IPC to read queries and narrow output-power wake actions.
-
-## River 0.5.2 Baseline Limitations
-
-- River `0.5.2` does not emit window manager events for `xdg-activation` requests on existing windows; newly launched apps focus normally on active workspaces, while focusing an already-running window requires explicit focus (`stile focus --window <id>`).
-- River `0.5.2` does not advertise `zwp_keyboard_shortcuts_inhibit_manager_v1`; `capabilities.shortcuts_inhibit` is reported `false`, and shortcut suppression uses manual `bindings passthrough`.
-
-## Code Size
-
-- Production Rust (`src/**/*.rs`): **24 files**, **9,146 code lines** (**9,835 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **896 physical lines**).
-- Non-Rust production helper ([examples/display.sh](file:///home/user/stile/examples/display.sh)): **14 code lines** (**15 physical lines**).
-- Total counted production LOC: **9,160 code lines** (cap: 10,000; max file cap: 1,000).
+The branch has 4,554 counted production lines and 4,888 physical Rust lines. The largest production file is `src/model/policy.rs` at 657 physical lines.

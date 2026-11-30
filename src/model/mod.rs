@@ -1,4 +1,3 @@
-pub mod checkpoint;
 pub mod floating;
 pub mod navigation;
 pub mod policy;
@@ -42,8 +41,6 @@ pub struct WindowRecord {
     pub tiling_anchor: Option<TilingAnchor>,
     pub desired_fullscreen: bool,
     pub observed_dimensions: Option<(i32, i32)>,
-    pub min_size: (i32, i32),
-    pub max_size: (i32, i32),
     pub rules_applied: bool,
 }
 
@@ -67,8 +64,6 @@ impl WindowRecord {
             tiling_anchor: None,
             desired_fullscreen: false,
             observed_dimensions: None,
-            min_size: (0, 0),
-            max_size: (0, 0),
             rules_applied,
         }
     }
@@ -79,6 +74,13 @@ impl WindowRecord {
                 Some(workspace)
             }
             Placement::Stashed => None,
+        }
+    }
+
+    pub(crate) fn tiled_node_on(&self, ws: u32) -> Option<NodeId> {
+        match self.placement {
+            Placement::Tiled { workspace, node } if ws == workspace => Some(node),
+            _ => None,
         }
     }
 

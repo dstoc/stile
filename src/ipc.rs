@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -8,11 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustix::process::getuid;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::command::{
-    Command, EventEnvelope, IPC_PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope, SubscribeTopic,
-};
+use crate::command::{IPC_PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope};
 
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 pub const MAX_OUTBOUND_MESSAGES: usize = 64;
@@ -30,17 +28,16 @@ pub fn resolve_socket_path(cli_socket: Option<&Path>) -> Result<PathBuf, String>
         .map_err(|_| "XDG_RUNTIME_DIR is not set (pass --socket or set STILE_SOCKET)")?;
     let display = env::var("WAYLAND_DISPLAY")
         .map_err(|_| "WAYLAND_DISPLAY is not set (pass --socket or set STILE_SOCKET)")?;
-    if display.is_empty() || display.contains('/') {
-        return Err(format!("invalid WAYLAND_DISPLAY '{display}'"));
-    }
-    Ok(PathBuf::from(runtime)
-        .join(format!("stile-{display}"))
-        .join("stile.sock"))
+    socket_path(&runtime, &display)
 }
 
 pub fn default_server_socket_path(wayland_display: &str) -> Result<PathBuf, String> {
     let runtime = env::var("XDG_RUNTIME_DIR")
         .map_err(|_| "XDG_RUNTIME_DIR must be set to create the Stile socket".to_owned())?;
+    socket_path(&runtime, wayland_display)
+}
+
+fn socket_path(runtime: &str, wayland_display: &str) -> Result<PathBuf, String> {
     if wayland_display.is_empty() || wayland_display.contains('/') {
         return Err(format!("invalid WAYLAND_DISPLAY '{wayland_display}'"));
     }
@@ -55,7 +52,6 @@ pub struct IpcClientConn {
     read_buf: Vec<u8>,
     write_buf: VecDeque<Vec<u8>>,
     write_offset: usize,
-    pub subscribed: Option<BTreeSet<SubscribeTopic>>,
     pub closed: bool,
 }
 
@@ -68,7 +64,6 @@ impl IpcClientConn {
             read_buf: Vec::new(),
             write_buf: VecDeque::new(),
             write_offset: 0,
-            subscribed: None,
             closed: false,
         })
     }
@@ -222,18 +217,12 @@ impl IpcServer {
 
     pub fn accept_pending(&mut self) -> Vec<(u64, Arc<UnixStream>)> {
         let mut accepted = Vec::new();
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let id = self.next_client_id;
-                    self.next_client_id += 1;
-                    if let Ok(conn) = IpcClientConn::new(id, stream) {
-                        accepted.push((id, Arc::clone(&conn.stream)));
-                        self.clients.push(conn);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+        while let Ok((stream, _)) = self.listener.accept() {
+            let id = self.next_client_id;
+            self.next_client_id += 1;
+            if let Ok(conn) = IpcClientConn::new(id, stream) {
+                accepted.push((id, Arc::clone(&conn.stream)));
+                self.clients.push(conn);
             }
         }
         accepted
@@ -244,20 +233,17 @@ impl IpcServer {
         let mut requests = Vec::new();
         for conn in &mut self.clients {
             for item in conn.read_lines() {
-                match item {
-                    Ok(line) => match parse_request_line(&line) {
-                        Ok(req) => requests.push(IncomingRequest {
-                            client_id: conn.id,
-                            request: req,
-                        }),
-                        Err((req_id, code, msg)) => enqueue_json(
-                            conn,
-                            &ResponseEnvelope::err(req_id, instance_id, revision, code, msg),
-                        ),
-                    },
-                    Err(msg) => enqueue_json(
+                let parsed = item
+                    .map_err(|msg| (0, "invalid_request", msg))
+                    .and_then(|line| parse_request_line(&line));
+                match parsed {
+                    Ok(request) => requests.push(IncomingRequest {
+                        client_id: conn.id,
+                        request,
+                    }),
+                    Err((id, code, message)) => enqueue_json(
                         conn,
-                        &ResponseEnvelope::err(0, instance_id, revision, "invalid_request", msg),
+                        &ResponseEnvelope::err(id, instance_id, revision, code, message),
                     ),
                 }
             }
@@ -274,62 +260,6 @@ impl IpcServer {
         if let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) {
             enqueue_json(conn, resp);
             conn.flush_writes();
-        }
-        self.clients.retain(|c| !c.closed);
-    }
-
-    pub fn register_subscription(
-        &mut self,
-        client_id: u64,
-        topics: Vec<SubscribeTopic>,
-        instance_id: &str,
-        revision: u64,
-        snapshot: Value,
-    ) {
-        let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) else {
-            return;
-        };
-        conn.subscribed = Some(topics.into_iter().collect());
-        enqueue_json(
-            conn,
-            &EventEnvelope {
-                version: IPC_PROTOCOL_VERSION,
-                instance: instance_id.to_owned(),
-                revision,
-                event: "snapshot".to_owned(),
-                data: snapshot,
-            },
-        );
-        conn.flush_writes();
-        self.clients.retain(|c| !c.closed);
-    }
-
-    pub fn publish_event(
-        &mut self,
-        topic: SubscribeTopic,
-        event_name: &str,
-        instance_id: &str,
-        revision: u64,
-        data: Value,
-    ) {
-        let env = EventEnvelope {
-            version: IPC_PROTOCOL_VERSION,
-            instance: instance_id.to_owned(),
-            revision,
-            event: event_name.to_owned(),
-            data,
-        };
-        let Ok(mut bytes) = serde_json::to_vec(&env) else {
-            return;
-        };
-        bytes.push(b'\n');
-        for conn in &mut self.clients {
-            if let Some(topics) = &conn.subscribed
-                && (topics.is_empty() || topics.contains(&topic))
-            {
-                conn.enqueue_line(bytes.clone());
-                conn.flush_writes();
-            }
         }
         self.clients.retain(|c| !c.closed);
     }
@@ -373,15 +303,6 @@ pub fn parse_request_line(line: &str) -> Result<RequestEnvelope, (u64, &'static 
     req.command
         .validates_non_empty_argv()
         .map_err(|e| (req.id, "invalid_request", e))?;
-    if let Command::OutputsConfigure { outputs } = &req.command
-        && outputs.is_empty()
-    {
-        return Err((
-            req.id,
-            "invalid_request",
-            "outputs array must not be empty".into(),
-        ));
-    }
     Ok(req)
 }
 
@@ -417,43 +338,4 @@ pub fn send_request(socket: &Path, req: &RequestEnvelope) -> Result<ResponseEnve
         return Err("connection closed before receiving IPC response".into());
     }
     serde_json::from_str(&resp_line).map_err(|e| format!("invalid response JSON: {e}"))
-}
-
-pub fn subscribe_stream(
-    socket: &Path,
-    topics: Vec<SubscribeTopic>,
-    mut on_line: impl FnMut(&str) -> bool,
-) -> Result<(), String> {
-    let req = RequestEnvelope {
-        version: IPC_PROTOCOL_VERSION,
-        id: 1,
-        command: Command::Subscribe { topics },
-        warp: None,
-    };
-    let mut reader = connect_and_write(socket, &req)?;
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        let n = reader
-            .read_line(&mut buf)
-            .map_err(|e| format!("subscription read error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = buf.trim_end_matches(['\r', '\n']);
-        if !trimmed.is_empty() && !on_line(trimmed) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-pub fn transport_error_json(id: u64, code: &str, msg: &str) -> String {
-    serde_json::to_string(&json!({
-        "version": IPC_PROTOCOL_VERSION,
-        "id": id,
-        "ok": false,
-        "error": { "code": code, "message": msg }
-    }))
-    .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
 }

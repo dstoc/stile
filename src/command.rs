@@ -166,52 +166,6 @@ pub enum QueryKind {
     Focused,
     Floats,
     Config,
-    Capabilities,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SubscribeTopic {
-    Focus,
-    Workspace,
-    Output,
-    Window,
-    Modifiers,
-    Lock,
-    Passthrough,
-    Config,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OutputTransform {
-    #[serde(rename = "normal")]
-    Normal,
-    #[serde(rename = "90")]
-    Rotate90,
-    #[serde(rename = "180")]
-    Rotate180,
-    #[serde(rename = "270")]
-    Rotate270,
-    #[serde(rename = "flipped")]
-    Flipped,
-    #[serde(rename = "flipped-90")]
-    Flipped90,
-    #[serde(rename = "flipped-180")]
-    Flipped180,
-    #[serde(rename = "flipped-270")]
-    Flipped270,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -293,45 +247,6 @@ impl<'de> Deserialize<'de> for WorkspaceTarget {
             }
         }
         deserializer.deserialize_any(Visitor)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputModeSpec {
-    pub width: i32,
-    pub height: i32,
-    pub refresh_mhz: i32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputConfigPatch {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<OutputModeSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<[i32; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transform: Option<OutputTransform>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adaptive_sync: Option<bool>,
-}
-
-impl OutputConfigPatch {
-    pub(crate) fn inherit(&mut self, previous: &Self) {
-        self.enabled = self.enabled.or(previous.enabled);
-        self.position = self.position.or(previous.position);
-        self.scale = self.scale.or(previous.scale);
-        self.transform = self.transform.or(previous.transform);
-        self.adaptive_sync = self.adaptive_sync.or(previous.adaptive_sync);
-        if self.mode.is_none() {
-            self.mode.clone_from(&previous.mode);
-        }
     }
 }
 
@@ -420,17 +335,6 @@ pub enum Command {
         #[serde(default)]
         outputs: Option<[String; 2]>,
     },
-    OutputPower {
-        mode: PowerMode,
-        #[serde(default)]
-        output: Option<String>,
-    },
-    OutputConfigure {
-        output: OutputConfigPatch,
-    },
-    OutputsConfigure {
-        outputs: Vec<OutputConfigPatch>,
-    },
     Floats {
         #[serde(default)]
         mode: FloatsOp,
@@ -455,23 +359,12 @@ pub enum Command {
     Spawn {
         argv: Vec<String>,
     },
-    Subscribe {
-        topics: Vec<SubscribeTopic>,
-    },
-    Reload {},
-    Restart {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        binary: Option<String>,
-    },
     Exit {},
 }
 
 impl Command {
     pub fn is_allowed_when_locked(&self) -> bool {
-        matches!(
-            self,
-            Self::Get { .. } | Self::Subscribe { .. } | Self::OutputPower { .. }
-        )
+        matches!(self, Self::Get { .. })
     }
 
     /// Default warp eligibility when executed by a keyboard binding without an explicit `warp` override.
@@ -479,14 +372,8 @@ impl Command {
         !matches!(
             self,
             Self::Get { .. }
-                | Self::Subscribe { .. }
                 | Self::Spawn { .. }
-                | Self::OutputPower { .. }
-                | Self::OutputConfigure { .. }
-                | Self::OutputsConfigure { .. }
                 | Self::BindingsPassthrough { .. }
-                | Self::Reload {}
-                | Self::Restart { .. }
                 | Self::Exit {}
         )
     }
@@ -563,13 +450,4 @@ impl ResponseEnvelope {
             }),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventEnvelope {
-    pub version: u32,
-    pub instance: String,
-    pub revision: u64,
-    pub event: String,
-    pub data: serde_json::Value,
 }

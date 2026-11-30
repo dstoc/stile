@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::command::{Axis, Rect, TreeNodeSpec};
 
@@ -54,6 +54,13 @@ impl SplitTree {
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id)
+    }
+
+    pub(crate) fn parent_axis(&self, id: NodeId) -> Option<Axis> {
+        match &self.node(self.node(id)?.parent?)?.kind {
+            NodeKind::Split { axis, .. } => Some(*axis),
+            _ => None,
+        }
     }
 
     pub fn first_leaf(&self) -> Option<NodeId> {
@@ -120,17 +127,14 @@ impl SplitTree {
         }
     }
 
+    fn insert_node(&mut self, id: NodeId, parent: Option<NodeId>, kind: NodeKind) {
+        self.nodes.insert(id, Node { id, parent, kind });
+    }
+
     pub fn insert_root_leaf(&mut self, id: NodeId, window: WindowId) -> NodeId {
         assert!(self.root.is_none(), "insert_root_leaf on non-empty tree");
         self.root = Some(id);
-        self.nodes.insert(
-            id,
-            Node {
-                id,
-                parent: None,
-                kind: NodeKind::Leaf { window },
-            },
-        );
+        self.insert_node(id, None, NodeKind::Leaf { window });
         id
     }
 
@@ -173,26 +177,13 @@ impl SplitTree {
         if self.nodes.contains_key(&leaf_id) {
             return Err("leaf node id already in tree".into());
         }
-        self.nodes.insert(
-            leaf_id,
-            Node {
-                id: leaf_id,
-                parent: None,
-                kind: NodeKind::Leaf { window },
-            },
-        );
+        self.insert_node(leaf_id, None, NodeKind::Leaf { window });
 
         let target_parent = self.nodes[&target].parent;
-        let can_reuse_parent = !force_new_split
-            && target_parent.is_some_and(|pid| {
-                matches!(
-                    self.nodes.get(&pid).map(|n| &n.kind),
-                    Some(NodeKind::Split { axis: pax, .. }) if *pax == axis
-                )
-            });
-
-        if can_reuse_parent {
-            let pid = target_parent.unwrap();
+        if !force_new_split
+            && self.parent_axis(target) == Some(axis)
+            && let Some(pid) = target_parent
+        {
             self.nodes.get_mut(&leaf_id).unwrap().parent = Some(pid);
             let children = self.children_mut(pid);
             let idx = children
@@ -221,14 +212,7 @@ impl SplitTree {
             .map(|node| SplitChild { node, weight: 1.0 })
             .collect();
 
-        self.nodes.insert(
-            split_id,
-            Node {
-                id: split_id,
-                parent: target_parent,
-                kind: NodeKind::Split { axis, children },
-            },
-        );
+        self.insert_node(split_id, target_parent, NodeKind::Split { axis, children });
         self.nodes.get_mut(&target).unwrap().parent = Some(split_id);
         self.nodes.get_mut(&leaf_id).unwrap().parent = Some(split_id);
         self.replace_slot(target_parent, target, split_id);
@@ -337,94 +321,78 @@ impl SplitTree {
         known_window: impl Fn(&str) -> bool,
         alloc_id: &mut impl FnMut() -> NodeId,
     ) -> Result<Self, String> {
-        struct Builder<'a, M, A> {
-            tree: SplitTree,
-            leaf_ids: &'a BTreeMap<WindowId, NodeId>,
-            missing_err: M,
-            seen: BTreeSet<WindowId>,
-            alloc_id: A,
-        }
-        impl<M: Fn(&str) -> String, A: FnMut() -> NodeId> Builder<'_, M, A> {
-            fn build(
-                &mut self,
-                spec: &TreeNodeSpec,
-                parent: Option<NodeId>,
-            ) -> Result<NodeId, String> {
-                if let Some(w) = spec.weight()
-                    && (!w.is_finite() || w <= 0.0)
-                {
-                    return Err(format!("invalid weight {w}: must be finite and > 0"));
-                }
-                let (id, kind) = match spec {
-                    TreeNodeSpec::Leaf { window, .. } => {
-                        if !self.seen.insert(window.clone()) {
-                            return Err(format!("duplicate window '{window}' in tree"));
-                        }
-                        let &id = self
-                            .leaf_ids
-                            .get(window)
-                            .ok_or_else(|| (self.missing_err)(window))?;
-                        (
-                            id,
-                            NodeKind::Leaf {
-                                window: window.clone(),
-                            },
-                        )
-                    }
-                    TreeNodeSpec::Split { axis, children, .. } => {
-                        if children.len() < 2 {
-                            return Err(format!(
-                                "split must have at least 2 children (got {})",
-                                children.len()
-                            ));
-                        }
-                        let id = (self.alloc_id)();
-                        let built = children
-                            .iter()
-                            .map(|ch| {
-                                Ok(SplitChild {
-                                    node: self.build(ch, Some(id))?,
-                                    weight: ch.weight().unwrap_or(1.0),
-                                })
-                            })
-                            .collect::<Result<Vec<_>, String>>()?;
-                        (
-                            id,
-                            NodeKind::Split {
-                                axis: *axis,
-                                children: built,
-                            },
-                        )
-                    }
-                };
-                self.tree.nodes.insert(id, Node { id, parent, kind });
-                Ok(id)
-            }
-        }
-
-        let mut b = Builder {
-            tree: Self::default(),
-            leaf_ids,
-            missing_err: |w: &str| {
-                if known_window(w) {
+        let mut tree = Self::default();
+        let mut remaining = leaf_ids.clone();
+        let mut claim = |w: &str| {
+            remaining.remove(w).ok_or_else(|| {
+                if leaf_ids.contains_key(w) {
+                    format!("duplicate window '{w}' in tree")
+                } else if known_window(w) {
                     format!("window '{w}' is not tiled on workspace {ws_num}")
                 } else {
                     format!("unknown window '{w}'")
                 }
-            },
-            seen: BTreeSet::new(),
-            alloc_id,
+            })
         };
-        let root = b.build(spec, None)?;
-        for w in leaf_ids.keys() {
-            if !b.seen.contains(w) {
-                return Err(format!(
-                    "tiled window '{w}' on workspace {ws_num} is missing from tree"
-                ));
+        tree.root = Some(tree.build_spec(spec, None, &mut claim, alloc_id)?);
+        if let Some((w, _)) = remaining.first_key_value() {
+            return Err(format!(
+                "tiled window '{w}' on workspace {ws_num} is missing from tree"
+            ));
+        }
+        Ok(tree)
+    }
+
+    fn build_spec(
+        &mut self,
+        spec: &TreeNodeSpec,
+        parent: Option<NodeId>,
+        claim: &mut impl FnMut(&str) -> Result<NodeId, String>,
+        alloc: &mut impl FnMut() -> NodeId,
+    ) -> Result<NodeId, String> {
+        if let Some(w) = spec.weight()
+            && (!w.is_finite() || w <= 0.0)
+        {
+            return Err(format!("invalid weight {w}: must be finite and > 0"));
+        }
+        match spec {
+            TreeNodeSpec::Leaf { window, .. } => {
+                let id = claim(window)?;
+                self.insert_node(
+                    id,
+                    parent,
+                    NodeKind::Leaf {
+                        window: window.clone(),
+                    },
+                );
+                Ok(id)
+            }
+            TreeNodeSpec::Split { axis, children, .. } => {
+                if children.len() < 2 {
+                    return Err(format!(
+                        "split must have at least 2 children (got {})",
+                        children.len()
+                    ));
+                }
+                let id = alloc();
+                let mut built = Vec::with_capacity(children.len());
+                for child in children {
+                    built.push(SplitChild {
+                        node: self.build_spec(child, Some(id), claim, alloc)?,
+                        weight: child.weight().unwrap_or(1.0),
+                    });
+                }
+                self.insert_node(
+                    id,
+                    parent,
+                    NodeKind::Split {
+                        axis: *axis,
+                        children: built,
+                    },
+                );
+                Ok(id)
             }
         }
-        b.tree.root = Some(root);
-        Ok(b.tree)
     }
 
     pub fn set_divider_from_snapshot(

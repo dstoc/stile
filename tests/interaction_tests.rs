@@ -38,7 +38,7 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     s.add_window("a".into(), None, None, None);
     s.add_window("b".into(), None, None, None);
 
-    let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
+    let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 500 }).unwrap();
     let tree_before = s.workspaces[&1].tree.clone();
 
     // Drag to center of "b" (around x=1440, y=540 -> dx=1240, dy=40).
@@ -47,12 +47,10 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     assert_eq!(s.workspaces[&1].tree, tree_before);
     if let ActiveGrab::TiledDrag {
         drop_target: Some(DropTarget::Node { edge, .. }),
-        preview_rect: Some(pr),
         ..
     } = &grab
     {
         assert_eq!(*edge, DropEdge::Center);
-        assert_eq!(*pr, Rect::new(960, 0, 960, 1080));
     } else {
         panic!("expected center drop target");
     }
@@ -66,7 +64,7 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     assert_eq!(layout[1].0, "a");
 
     // Drag "b" to bottom edge of "a" (now at x=1440, y=1000).
-    let mut grab2 = begin_grab(&s, "b", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
+    let mut grab2 = begin_grab(&s, "b", GestureKind::Move, Point { x: 200, y: 500 }).unwrap();
     assert!(update_grab(&mut s, &mut grab2, 1240, 500));
     assert!(finish_grab(&mut s, grab2));
     common::check_invariants(&s).unwrap();
@@ -84,7 +82,7 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
     s.add_window("b".into(), None, None, None);
 
     // Drag "a" onto empty DP-2 (x=2100, y=300).
-    let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 300 }, None).unwrap();
+    let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 300 }).unwrap();
     assert!(update_grab(&mut s, &mut grab, 1900, 0));
     assert!(finish_grab(&mut s, grab));
     common::check_invariants(&s).unwrap();
@@ -95,8 +93,7 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
 
     // Close target mid-drag -> update returns false and cancel does not restore closed window.
     s.add_window("c".into(), None, None, None);
-    let mut grab2 =
-        begin_grab(&s, "c", GestureKind::Move, Point { x: 2100, y: 300 }, None).unwrap();
+    let mut grab2 = begin_grab(&s, "c", GestureKind::Move, Point { x: 2100, y: 300 }).unwrap();
     s.remove_window("c");
     assert!(!update_grab(&mut s, &mut grab2, 100, 100));
     cancel_grab(&mut s, grab2);
@@ -124,14 +121,7 @@ fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
         .compute_layout(Rect::new(0, 0, 1920, 1080));
     // Pointer near top-left corner of "c" (c is at x=960..1920, y=540..1080):
     // top-left quadrant picks left horiz divider (between a and [b,c]) and top vert divider (between b and c).
-    let mut grab = begin_grab(
-        &s,
-        "c",
-        GestureKind::Resize,
-        Point { x: 1000, y: 600 },
-        None,
-    )
-    .unwrap();
+    let mut grab = begin_grab(&s, "c", GestureKind::Resize, Point { x: 1000, y: 600 }).unwrap();
     assert!(update_grab(&mut s, &mut grab, 200, 100));
     let mid = s.workspaces[&1]
         .tree
@@ -177,7 +167,7 @@ fn float_move_and_resize_from_chosen_corner() {
     let start_rect = s.windows["f"].float_rect.unwrap();
 
     // Move by (50, -30) and cancel -> restores start_rect.
-    let mut mgrab = begin_grab(&s, "f", GestureKind::Move, start_rect.center(), None).unwrap();
+    let mut mgrab = begin_grab(&s, "f", GestureKind::Move, start_rect.center()).unwrap();
     assert!(update_grab(&mut s, &mut mgrab, 50, -30));
     assert_eq!(
         s.windows["f"].float_rect.unwrap(),
@@ -196,7 +186,7 @@ fn float_move_and_resize_from_chosen_corner() {
         x: start_rect.right() - 10,
         y: start_rect.bottom() - 10,
     };
-    let mut rgrab = begin_grab(&s, "f", GestureKind::Resize, corner, None).unwrap();
+    let mut rgrab = begin_grab(&s, "f", GestureKind::Resize, corner).unwrap();
     assert!(update_grab(&mut s, &mut rgrab, 100, 50));
     assert_eq!(
         s.windows["f"].float_rect.unwrap(),
