@@ -14,7 +14,7 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
   - [output_ctl.rs](file:///home/user/stile/src/river/output_ctl.rs): `zwlr_output_manager_v1` batch test/apply with nonnegative coordinate normalization and Xwayland checks, plus `zwlr_output_power_manager_v1`.
   - [preview.rs](file:///home/user/stile/src/river/preview.rs): Compositor-positioned single-pixel drop-preview shell surface.
 - [src/ipc.rs](file:///home/user/stile/src/ipc.rs) — Local Unix stream socket (`0700` dir / `0600` socket), `256 KiB` request cap, ordered revisioned `subscribe` streams with `64`-message bounded outbound queue dropping slow subscribers.
-- [src/config.rs](file:///home/user/stile/src/config.rs), [src/command.rs](file:///home/user/stile/src/command.rs), [src/cli.rs](file:///home/user/stile/src/cli.rs) — Strict `version = 1` TOML parser/validator, typed `Command` model shared by TOML bindings and JSON IPC, and `clap` CLI.
+- [src/config.rs](file:///home/user/stile/src/config.rs), [src/command.rs](file:///home/user/stile/src/command.rs), [src/cli.rs](file:///home/user/stile/src/cli.rs) — Strict `version = 1` TOML parser/validator, press/release actions and passthrough membership indexed by normalized chord, typed `Command` model shared by TOML bindings and JSON IPC, and `clap` CLI.
 - [src/session.rs](file:///home/user/stile/src/session.rs) — Desktop vs. nested startup/reload hooks and activation environment import.
 
 ## Sequencing & Session Boundaries
@@ -30,6 +30,6 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## Code Size
 
-- Production Rust (`src/**/*.rs`): **24 files**, **9,321 code lines** (**10,033 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **908 physical lines**).
+- Production Rust (`src/**/*.rs`): **24 files**, **9,276 code lines** (**9,983 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **916 physical lines**).
 - Non-Rust production helper ([examples/display.sh](file:///home/user/stile/examples/display.sh)): **14 code lines** (**15 physical lines**).
-- Total counted production LOC: **9,335 code lines** (cap: 10,000; max file cap: 1,000).
+- Total counted production LOC: **9,290 code lines** (cap: 10,000; max file cap: 1,000).

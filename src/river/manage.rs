@@ -13,9 +13,7 @@ use crate::protocol::river_window_management_v1::{
     river_seat_v1::Modifiers,
     river_window_v1::{Capabilities, Edges},
 };
-use crate::river::bindings::{
-    BindingSlot, PendingKeyEvent, escape_chord, find_press, find_release, is_passthrough_chord,
-};
+use crate::river::bindings::{BindingSlot, PendingKeyEvent, escape_chord};
 use crate::river::{PendingManageAction, PendingResponse, PointerBindingKind, RiverApp};
 
 impl RiverApp {
@@ -727,15 +725,20 @@ impl RiverApp {
                         }
                         continue;
                     }
-                    if self.state.passthrough && !is_passthrough_chord(&self.state.config, &chord) {
+                    let binding = self
+                        .state
+                        .config
+                        .bindings
+                        .get(&chord)
+                        .cloned()
+                        .unwrap_or_default();
+                    if self.state.passthrough && !binding.passthrough {
                         continue;
                     }
-                    let press = find_press(&self.state.config, &chord).cloned();
-                    let rel = find_release(&self.state.config, &chord).cloned();
                     let mut armed_rel = None;
-                    if let Some(pb) = press {
+                    if let Some(pb) = binding.press {
                         let ok = self.dispatch_keyboard_binding(&pb);
-                        if let Some(rb) = rel
+                        if let Some(rb) = binding.release
                             && (!rb.cleanup || ok)
                         {
                             armed_rel = Some(rb);
@@ -750,7 +753,7 @@ impl RiverApp {
                                 &self.loop_handle,
                             );
                         }
-                    } else if let Some(rb) = rel
+                    } else if let Some(rb) = binding.release
                         && !rb.cleanup
                     {
                         armed_rel = Some(rb);
@@ -771,7 +774,12 @@ impl RiverApp {
                         && (rb.cleanup
                             || (!self.state.locked
                                 && (!self.state.passthrough
-                                    || is_passthrough_chord(&self.state.config, &chord))))
+                                    || self
+                                        .state
+                                        .config
+                                        .bindings
+                                        .get(&chord)
+                                        .is_some_and(|b| b.passthrough))))
                     {
                         let _ = self.dispatch_keyboard_binding(&rb);
                     }

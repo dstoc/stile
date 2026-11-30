@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use calloop::timer::{TimeoutAction, Timer};
@@ -245,9 +245,6 @@ impl BindingsController {
         let Some(xb) = &self.global else {
             return;
         };
-        let press_set: HashSet<&KeyChord> = cfg.press_bindings.iter().map(|b| &b.chord).collect();
-        let rel_set: HashSet<&KeyChord> = cfg.release_bindings.iter().map(|b| &b.chord).collect();
-        let pass_set: HashSet<&KeyChord> = cfg.passthrough_chords.iter().collect();
         let esc = escape_chord();
 
         for (sid, seat) in &mut self.seats {
@@ -261,13 +258,7 @@ impl BindingsController {
                 ks.modifiers_watch(Modifiers::from_bits_truncate(WATCHED_MOD_BITS));
                 seat.watched_mods = WATCHED_MOD_BITS;
             }
-            for chord in press_set
-                .iter()
-                .chain(rel_set.iter())
-                .chain(pass_set.iter())
-                .copied()
-                .chain(grab_active.then_some(&esc))
-            {
+            for chord in cfg.bindings.keys().chain(grab_active.then_some(&esc)) {
                 seat.slots
                     .entry(chord.clone())
                     .or_insert_with(|| BindingSlot {
@@ -283,23 +274,13 @@ impl BindingsController {
                         held_release: None,
                     });
             }
-            let mut to_remove = Vec::new();
-            for (chord, slot) in &mut seat.slots {
-                let in_cfg = press_set.contains(chord)
-                    || rel_set.contains(chord)
-                    || pass_set.contains(chord);
+            seat.slots.retain(|chord, slot| {
+                let binding = cfg.bindings.get(chord);
                 let active_esc = grab_active && *chord == esc;
-                if !in_cfg && !active_esc {
-                    if slot.enabled {
-                        slot.proxy.disable();
-                        slot.enabled = false;
-                    }
-                    if !slot.held && slot.held_release.as_ref().is_none_or(|b| !b.cleanup) {
-                        to_remove.push(chord.clone());
-                    }
-                    continue;
-                }
-                let want = !locked && (!passthrough || pass_set.contains(chord) || active_esc);
+                let configured = binding.is_some() || active_esc;
+                let want = !locked
+                    && configured
+                    && (!passthrough || active_esc || binding.is_some_and(|b| b.passthrough));
                 if slot.enabled != want {
                     if want {
                         slot.proxy.enable();
@@ -308,12 +289,14 @@ impl BindingsController {
                     }
                     slot.enabled = want;
                 }
-            }
-            for chord in to_remove {
-                if let Some(slot) = seat.slots.remove(&chord) {
+                let keep = configured
+                    || slot.held
+                    || slot.held_release.as_ref().is_some_and(|b| b.cleanup);
+                if !keep {
                     slot.proxy.destroy();
                 }
-            }
+                keep
+            });
         }
     }
 
@@ -415,24 +398,6 @@ pub fn escape_chord() -> KeyChord {
         modifiers: 0,
         keysym: xkb::keysyms::KEY_Escape,
     }
-}
-
-pub fn find_press<'a>(
-    cfg: &'a ValidatedConfig,
-    chord: &KeyChord,
-) -> Option<&'a ResolvedKeyBinding> {
-    cfg.press_bindings.iter().find(|b| &b.chord == chord)
-}
-
-pub fn find_release<'a>(
-    cfg: &'a ValidatedConfig,
-    chord: &KeyChord,
-) -> Option<&'a ResolvedKeyBinding> {
-    cfg.release_bindings.iter().find(|b| &b.chord == chord)
-}
-
-pub fn is_passthrough_chord(cfg: &ValidatedConfig, chord: &KeyChord) -> bool {
-    cfg.passthrough_chords.iter().any(|c| c == chord)
 }
 
 river_dispatch!(
