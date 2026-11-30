@@ -54,13 +54,8 @@ impl RiverApp {
                     && (!self.state.passthrough
                         || active_esc
                         || binding.is_some_and(|b| b.passthrough));
-                if *enabled != want {
-                    if want {
-                        proxy.enable();
-                    } else {
-                        proxy.disable();
-                    }
-                    *enabled = want;
+                if changed(enabled, want) {
+                    proxy.set_enabled(want);
                 }
                 let keep = configured || seat.held.contains_key(chord);
                 if !keep {
@@ -79,23 +74,19 @@ impl RiverApp {
 
     pub(super) fn start_repeat(&mut self, key: BindingId, binding: ResolvedKeyBinding) {
         self.stop_repeat_if(|_| true);
-        let keyboard = &self.state.config.raw.keyboard;
-        let rate = keyboard.repeat_rate.unwrap_or(25);
+        let (rate, delay) = self.state.config.raw.keyboard.repeat();
         if rate == 0 {
             return;
         }
-        let delay = Duration::from_millis(keyboard.repeat_delay.unwrap_or(600).max(0) as u64);
-        let interval = Duration::from_millis((1000 / rate.max(1) as u64).max(1));
+        let delay = Duration::from_millis(delay as u64);
+        let interval = Duration::from_millis((1000 / rate as u64).max(1));
         if let Ok(token) =
             self.loop_handle
                 .insert_source(Timer::from_duration(delay), move |_, _, app| {
                     if app.state.locked || app.state.passthrough {
                         return TimeoutAction::Drop;
                     }
-                    app.txn
-                        .actions
-                        .push(PendingManageAction::KeyRepeat(binding.clone()));
-                    app.extensions.wm.manage_dirty();
+                    app.queue_command(None, binding.command.clone(), Some(binding.warp));
                     TimeoutAction::ToDuration(interval)
                 })
         {
@@ -111,8 +102,8 @@ impl RiverApp {
     }
 
     pub(crate) fn clear_non_exclusive_defer(&mut self) {
-        for seat in self.seats.values_mut() {
-            if matches!(seat.layer_focus, Some(LayerFocus::FocusNonExclusive)) {
+        if !self.state.exclusive_layer_focus {
+            for seat in self.seats.values_mut() {
                 seat.layer_focus = None;
             }
         }

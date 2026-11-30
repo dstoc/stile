@@ -2,7 +2,8 @@ mod objects;
 use objects::*;
 use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::process::Child;
 use std::rc::Rc;
 
 use calloop::generic::Generic;
@@ -20,14 +21,13 @@ use crate::command::{
 use crate::config::{
     KeyChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
 };
-use crate::interaction::{ActiveGrab, GestureKind};
+use crate::interaction::{ActiveGrab, GestureKind, ResizeSides};
 use crate::ipc::{IpcClient, IpcServer, default_server_socket_path};
 use crate::model::checkpoint::{
     DesktopCheckpoint, checkpoint_path, take_checkpoint, write_checkpoint_atomic,
 };
 use crate::model::query::{RuntimeCapabilities, query_state_json};
 use crate::model::{DesiredFramePlan, DesktopState, OutputId};
-use crate::session::SessionController;
 use bindings::BindingsController;
 use input_ctl::InputController;
 use output_ctl::OutputController;
@@ -119,9 +119,9 @@ pub struct SeatProxyEntry {
 
 #[derive(Debug)]
 pub enum PendingManageAction {
-    Ipc(ReplyTo, Command, Option<bool>),
-    Window(String, WindowEvent),
-    KeyRepeat(ResolvedKeyBinding),
+    Command(Option<ReplyTo>, Command, Option<bool>),
+    Fullscreen(String, crate::command::ToggleMode),
+    Grab(String, RiverSeatV1, GestureKind, Option<ResizeSides>),
 }
 
 #[derive(Debug, Clone)]
@@ -149,7 +149,7 @@ pub struct RiverApp {
     pub qh: QueueHandle<Self>,
     pub loop_handle: LoopHandle<'static, Self>,
     pub config_path: Option<PathBuf>,
-    pub session: SessionController,
+    pub(crate) children: Vec<Child>,
     pub state: DesktopState,
     pub caps: RuntimeCapabilities,
     extensions: Globals,
@@ -178,6 +178,11 @@ pub struct RiverApp {
     published: Published,
 }
 
+// Compare a protocol property with its previously applied value.
+fn changed<T: Copy + PartialEq>(last: &mut T, next: T) -> bool {
+    std::mem::replace(last, next) != next
+}
+
 // Protocol state carried between manage and render transactions.
 #[derive(Default)]
 struct Transaction {
@@ -202,6 +207,27 @@ impl RiverApp {
     }
 
     pub fn run(config_path: Option<PathBuf>, session_mode: SessionMode) -> Result<(), String> {
+        use clap::ValueEnum;
+        if let Some(bin) = Self::serve(config_path.clone(), session_mode)? {
+            let mut child = std::process::Command::new(&bin);
+            let mode = session_mode
+                .to_possible_value()
+                .expect("a session has a CLI name");
+            child.args(["run", "--session", mode.get_name()]);
+            if let Some(path) = config_path {
+                child.arg("--config").arg(path);
+            }
+            let error = child.exec();
+            return Err(format!("failed to exec '{}': {error}", bin.display()));
+        }
+        Ok(())
+    }
+
+    // The socket, Wayland connection and event loop are released before a replacement is executed.
+    fn serve(
+        config_path: Option<PathBuf>,
+        session_mode: SessionMode,
+    ) -> Result<Option<PathBuf>, String> {
         let exec_path = resolve_launch_binary();
         let cfg = Self::load_config(&config_path)?;
         let wayland_display =
@@ -236,14 +262,12 @@ impl RiverApp {
             EventLoop::try_new().map_err(|e| format!("event loop init error: {e}"))?;
         let loop_handle = event_loop.handle();
 
-        let session = SessionController::new(session_mode, socket_path);
-
         loop_handle
             .insert_source(
                 Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGCHLD])
                     .map_err(|e| format!("failed to install signal handler: {e}"))?,
                 |evt, _, app| match evt.signal() {
-                    Signal::SIGCHLD => app.session.reap_children(),
+                    Signal::SIGCHLD => app.reap_children(),
                     _ => app.shutdown = Some(Shutdown::Stop),
                 },
             )
@@ -266,7 +290,7 @@ impl RiverApp {
             qh,
             loop_handle: loop_handle.clone(),
             config_path,
-            session,
+            children: Vec::new(),
             state: DesktopState::new(format!("stile-{}", std::process::id()), cfg),
             caps,
             ipc,
@@ -308,7 +332,7 @@ impl RiverApp {
             return Err(err);
         }
         app.apply_input_config();
-        app.session.import_activation_env(&app.state.config);
+        app.import_activation_env();
 
         WaylandSource::new(conn.clone(), queue)
             .insert(loop_handle)
@@ -327,28 +351,7 @@ impl RiverApp {
 
         app.drain_armed_cleanups();
 
-        if let Some(err) = app.fatal_error {
-            return Err(err);
-        }
-        if let Some(bin) = app.restart_binary.take() {
-            let mut cmd = std::process::Command::new(&bin);
-            use clap::ValueEnum;
-            let mode = app
-                .session
-                .mode
-                .to_possible_value()
-                .expect("a session has a CLI name");
-            cmd.args(["run", "--session", mode.get_name()]);
-            if let Some(path) = &app.config_path {
-                cmd.arg("--config").arg(path);
-            }
-            drop(app);
-            drop(event_loop);
-            drop(conn);
-            let err = cmd.exec();
-            return Err(format!("failed to exec '{}': {err}", bin.display()));
-        }
-        Ok(())
+        app.fatal_error.map_or(Ok(app.restart_binary), Err)
     }
 
     pub(crate) fn prepare_restart(&mut self, binary: Option<String>) -> CommandResult {
@@ -358,13 +361,9 @@ impl RiverApp {
         let target = binary
             .map(PathBuf::from)
             .or_else(|| self.exec_path.clone())
-            .ok_or_else(|| {
-                (
-                    "invalid_binary",
-                    "could not resolve Stile executable path".into(),
-                )
-            })?;
-        validate_executable(&target).map_err(|err| ("invalid_binary", err))?;
+            .ok_or_else(|| "could not resolve Stile executable path".to_owned())
+            .and_then(validate_executable)
+            .map_err(|e| ("invalid_binary", e))?;
         self.cancel_active_grab();
         write_checkpoint_atomic(
             &checkpoint_path(&self.ipc.socket_path),
@@ -416,7 +415,6 @@ impl RiverApp {
     }
 
     fn handle_ipc_requests(&mut self, client: &Rc<IpcClient>, requests: Vec<RequestEnvelope>) {
-        let mut need_manage = false;
         for req in requests {
             let to = ReplyTo {
                 client: client.clone(),
@@ -437,17 +435,18 @@ impl RiverApp {
                 Command::OutputsConfigure { outputs } => {
                     self.handle_ipc_outputs(to, outputs);
                 }
-                command => {
-                    self.txn
-                        .actions
-                        .push(PendingManageAction::Ipc(to, command, req.warp));
-                    need_manage = true;
-                }
+                cmd => self.queue_command(Some(to), cmd, req.warp),
             }
         }
-        if need_manage {
+    }
+
+    fn queue_command(&mut self, reply: Option<ReplyTo>, command: Command, warp: Option<bool>) {
+        if self.txn.actions.is_empty() {
             self.extensions.wm.manage_dirty();
         }
+        self.txn
+            .actions
+            .push(PendingManageAction::Command(reply, command, warp));
     }
 
     pub(crate) fn run_cleanup_bindings(
@@ -456,11 +455,11 @@ impl RiverApp {
     ) {
         for b in cleanups {
             if let Command::Spawn { argv } = &b.command {
-                if let Err(e) = self.session.spawn(argv, &self.state.config) {
+                if let Err(e) = self.spawn(argv) {
                     tracing::warn!("cleanup spawn failed: {e}");
                 }
             } else if !self.state.locked {
-                let _ = self.dispatch_manage_action(&b.command, Some(b.warp), false);
+                let _ = self.manage_command(&b.command, Some(b.warp));
             }
         }
     }
@@ -512,27 +511,26 @@ fn resolve_launch_binary() -> Option<PathBuf> {
     let executable = std::env::args_os().next().and_then(|arg| {
         let path = PathBuf::from(arg);
         if path.components().count() > 1 {
-            let absolute = std::path::absolute(path).ok()?;
-            validate_executable(&absolute).ok().map(|_| absolute)
+            validate_executable(std::path::absolute(path).ok()?).ok()
         } else {
             std::env::split_paths(&std::env::var_os("PATH")?)
                 .map(|dir| dir.join(&path))
-                .find(|p| validate_executable(p).is_ok())
+                .find_map(|path| validate_executable(path).ok())
         }
     });
     executable.or_else(|| std::env::current_exe().ok())
 }
 
-fn validate_executable(path: &Path) -> Result<(), String> {
+fn validate_executable(path: PathBuf) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("restart binary path is empty".into());
     }
     let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+        std::fs::metadata(&path).map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("'{}' is not a regular file", path.display()));
     }
-    rustix::fs::access(path, rustix::fs::Access::EXEC_OK)
+    rustix::fs::access(&path, rustix::fs::Access::EXEC_OK)
         .map_err(|e| format!("'{}' is not executable: {e}", path.display()))?;
-    Ok(())
+    Ok(path)
 }

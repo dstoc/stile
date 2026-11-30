@@ -35,9 +35,6 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
 
     let mut nodes = BTreeSet::new();
     for (&ws_num, ws) in &state.workspaces {
-        if ws.number != ws_num {
-            return Err(format!("workspace key/number mismatch at {ws_num}"));
-        }
         if let Some(oid) = ws.assigned_output {
             if !state.outputs.contains_key(&oid) {
                 return Err(format!(
@@ -158,10 +155,12 @@ fn check_tree_invariants(
         }
         let children = id.children(&layout.0).count();
         match &node.kind {
-            NodeKind::Leaf(w) if children != 0 || !windows.insert(w.clone()) => {
+            NodeKind::Leaf { window: w } if children != 0 || !windows.insert(w.clone()) => {
                 return Err("invalid or duplicate leaf".into());
             }
-            NodeKind::Split(_) if children < 2 => return Err("split requires two children".into()),
+            NodeKind::Split { .. } if children < 2 => {
+                return Err("split requires two children".into());
+            }
             _ => {}
         }
     }

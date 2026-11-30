@@ -1,3 +1,4 @@
+use stile::command::TreeKind;
 mod common;
 #[path = "model_invariants/layout.rs"]
 mod layout;
@@ -53,29 +54,39 @@ fn checkpoint_roundtrip_preserves_full_desktop_state() {
     s.apply_command(
         &Command::TreeSet {
             workspace: Some(1),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "t1".into(),
-                        weight: Some(3.0),
-                    },
-                    TreeNodeSpec::Split {
-                        axis: Axis::Vertical,
-                        children: vec![
-                            TreeNodeSpec::Leaf {
-                                window: "t2".into(),
-                                weight: Some(1.0),
-                            },
-                            TreeNodeSpec::Leaf {
-                                window: "t3".into(),
-                                weight: Some(2.0),
-                            },
-                        ],
-                        weight: Some(1.0),
-                    },
-                ],
+            root: TreeNodeSpec::Weighted {
                 weight: None,
+                kind: TreeKind::Split {
+                    axis: Axis::Horizontal,
+                    children: vec![
+                        TreeNodeSpec::Weighted {
+                            weight: Some(3.0),
+                            kind: TreeKind::Leaf {
+                                window: "t1".into(),
+                            },
+                        },
+                        TreeNodeSpec::Weighted {
+                            weight: Some(1.0),
+                            kind: TreeKind::Split {
+                                axis: Axis::Vertical,
+                                children: vec![
+                                    TreeNodeSpec::Weighted {
+                                        weight: Some(1.0),
+                                        kind: TreeKind::Leaf {
+                                            window: "t2".into(),
+                                        },
+                                    },
+                                    TreeNodeSpec::Weighted {
+                                        weight: Some(2.0),
+                                        kind: TreeKind::Leaf {
+                                            window: "t3".into(),
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                },
             },
         },
         None,
@@ -648,26 +659,30 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                         let weights = [0.5, 1.0, 2.0];
                         let mut leaf_specs: Vec<TreeNodeSpec> = leaves
                             .into_iter()
-                            .map(|w| TreeNodeSpec::Leaf {
-                                window: w,
+                            .map(|w| TreeNodeSpec::Weighted {
                                 weight: Some(weights[(next_rand() as usize) % weights.len()]),
+                                kind: TreeKind::Leaf { window: w },
                             })
                             .collect();
                         let root = if leaf_specs.len() == 1 {
                             leaf_specs.pop().unwrap()
                         } else if leaf_specs.len() >= 3 && next_rand().is_multiple_of(2) {
                             let first = leaf_specs.remove(0);
-                            TreeNodeSpec::Split {
-                                axis: Axis::Horizontal,
-                                children: vec![
-                                    first,
-                                    TreeNodeSpec::Split {
-                                        axis: Axis::Vertical,
-                                        children: leaf_specs,
-                                        weight: Some(1.5),
-                                    },
-                                ],
+                            TreeNodeSpec::Weighted {
                                 weight: None,
+                                kind: TreeKind::Split {
+                                    axis: Axis::Horizontal,
+                                    children: vec![
+                                        first,
+                                        TreeNodeSpec::Weighted {
+                                            weight: Some(1.5),
+                                            kind: TreeKind::Split {
+                                                axis: Axis::Vertical,
+                                                children: leaf_specs,
+                                            },
+                                        },
+                                    ],
+                                },
                             }
                         } else {
                             let axis = if next_rand().is_multiple_of(2) {
@@ -675,10 +690,12 @@ fn seeded_fuzz_sequence_preserves_all_invariants() {
                             } else {
                                 Axis::Vertical
                             };
-                            TreeNodeSpec::Split {
-                                axis,
-                                children: leaf_specs,
+                            TreeNodeSpec::Weighted {
                                 weight: None,
+                                kind: TreeKind::Split {
+                                    axis,
+                                    children: leaf_specs,
+                                },
                             }
                         };
                         s.apply_command(

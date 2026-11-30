@@ -2,108 +2,96 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use crate::cli::SessionMode;
-use crate::config::ValidatedConfig;
+use crate::river::RiverApp;
 
-pub struct SessionController {
-    pub(crate) mode: SessionMode,
-    socket_path: PathBuf,
-    children: Vec<Child>,
-}
+impl RiverApp {
+    pub(crate) fn reap_children(&mut self) {
+        self.children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
 
-impl SessionController {
-    pub fn new(mode: SessionMode, socket_path: PathBuf) -> Self {
-        Self {
-            mode,
-            socket_path,
-            children: Vec::new(),
+    fn start_child(&self, command: &mut Command, activation: bool) -> std::io::Result<Child> {
+        command.stdin(Stdio::null()).env_remove("SWAYSOCK");
+        let mut export = |name, value: OsString| {
+            command.env(name, value);
+            if activation {
+                command.arg(name);
+            }
+        };
+        export("STILE_SOCKET", self.ipc.socket_path.as_os_str().into());
+        if self.caps.session_mode == SessionMode::Desktop {
+            export("XDG_CURRENT_DESKTOP", "stile".into());
+        }
+        let cursor = &self.state.config.raw.cursor;
+        if let Some(theme) = &cursor.theme {
+            export("XCURSOR_THEME", theme.into());
+            export("XCURSOR_SIZE", cursor.size.to_string().into());
+        }
+        if activation {
+            export(
+                "WAYLAND_DISPLAY",
+                env::var("WAYLAND_DISPLAY").unwrap_or_default().into(),
+            );
+            if let Ok(display) = env::var("DISPLAY")
+                && !display.is_empty()
+            {
+                export("DISPLAY", display.into());
+            }
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            command.process_group(0);
+        }
+        command.spawn()
+    }
+
+    pub(crate) fn import_activation_env(&mut self) {
+        if self.caps.session_mode == SessionMode::Desktop {
+            for (program, args) in [
+                ("dbus-update-activation-environment", &["--systemd"][..]),
+                ("systemctl", &["--user", "import-environment"][..]),
+            ] {
+                let command = self.start_child(Command::new(program).args(args), true);
+                self.children.extend(command);
+            }
         }
     }
 
-    fn environment(&self, cfg: &ValidatedConfig) -> Vec<(&'static str, OsString)> {
-        let mut vars = vec![("STILE_SOCKET", self.socket_path.as_os_str().to_owned())];
-        if self.mode == SessionMode::Desktop {
-            vars.push(("XDG_CURRENT_DESKTOP", "stile".into()));
-        }
-        if let Some(theme) = &cfg.raw.cursor.theme {
-            vars.push(("XCURSOR_THEME", theme.into()));
-            vars.push(("XCURSOR_SIZE", cfg.raw.cursor.size.to_string().into()));
-        }
-        vars
-    }
-
-    pub(crate) fn import_activation_env(&mut self, cfg: &ValidatedConfig) {
-        if self.mode != SessionMode::Desktop {
+    pub(crate) fn run_hooks(&mut self, fresh_start: bool) {
+        if self.caps.session_mode != SessionMode::Desktop {
             return;
         }
-        let mut vars = self.environment(cfg);
-        vars.push((
-            "WAYLAND_DISPLAY",
-            env::var("WAYLAND_DISPLAY").unwrap_or_default().into(),
-        ));
-        if let Ok(display) = env::var("DISPLAY")
-            && !display.is_empty()
-        {
-            vars.push(("DISPLAY", display.into()));
-        }
-        for (program, args) in [
-            ("dbus-update-activation-environment", &["--systemd"][..]),
-            ("systemctl", &["--user", "import-environment"][..]),
-        ] {
-            let child = Command::new(program)
-                .args(args)
-                .args(vars.iter().map(|(key, _)| key))
-                .envs(vars.iter().cloned())
-                .env_remove("SWAYSOCK")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            self.children.extend(child);
-        }
-    }
-
-    pub(crate) fn run_hooks(&mut self, cfg: &ValidatedConfig, fresh_start: bool) {
-        if self.mode != SessionMode::Desktop {
-            return;
-        }
-        let session = &cfg.raw.session;
-        let first_start =
-            fresh_start && File::create_new(self.socket_path.with_file_name("exec.ran")).is_ok();
+        self.reap_children();
+        let session = &self.state.config.raw.session;
+        let first_start = fresh_start
+            && File::create_new(self.ipc.socket_path.with_file_name("exec.ran")).is_ok();
         for argv in session
             .exec
             .iter()
             .filter(|_| first_start)
             .chain(&session.exec_always)
         {
-            if let Err(e) = self.spawn(argv, cfg) {
-                tracing::warn!("session hook failed: {e}");
-            }
+            self.children.extend(
+                self.launch(argv)
+                    .inspect_err(|e| tracing::warn!("session hook failed: {e}")),
+            );
         }
     }
 
-    pub(crate) fn reap_children(&mut self) {
-        self.children
-            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    fn launch(&self, argv: &[String]) -> Result<Child, String> {
+        let program = argv
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or("spawn argv must not be empty")?;
+        self.start_child(Command::new(program).args(&argv[1..]), false)
+            .map_err(|e| format!("failed to spawn '{program}': {e}"))
     }
 
-    pub(crate) fn spawn(&mut self, argv: &[String], cfg: &ValidatedConfig) -> Result<(), String> {
-        let Some((program, args)) = argv.split_first().filter(|(prog, _)| !prog.is_empty()) else {
-            return Err("spawn argv must not be empty".into());
-        };
+    pub(crate) fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
         self.reap_children();
-        let child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .envs(self.environment(cfg))
-            .env_remove("SWAYSOCK")
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("failed to spawn '{program}': {e}"))?;
-        self.children.push(child);
+        self.children.push(self.launch(argv)?);
         Ok(())
     }
 }

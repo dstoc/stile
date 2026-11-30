@@ -9,8 +9,6 @@ use wayland_client::{Proxy, QueueHandle, WEnum};
 use crate::config::ValidatedConfig;
 use crate::river::{RiverApp, SeatProxyEntry};
 
-const DEFAULT_REPEAT: (i32, i32) = (25, 600);
-
 #[derive(Debug, Default)]
 struct Override {
     default: Option<u32>,
@@ -162,32 +160,22 @@ impl InputDeviceEntry {
             return;
         }
         let kb = &cfg.raw.keyboard;
-        let target = (kb.repeat_rate.is_some() || kb.repeat_delay.is_some()).then(|| {
-            (
-                kb.repeat_rate.unwrap_or(DEFAULT_REPEAT.0),
-                kb.repeat_delay.unwrap_or(DEFAULT_REPEAT.1),
-            )
-        });
-        if self.applied_repeat != target {
-            let (rate, delay) = target.unwrap_or(DEFAULT_REPEAT);
+        let (rate, delay) = kb.repeat();
+        let target = kb.repeat_rate.or(kb.repeat_delay).map(|_| (rate, delay));
+        if super::changed(&mut self.applied_repeat, target) {
             proxy.set_repeat_info(rate, delay);
-            self.applied_repeat = target;
         }
     }
 }
 
 fn keymap_file(cfg: &ValidatedConfig) -> std::io::Result<std::fs::File> {
-    let fallback;
-    let text = match &cfg.compiled_keymap {
+    let text = match cfg.compiled_keymap.as_deref() {
         Some(text) => text,
-        None => {
-            fallback = cfg
-                .raw
-                .keyboard
-                .compile_keymap()
-                .map_err(std::io::Error::other)?;
-            &fallback
-        }
+        None => &cfg
+            .raw
+            .keyboard
+            .compile_keymap()
+            .map_err(std::io::Error::other)?,
     };
     let fd = memfd_create(
         c"stile-xkb-keymap",

@@ -11,7 +11,7 @@ pub enum GestureKind {
     Resize,
 }
 
-type Edges = (bool, bool, bool, bool);
+pub(crate) type ResizeSides = (bool, bool, bool, bool);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DropTarget {
@@ -27,9 +27,15 @@ pub struct ActiveGrab {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Gesture {
-    Floating(Rect, Option<Edges>),
+    Floating(Rect, Option<ResizeSides>),
     Reorder(NodeId, Point, Option<(DropTarget, Rect)>),
     Dividers([Option<DividerSnapshot>; 2]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GrabEnd {
+    Release,
+    Cancel,
 }
 
 impl ActiveGrab {
@@ -43,6 +49,80 @@ impl ActiveGrab {
             _ => None,
         }
     }
+
+    pub fn update(&mut self, state: &mut DesktopState, dx: i32, dy: i32) -> Option<()> {
+        if state.locked {
+            return None;
+        }
+        let rec = state.windows.get_mut(&self.window)?;
+        match (&mut self.gesture, &rec.placement) {
+            (Gesture::Floating(initial, edges), Placement::Floating(..)) => {
+                rec.float_rect = Some(drag_rect(*initial, *edges, dx, dy));
+            }
+            (Gesture::Reorder(source, start, target), Placement::Tiled(_, node))
+                if source == node =>
+            {
+                let p = Point::new(start.x + dx, start.y + dy);
+                *target = compute_drop_target(state, *source, p);
+            }
+            (Gesture::Dividers(captured), Placement::Tiled(..)) => {
+                for (divider, delta) in captured.iter().zip([dx, dy]) {
+                    if let Some(d) = divider {
+                        state.layout.set_divider_from_snapshot(d, delta)?;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub fn end(self, state: &mut DesktopState, end: GrabEnd) -> Option<()> {
+        if end == GrabEnd::Cancel {
+            state.grab_active = false;
+        }
+        match (end, self.gesture) {
+            (GrabEnd::Cancel, Gesture::Floating(initial, _)) => {
+                state
+                    .windows
+                    .get_mut(&self.window)
+                    .filter(|w| w.is_floating())?
+                    .float_rect = Some(initial);
+            }
+            (GrabEnd::Cancel, Gesture::Dividers(axes)) => {
+                for d in axes.iter().flatten() {
+                    state.layout.restore_divider(d);
+                }
+            }
+            (GrabEnd::Release, Gesture::Reorder(source, _, Some((target, _)))) => {
+                let Placement::Tiled(src, node) = state.windows.get(&self.window)?.placement else {
+                    return None;
+                };
+                if node != source {
+                    return None;
+                }
+                match target {
+                    DropTarget::Tile(dst, anchor) => {
+                        state.move_tile(&self.window, dst, Some(anchor))?;
+                        if src != dst {
+                            state.repair_focus_after_change();
+                            state.prune_empty_workspaces();
+                        }
+                    }
+                    DropTarget::EmptyOutput(id) => {
+                        let dst = state.outputs.get(&id)?.visible_workspace;
+                        if src != dst {
+                            state.move_tile(&self.window, dst, None)?;
+                        }
+                        state.focused_output = Some(id);
+                        state.focus_window_direct(&self.window);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
 }
 
 pub fn begin_grab(
@@ -50,7 +130,7 @@ pub fn begin_grab(
     wid: &str,
     kind: GestureKind,
     pointer: Point,
-    explicit_edges: Option<Edges>,
+    explicit_edges: Option<ResizeSides>,
 ) -> Option<ActiveGrab> {
     let rec = state.windows.get(wid)?;
     if state.locked || state.exclusive_layer_focus || rec.desired_fullscreen {
@@ -85,110 +165,22 @@ pub fn begin_grab(
     })
 }
 
-pub fn update_grab(state: &mut DesktopState, grab: &mut ActiveGrab, dx: i32, dy: i32) -> bool {
-    if state.locked {
-        return false;
-    }
-    let Some(rec) = state.windows.get_mut(&grab.window) else {
-        return false;
-    };
-    match (&mut grab.gesture, &rec.placement) {
-        (Gesture::Floating(initial, edges), Placement::Floating(..)) => {
-            rec.float_rect = Some(drag_rect(*initial, *edges, dx, dy));
-        }
-        (Gesture::Reorder(source, start, target), Placement::Tiled(_, node)) if source == node => {
-            let p = Point {
-                x: start.x + dx,
-                y: start.y + dy,
-            };
-            *target = compute_drop_target(state, *source, p);
-        }
-        (Gesture::Dividers(captured), Placement::Tiled(..)) => {
-            return captured.iter().zip([dx, dy]).all(|(divider, delta)| {
-                divider
-                    .as_ref()
-                    .is_none_or(|d| state.layout.set_divider_from_snapshot(d, delta).is_some())
-            });
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn drag_rect(r: Rect, edges: Option<Edges>, dx: i32, dy: i32) -> Rect {
-    let Some((left, right, top, bottom)) = edges else {
-        return Rect {
-            x: r.x + dx,
-            y: r.y + dy,
-            ..r
-        };
-    };
-    fn resize(start: i32, size: i32, delta: i32, near: bool, far: bool) -> (i32, i32) {
-        if near {
-            let end = start + size;
-            let new_start = (start + delta).min(end - MIN_FLOAT_SIZE);
-            (new_start, end - new_start)
-        } else if far {
-            (start, (size + delta).max(MIN_FLOAT_SIZE))
-        } else {
-            (start, size)
+fn drag_rect(r: Rect, edges: Option<ResizeSides>, dx: i32, dy: i32) -> Rect {
+    fn span(start: i32, size: i32, delta: i32, edges: Option<(bool, bool)>) -> (i32, i32) {
+        match edges {
+            None => (start + delta, size),
+            Some((true, _)) => {
+                let end = start + size;
+                let pos = (start + delta).min(end - MIN_FLOAT_SIZE);
+                (pos, end - pos)
+            }
+            Some((false, true)) => (start, (size + delta).max(MIN_FLOAT_SIZE)),
+            Some((false, false)) => (start, size),
         }
     }
-    let (x, w) = resize(r.x, r.width, dx, left, right);
-    let (y, h) = resize(r.y, r.height, dy, top, bottom);
+    let (x, w) = span(r.x, r.width, dx, edges.map(|(l, r, _, _)| (l, r)));
+    let (y, h) = span(r.y, r.height, dy, edges.map(|(_, _, t, b)| (t, b)));
     Rect::new(x, y, w, h)
-}
-
-pub fn finish_grab(state: &mut DesktopState, grab: ActiveGrab) -> bool {
-    fn commit(state: &mut DesktopState, grab: ActiveGrab) -> Option<()> {
-        let Gesture::Reorder(source, _, Some((target, _))) = grab.gesture else {
-            return None;
-        };
-        let Placement::Tiled(src, node) = state.windows.get(&grab.window)?.placement else {
-            return None;
-        };
-        if node != source {
-            return None;
-        }
-        match target {
-            DropTarget::Tile(dst, anchor) => {
-                state.move_tile(&grab.window, dst, Some(anchor))?;
-                if src != dst {
-                    state.repair_focus_after_change();
-                    state.prune_empty_workspaces();
-                }
-            }
-            DropTarget::EmptyOutput(id) => {
-                let dst = state.outputs.get(&id)?.visible_workspace;
-                if src != dst {
-                    state.move_tile(&grab.window, dst, None)?;
-                }
-                state.focused_output = Some(id);
-                state.focus_window_direct(&grab.window);
-            }
-        }
-        Some(())
-    }
-    commit(state, grab).is_some()
-}
-
-pub fn cancel_grab(state: &mut DesktopState, grab: ActiveGrab) {
-    match grab.gesture {
-        Gesture::Dividers(captured) => {
-            for d in captured.iter().flatten() {
-                state.layout.set_divider_from_snapshot(d, 0);
-            }
-        }
-        Gesture::Floating(initial, _) => {
-            if let Some(r) = state.windows.get_mut(&grab.window)
-                && r.is_floating()
-            {
-                r.float_rect = Some(initial);
-            }
-        }
-        Gesture::Reorder(..) => {}
-    }
-    state.grab_active = false;
 }
 
 fn compute_drop_target(
@@ -205,32 +197,19 @@ fn compute_drop_target(
     if root.is_none() {
         return Some((DropTarget::EmptyOutput(out.id), out.usable_rect));
     }
-    let (target_node, _, rect) = state
+    let (node, _, rect) = state
         .layout
         .leaf_rects(root, out.usable_rect)
         .find(|(id, _, rect)| *id != source && rect.contains_point(p))?;
     let side = choose_drop_side(rect, p);
     let preview = side.map_or(rect, |(axis, after)| {
-        let mut r = axis.orient(rect);
-        let half = r.width / 2;
-        if after {
-            r.x += half;
-            r.width -= half;
-        } else {
-            r.width = half;
-        }
-        axis.orient(r)
+        let r = axis.orient(rect);
+        let mid = r.width / 2;
+        let (start, end) = if after { (mid, r.width) } else { (0, mid) };
+        axis.orient(Rect::new(r.x + start, r.y, end - start, r.height))
     });
-    Some((
-        DropTarget::Tile(
-            target_ws,
-            TileDrop {
-                node: target_node,
-                side,
-            },
-        ),
-        preview,
-    ))
+    let tile = TileDrop { node, side };
+    Some((DropTarget::Tile(target_ws, tile), preview))
 }
 
 fn choose_drop_side(rect: Rect, pointer: Point) -> Option<(Axis, bool)> {

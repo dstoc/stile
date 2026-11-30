@@ -124,7 +124,7 @@ impl DesktopState {
                 let _ = self.set_window_floating(id, ToggleMode::On);
             }
         } else if reparented && stashed_parent {
-            self.stash_window_and_family(id);
+            self.relocate_family(id, None);
         }
     }
 
@@ -152,8 +152,7 @@ impl DesktopState {
             self.pending_warp = None;
         }
 
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        self.settle_workspaces();
     }
 
     pub(crate) fn command_window(&self, window: &Option<String>) -> Result<String, String> {
@@ -230,15 +229,13 @@ impl DesktopState {
     }
 
     fn raise_floating_window(&mut self, wid: &str) -> bool {
-        if let Some(Placement::Floating(workspace)) = self.windows.get(wid).map(|r| &r.placement)
-            && let Some(ws) = self.workspaces.get_mut(workspace)
-            && ws.floats.last().map(String::as_str) != Some(wid)
-        {
-            ws.floats.retain(|w| w != wid);
-            ws.floats.push(wid.to_owned());
-            return true;
-        }
-        false
+        let Some(Placement::Floating(number)) = self.windows.get(wid).map(|w| &w.placement) else {
+            return false;
+        };
+        self.workspaces.get_mut(number).is_some_and(|ws| {
+            ws.floats.last().is_none_or(|w| w != wid)
+                && super::promote(&mut ws.floats, wid.to_owned())
+        })
     }
 
     fn can_warp(&self) -> bool {
@@ -306,28 +303,31 @@ impl DesktopState {
         ws: &'a WorkspaceState,
         usable: Rect,
     ) -> impl Iterator<Item = (&'a str, Rect)> {
-        ws.floats.iter().map(move |wid| {
-            let rect = self.windows[wid]
-                .float_rect
-                .unwrap_or_else(|| centered_float_rect(usable));
-            (wid.as_str(), rect)
-        })
+        ws.floats
+            .iter()
+            .map(move |wid| (wid.as_str(), self.windows[wid].float_rect_on(usable, false)))
     }
 
     pub fn compute_frame_plan(&self) -> DesiredFramePlan {
+        let shown = |wid: &str, rect| DesiredWindowPresentation {
+            window: wid.to_owned(),
+            rect,
+            visible: true,
+            ..Default::default()
+        };
         let mut windows = Vec::with_capacity(self.windows.len());
         let mut focused_window = self.focused_window.clone();
         for (out, ws) in self.visible_layouts() {
             let floats = self.float_rects(ws, out.usable_rect);
-            if let Some(full) = self.active_fullscreen_on_workspace(ws.number) {
-                let mut root = DesiredWindowPresentation::shown(full.clone(), out.full_rect);
+            if let Some(full) = self.active_fullscreen_on_workspace(out.visible_workspace) {
+                let mut root = shown(&full, out.full_rect);
                 let index = windows.len();
                 root.inform_fullscreen = true;
                 windows.push(root);
                 let mut keeps_focus = false;
                 for (wid, rect) in floats.filter(|(w, _)| self.is_descendant_of(w, &full)) {
                     keeps_focus |= self.focused_window.as_deref() == Some(wid);
-                    windows.push(DesiredWindowPresentation::shown(wid.to_owned(), rect));
+                    windows.push(shown(wid, rect));
                 }
                 if windows.len() == index + 1 {
                     windows[index].native_fullscreen_output = Some(out.id);
@@ -337,14 +337,13 @@ impl DesktopState {
             } else {
                 windows.extend(self.layout.leaf_rects(ws.tree, out.usable_rect).map(
                     |(_, w, rect)| {
-                        let mut tile = DesiredWindowPresentation::shown(w.to_owned(), rect);
+                        let mut tile = shown(w, rect);
                         tile.visible = !rect.is_empty();
                         tile.tiled_edges = tile.visible;
                         tile
                     },
                 ));
-                windows
-                    .extend(floats.map(|(w, r)| DesiredWindowPresentation::shown(w.to_owned(), r)));
+                windows.extend(floats.map(|(w, r)| shown(w, r)));
             }
         }
         if windows.len() != self.windows.len() {
@@ -355,13 +354,12 @@ impl DesktopState {
             }
             for w in hidden {
                 let rec = &self.windows[w];
-                let mut p = DesiredWindowPresentation::shown(
-                    w.clone(),
-                    rec.float_rect.unwrap_or(Rect::new(0, 0, 1, 1)),
-                );
-                p.visible = false;
-                p.inform_fullscreen = rec.desired_fullscreen;
-                windows.push(p);
+                windows.push(DesiredWindowPresentation {
+                    window: w.clone(),
+                    rect: rec.float_rect.unwrap_or(Rect::new(0, 0, 1, 1)),
+                    inform_fullscreen: rec.desired_fullscreen,
+                    ..Default::default()
+                });
             }
         }
         DesiredFramePlan {
@@ -406,7 +404,7 @@ impl DesktopState {
         {
             return n;
         }
-        self.workspaces.insert(1, WorkspaceState::new(1, None));
+        self.workspaces.entry(1).or_default();
         1
     }
 
@@ -458,19 +456,6 @@ impl DesktopState {
             && let Some(rec) = self.windows.get_mut(&fs)
         {
             rec.desired_fullscreen = false;
-        }
-    }
-}
-
-impl DesiredWindowPresentation {
-    fn shown(window: WindowId, rect: Rect) -> Self {
-        Self {
-            window,
-            rect,
-            visible: true,
-            tiled_edges: false,
-            native_fullscreen_output: None,
-            inform_fullscreen: false,
         }
     }
 }

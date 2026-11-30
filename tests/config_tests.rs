@@ -1,3 +1,4 @@
+use stile::command::TreeKind;
 use stile::command::{
     Axis, Command, IPC_PROTOCOL_VERSION, RequestEnvelope, TreeNodeSpec, WorkspaceTarget,
 };
@@ -187,29 +188,39 @@ fn tree_set_deserializes_weights_and_rejects_unknown_or_mixed_fields() {
         req.command,
         Command::TreeSet {
             workspace: Some(2),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "w1".into(),
-                        weight: Some(2.0),
-                    },
-                    TreeNodeSpec::Split {
-                        axis: Axis::Vertical,
-                        children: vec![
-                            TreeNodeSpec::Leaf {
-                                window: "w2".into(),
-                                weight: None,
-                            },
-                            TreeNodeSpec::Leaf {
-                                window: "w3".into(),
-                                weight: None,
-                            },
-                        ],
-                        weight: Some(0.5),
-                    },
-                ],
+            root: TreeNodeSpec::Weighted {
                 weight: None,
+                kind: TreeKind::Split {
+                    axis: Axis::Horizontal,
+                    children: vec![
+                        TreeNodeSpec::Weighted {
+                            weight: Some(2.0),
+                            kind: TreeKind::Leaf {
+                                window: "w1".into()
+                            }
+                        },
+                        TreeNodeSpec::Weighted {
+                            weight: Some(0.5),
+                            kind: TreeKind::Split {
+                                axis: Axis::Vertical,
+                                children: vec![
+                                    TreeNodeSpec::Weighted {
+                                        weight: None,
+                                        kind: TreeKind::Leaf {
+                                            window: "w2".into()
+                                        }
+                                    },
+                                    TreeNodeSpec::Weighted {
+                                        weight: None,
+                                        kind: TreeKind::Leaf {
+                                            window: "w3".into()
+                                        }
+                                    },
+                                ]
+                            }
+                        },
+                    ]
+                }
             },
         }
     );
@@ -234,4 +245,20 @@ fn tree_set_deserializes_weights_and_rejects_unknown_or_mixed_fields() {
             binary: Some("/usr/bin/stile".into()),
         }
     );
+}
+
+#[test]
+fn malformed_tree_shapes_return_the_uniform_protocol_error() {
+    for raw in [
+        "null",
+        r#"{"window":"b","axis":"vertical","children":[]}"#,
+        r#"{"axis":"horizontal","children":[{"window":"a","extra":1}]}"#,
+        r#"{"window":"a","weight":1,"weight":2}"#,
+    ] {
+        let error = serde_json::from_str::<TreeNodeSpec>(raw).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "data did not match any variant of untagged enum TreeNodeSpec"
+        );
+    }
 }

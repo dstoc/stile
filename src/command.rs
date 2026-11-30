@@ -5,34 +5,31 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
+// Wayland geometry travels as named integer components on the IPC and configuration wires.
+macro_rules! geometry {
+    ($( $name:ident($($field:ident),+); )+) => {$(
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name { $(pub $field: i32),+ }
+        impl $name {
+            pub const fn new($($field: i32),+) -> Self { Self { $($field),+ } }
+        }
+    )+};
+}
+
+geometry! {
+    Point(x, y);
+    Rect(x, y, width, height);
+    OutputModeSpec(width, height, refresh_mhz);
 }
 
 impl Rect {
-    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
     pub const fn is_empty(self) -> bool {
         self.width <= 0 || self.height <= 0
     }
 
     pub const fn center(self) -> Point {
-        Point {
-            x: self.x + self.width / 2,
-            y: self.y + self.height / 2,
-        }
+        Point::new(self.x + self.width / 2, self.y + self.height / 2)
     }
 
     pub const fn right(self) -> i32 {
@@ -46,13 +43,6 @@ impl Rect {
     pub const fn contains_point(self, p: Point) -> bool {
         p.x >= self.x && p.x < self.right() && p.y >= self.y && p.y < self.bottom()
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Point {
-    pub x: i32,
-    pub y: i32,
 }
 
 // One vocabulary can be a Clap argument, a serialized name, or a protocol code.
@@ -203,14 +193,6 @@ impl<'de> Deserialize<'de> for WorkspaceTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputModeSpec {
-    pub width: i32,
-    pub height: i32,
-    pub refresh_mhz: i32,
-}
-
 macro_rules! output_properties {
     ($( $field:ident: $ty:ty = $initial:expr; )*) => {
         #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -242,28 +224,23 @@ output_properties! {
     adaptive_sync: bool = Some(false);
 }
 
+/// The untagged envelope gives malformed trees the same diagnostic at every nesting depth.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(untagged)]
 pub enum TreeNodeSpec {
-    Leaf {
-        window: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        weight: Option<f64>,
-    },
-    Split {
-        axis: Axis,
-        children: Vec<TreeNodeSpec>,
+    Weighted {
+        #[serde(flatten)]
+        kind: TreeKind<Vec<TreeNodeSpec>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weight: Option<f64>,
     },
 }
 
-impl TreeNodeSpec {
-    pub fn weight(&self) -> Option<f64> {
-        match self {
-            Self::Leaf { weight, .. } | Self::Split { weight, .. } => *weight,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TreeKind<Children> {
+    Leaf { window: String },
+    Split { axis: Axis, children: Children },
 }
 
 bitflags::bitflags! {
@@ -352,7 +329,7 @@ command_catalog! { |desktop|
     OutputConfigure [skip] { output: OutputConfigPatch },
     OutputsConfigure [skip] { outputs: Vec<OutputConfigPatch> },
     /// Toggle, stash, or restore the global floating stash.
-    Floats (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode),
+    Floats (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode).is_some(),
     CursorWarp [skip] (ACTIVATE) { target: WarpTarget = default },
     WindowGeometry [skip] (KEYBOARD_WARP) { window: String, rect: Rect }
         => desktop.set_window_geometry(window, *rect)?,

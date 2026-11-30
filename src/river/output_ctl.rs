@@ -70,10 +70,9 @@ impl OutputController {
                 layout.name.clone_from(name);
                 if report != OutputReport::Rejected {
                     layout.mode = Some(head.current_mode().map(|(_, mode)| *mode).unwrap_or_else(
-                        || OutputModeSpec {
-                            width: logical.map_or(0, |o| o.full_rect.width),
-                            height: logical.map_or(0, |o| o.full_rect.height),
-                            refresh_mhz: 0,
+                        || {
+                            let rect = logical.map(|out| out.full_rect).unwrap_or_default();
+                            OutputModeSpec::new(rect.width, rect.height, 0)
                         },
                     ));
                 }

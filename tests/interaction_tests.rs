@@ -1,8 +1,9 @@
+use stile::command::TreeKind;
 mod common;
 
 use stile::command::{Axis, Command, Point, Rect, WorkspaceTarget};
 use stile::config::ValidatedConfig;
-use stile::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
+use stile::interaction::{GestureKind, GrabEnd, begin_grab};
 use stile::model::{DesktopState, Placement};
 
 fn setup_state() -> DesktopState {
@@ -40,13 +41,13 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     let tree_before = (s.workspaces[&1].tree, s.layout.clone());
 
     // Drag to center of "b" (around x=1440, y=540 -> dx=1240, dy=40).
-    assert!(update_grab(&mut s, &mut grab, 1240, 40));
+    assert!(grab.update(&mut s, 1240, 40).is_some());
     // Tree remains unchanged until release.
     assert_eq!((s.workspaces[&1].tree, s.layout.clone()), tree_before);
     // A center drop previews the entire target, then exchanges both leaves on release.
     assert_eq!(grab.preview_rect(), Some(Rect::new(960, 0, 960, 1080)));
 
-    assert!(finish_grab(&mut s, grab));
+    assert!(grab.end(&mut s, GrabEnd::Release).is_some());
     common::check_invariants(&s).unwrap();
     let layout = s
         .layout
@@ -56,8 +57,8 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
 
     // Drag "b" to bottom edge of "a" (now at x=1440, y=1000).
     let mut grab2 = begin_grab(&s, "b", GestureKind::Move, Point { x: 200, y: 500 }, None).unwrap();
-    assert!(update_grab(&mut s, &mut grab2, 1240, 500));
-    assert!(finish_grab(&mut s, grab2));
+    assert!(grab2.update(&mut s, 1240, 500).is_some());
+    assert!(grab2.end(&mut s, GrabEnd::Release).is_some());
     common::check_invariants(&s).unwrap();
     let layout2 = s
         .layout
@@ -74,8 +75,8 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
 
     // Drag "a" onto empty DP-2 (x=2100, y=300).
     let mut grab = begin_grab(&s, "a", GestureKind::Move, Point { x: 200, y: 300 }, None).unwrap();
-    assert!(update_grab(&mut s, &mut grab, 1900, 0));
-    assert!(finish_grab(&mut s, grab));
+    assert!(grab.update(&mut s, 1900, 0).is_some());
+    assert!(grab.end(&mut s, GrabEnd::Release).is_some());
     common::check_invariants(&s).unwrap();
     assert_eq!(
         s.windows["a"].workspace(),
@@ -87,8 +88,8 @@ fn tiled_drag_to_empty_output_and_cancel_after_window_close() {
     let mut grab2 =
         begin_grab(&s, "c", GestureKind::Move, Point { x: 2100, y: 300 }, None).unwrap();
     s.remove_window("c");
-    assert!(!update_grab(&mut s, &mut grab2, 100, 100));
-    cancel_grab(&mut s, grab2);
+    assert!(grab2.update(&mut s, 100, 100).is_none());
+    grab2.end(&mut s, GrabEnd::Cancel);
     assert!(!s.windows.contains_key("c"));
     common::check_invariants(&s).unwrap();
 }
@@ -121,7 +122,7 @@ fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
         None,
     )
     .unwrap();
-    assert!(update_grab(&mut s, &mut grab, 200, 100));
+    assert!(grab.update(&mut s, 200, 100).is_some());
     let mid = s
         .layout
         .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
@@ -129,14 +130,14 @@ fn nested_split_resize_captures_one_divider_per_axis_and_reverses() {
     assert_eq!(mid[1].1.height, initial[1].1.height + 100);
 
     // Reversing back to (0, 0) or cancelling restores initial geometry exactly!
-    assert!(update_grab(&mut s, &mut grab, 0, 0));
+    assert!(grab.update(&mut s, 0, 0).is_some());
     let back = s
         .layout
         .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080));
     assert_eq!(back, initial);
 
-    assert!(update_grab(&mut s, &mut grab, 150, -50));
-    cancel_grab(&mut s, grab);
+    assert!(grab.update(&mut s, 150, -50).is_some());
+    grab.end(&mut s, GrabEnd::Cancel);
     assert_eq!(
         s.layout
             .compute_layout(s.workspaces[&1].tree, Rect::new(0, 0, 1920, 1080)),
@@ -163,7 +164,7 @@ fn float_move_and_resize_from_chosen_corner() {
 
     // Move by (50, -30) and cancel -> restores start_rect.
     let mut mgrab = begin_grab(&s, "f", GestureKind::Move, start_rect.center(), None).unwrap();
-    assert!(update_grab(&mut s, &mut mgrab, 50, -30));
+    assert!(mgrab.update(&mut s, 50, -30).is_some());
     assert_eq!(
         s.windows["f"].float_rect.unwrap(),
         Rect::new(
@@ -173,7 +174,7 @@ fn float_move_and_resize_from_chosen_corner() {
             start_rect.height
         )
     );
-    cancel_grab(&mut s, mgrab);
+    mgrab.end(&mut s, GrabEnd::Cancel);
     assert_eq!(s.windows["f"].float_rect.unwrap(), start_rect);
 
     // Resize from bottom-right corner.
@@ -182,7 +183,7 @@ fn float_move_and_resize_from_chosen_corner() {
         y: start_rect.bottom() - 10,
     };
     let mut rgrab = begin_grab(&s, "f", GestureKind::Resize, corner, None).unwrap();
-    assert!(update_grab(&mut s, &mut rgrab, 100, 50));
+    assert!(rgrab.update(&mut s, 100, 50).is_some());
     assert_eq!(
         s.windows["f"].float_rect.unwrap(),
         Rect::new(
@@ -192,21 +193,23 @@ fn float_move_and_resize_from_chosen_corner() {
             start_rect.height + 50
         )
     );
-    let _ = finish_grab(&mut s, rgrab);
+    rgrab.end(&mut s, GrabEnd::Release);
     common::check_invariants(&s).unwrap();
 }
 
 #[test]
 fn resize_tracks_a_moved_split_and_rejects_its_replacement() {
     use stile::command::TreeNodeSpec;
-    let leaf = |s: &str| TreeNodeSpec::Leaf {
-        window: s.into(),
+    let leaf = |s: &str| TreeNodeSpec::Weighted {
         weight: None,
+        kind: TreeKind::Leaf { window: s.into() },
     };
-    let split = |children| TreeNodeSpec::Split {
-        children,
-        axis: Axis::Horizontal,
+    let split = |children| TreeNodeSpec::Weighted {
         weight: None,
+        kind: TreeKind::Split {
+            axis: Axis::Horizontal,
+            children,
+        },
     };
     let mut s = setup_state();
     for w in ["a", "b", "c", "d"] {
@@ -225,9 +228,9 @@ fn resize_tracks_a_moved_split_and_rejects_its_replacement() {
     let mut grab = begin_grab(&s, "d", GestureKind::Resize, pointer, None).unwrap();
     s.remove_window("a");
     let before = s.compute_frame_plan();
-    assert!(update_grab(&mut s, &mut grab, -60, 0));
+    assert!(grab.update(&mut s, -60, 0).is_some());
     assert_ne!(s.compute_frame_plan(), before);
-    cancel_grab(&mut s, grab);
+    grab.end(&mut s, GrabEnd::Cancel);
     assert_eq!(s.compute_frame_plan(), before);
 
     let mut grab = begin_grab(&s, "d", GestureKind::Resize, pointer, None).unwrap();
@@ -237,7 +240,49 @@ fn resize_tracks_a_moved_split_and_rejects_its_replacement() {
     )
     .unwrap();
     let replacement = s.compute_frame_plan();
-    assert!(!update_grab(&mut s, &mut grab, 60, 0));
-    cancel_grab(&mut s, grab);
+    assert!(grab.update(&mut s, 60, 0).is_none());
+    grab.end(&mut s, GrabEnd::Cancel);
     assert_eq!(s.compute_frame_plan(), replacement);
+}
+
+#[test]
+fn removing_the_following_tile_during_resize_preserves_unrelated_weights() {
+    let mut state = setup_state();
+    let mut children = Vec::new();
+    for (id, weight) in [("a", 1.0), ("b", 3.0), ("c", 5.0), ("d", 1.0)] {
+        state.add_window(id.into(), None, None, None);
+        children.push(stile::command::TreeNodeSpec::Weighted {
+            kind: TreeKind::Leaf { window: id.into() },
+            weight: Some(weight),
+        });
+    }
+    state
+        .set_workspace_tree(
+            Some(1),
+            &stile::command::TreeNodeSpec::Weighted {
+                kind: TreeKind::Split {
+                    axis: Axis::Horizontal,
+                    children,
+                },
+                weight: None,
+            },
+        )
+        .unwrap();
+    let mut reference = state.clone();
+    reference.remove_window("b");
+
+    let mut grab = begin_grab(
+        &state,
+        "a",
+        GestureKind::Resize,
+        Point { x: 170, y: 400 },
+        None,
+    )
+    .unwrap();
+    assert!(grab.update(&mut state, 60, 0).is_some());
+    state.remove_window("b");
+    assert!(grab.update(&mut state, 90, 0).is_none());
+    grab.end(&mut state, GrabEnd::Cancel);
+    assert_eq!(state.compute_frame_plan(), reference.compute_frame_plan());
+    assert_eq!(state.to_checkpoint(), reference.to_checkpoint());
 }

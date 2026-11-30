@@ -2,7 +2,7 @@ use indextree::Arena;
 pub use indextree::NodeId;
 use smallvec::SmallVec;
 
-use crate::command::{Axis, Direction, Point, Rect, TreeNodeSpec};
+use crate::command::{Axis, Direction, Point, Rect, TreeKind, TreeNodeSpec};
 
 pub type WindowId = String;
 // Typical splits fit on the stack; wider layouts spill to a vector.
@@ -11,17 +11,14 @@ type Siblings<T> = SmallVec<[T; 4]>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct DividerSnapshot {
     parent: NodeId,
-    preceding: NodeId,
+    children: [NodeId; 2],
     weights: [f64; 2],
     total: f64,
     area: Rect,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum NodeKind {
-    Leaf(WindowId),
-    Split(Axis),
-}
+// The arena owns child links. Only wire trees embed their children in the split.
+pub type NodeKind = TreeKind<()>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -32,7 +29,7 @@ pub struct Node {
 impl Node {
     pub fn window(&self) -> Option<&str> {
         match &self.kind {
-            NodeKind::Leaf(w) => Some(w),
+            NodeKind::Leaf { window } => Some(window),
             _ => None,
         }
     }
@@ -46,7 +43,7 @@ impl Layout {
         self.0.new_node(Node { weight: 1.0, kind })
     }
     pub(crate) fn leaf(&mut self, window: WindowId) -> NodeId {
-        self.add(NodeKind::Leaf(window))
+        self.add(NodeKind::Leaf { window })
     }
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.0
@@ -57,14 +54,14 @@ impl Layout {
 
     pub(crate) fn parent_axis(&self, id: NodeId) -> Option<Axis> {
         match self.0[self.0[id].parent()?].get().kind {
-            NodeKind::Split(axis) => Some(axis),
+            NodeKind::Split { axis, .. } => Some(axis),
             _ => None,
         }
     }
     pub(crate) fn parent_axis_mut(&mut self, id: NodeId) -> Option<&mut Axis> {
         let parent = self.0[id].parent()?;
         match &mut self.0[parent].get_mut().kind {
-            NodeKind::Split(axis) => Some(axis),
+            NodeKind::Split { axis, .. } => Some(axis),
             _ => None,
         }
     }
@@ -79,35 +76,40 @@ impl Layout {
             .filter_map(|n| Some((n, self.0[n].get().window()?)))
     }
 
+    fn total_weight(&self, parent: NodeId) -> f64 {
+        parent
+            .children(&self.0)
+            .map(|c| self.0[c].get().weight)
+            .sum()
+    }
+
     fn cells(&self, parent: NodeId, rect: Rect) -> Siblings<(NodeId, Rect)> {
-        let NodeKind::Split(axis) = self.0[parent].get().kind else {
+        let NodeKind::Split { axis, .. } = self.0[parent].get().kind else {
             return SmallVec::new();
         };
         let bounds = axis.orient(rect);
         let span = bounds.width.max(0);
-        let children = parent.children(&self.0);
-        let total: f64 = children.clone().map(|c| self.0[c].get().weight).sum();
-        let (mut sizes, mut fractions): (Siblings<i32>, Siblings<(usize, f64)>) = children
-            .clone()
-            .enumerate()
-            .map(|(i, child)| {
-                let exact = f64::from(span) * (self.0[child].get().weight / total);
-                let size = exact.floor() as i32;
-                (size, (i, exact - f64::from(size)))
+        let total = self.total_weight(parent);
+        let mut shares: Siblings<_> = parent
+            .children(&self.0)
+            .map(|id| {
+                let exact = f64::from(span) * (self.0[id].get().weight / total);
+                (id, exact.floor() as i32, exact.fract())
             })
-            .unzip();
+            .collect();
+        let extra = (span - shares.iter().map(|s| s.1).sum::<i32>()).max(0);
         // Stable rounding gives tied pixels to the earlier child.
-        fractions.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, _) in fractions
-            .into_iter()
-            .take((span - sizes.iter().sum::<i32>()).max(0) as usize)
-        {
-            sizes[i] += 1;
+        if extra > 0 {
+            let mut ranked: Siblings<_> = shares.iter_mut().collect();
+            ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for share in ranked.into_iter().take(extra as usize) {
+                share.1 += 1;
+            }
         }
         let mut offset = bounds.x;
-        children
-            .zip(sizes)
-            .map(|(slot, size)| {
+        shares
+            .into_iter()
+            .map(|(slot, size, _)| {
                 let cell = axis.orient(Rect::new(offset, bounds.y, size, bounds.height.max(0)));
                 offset += size;
                 (slot, cell)
@@ -153,14 +155,11 @@ impl Layout {
             return;
         };
         if !force_split && self.parent_axis(target) == Some(axis) {
-            let children = self.0[target].parent().unwrap().children(&self.0);
-            self.0[leaf].get_mut().weight = children
-                .clone()
-                .map(|c| self.0[c].get().weight)
-                .sum::<f64>()
-                / children.count() as f64;
+            let parent = self.0[target].parent().unwrap();
+            self.0[leaf].get_mut().weight =
+                self.total_weight(parent) / parent.children(&self.0).count() as f64;
         } else {
-            let split = self.add(NodeKind::Split(axis));
+            let split = self.add(NodeKind::Split { axis, children: () });
             self.0[split].get_mut().weight = self.0[target].get().weight;
             if *root == Some(target) {
                 *root = Some(split);
@@ -244,20 +243,19 @@ impl Layout {
         fn build(tree: &Layout, id: NodeId, root: bool) -> TreeNodeSpec {
             let node = tree.0[id].get();
             let weight = (!root).then_some(node.weight);
-            match &node.kind {
-                NodeKind::Leaf(w) => TreeNodeSpec::Leaf {
-                    window: w.clone(),
-                    weight,
+            let kind = match &node.kind {
+                NodeKind::Leaf { window } => TreeKind::Leaf {
+                    window: window.clone(),
                 },
-                NodeKind::Split(axis) => TreeNodeSpec::Split {
+                NodeKind::Split { axis, .. } => TreeKind::Split {
                     axis: *axis,
-                    weight,
                     children: id
                         .children(&tree.0)
                         .map(|id| build(tree, id, false))
                         .collect(),
                 },
-            }
+            };
+            TreeNodeSpec::Weighted { kind, weight }
         }
         Some(build(self, root?, true))
     }
@@ -269,13 +267,11 @@ impl Layout {
         spec: TreeNodeSpec,
         claim: &mut impl FnMut(&mut Layout, WindowId) -> Option<NodeId>,
     ) -> Option<NodeId> {
-        let weight = spec
-            .weight()
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .unwrap_or(1.0);
-        let id = match spec {
-            TreeNodeSpec::Leaf { window, .. } => claim(self, window)?,
-            TreeNodeSpec::Split { axis, children, .. } => {
+        let TreeNodeSpec::Weighted { kind, weight } = spec;
+        let weight = weight.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(1.0);
+        let id = match kind {
+            TreeKind::Leaf { window } => claim(self, window)?,
+            TreeKind::Split { axis, children } => {
                 let mut children: Vec<_> = children
                     .into_iter()
                     .filter_map(|c| self.build(c, claim))
@@ -284,7 +280,7 @@ impl Layout {
                     0 => return None,
                     1 => children.pop().unwrap(),
                     _ => {
-                        let split = self.add(NodeKind::Split(axis));
+                        let split = self.add(NodeKind::Split { axis, children: () });
                         for c in children {
                             split.append(c, &mut self.0);
                         }
@@ -300,52 +296,47 @@ impl Layout {
     pub(crate) fn dividers(
         &self,
         id: NodeId,
-        mut area: Rect,
+        area: Rect,
         p: Point,
     ) -> Option<[Option<DividerSnapshot>; 2]> {
-        let path: Vec<_> = id.ancestors(&self.0).collect();
-        let mut parents = Vec::new();
-        for edge in path.windows(2).rev() {
-            let (child, parent) = (edge[0], edge[1]);
-            parents.push((child, parent, area));
-            area = self
-                .cells(parent, area)
+        let mut path: Siblings<_> = id.ancestors(&self.0).map(|n| (n, area)).collect();
+        for i in (1..path.len()).rev() {
+            let (parent, rect) = path[i];
+            let (child, bounds) = &mut path[i - 1];
+            *bounds = self
+                .cells(parent, rect)
                 .into_iter()
-                .find(|(s, _)| *s == child)?
+                .find(|(n, _)| n == child)?
                 .1;
         }
-        let center = area.center();
-        let mut dividers = [None, None];
-        for (child, parent, area) in parents.into_iter().rev() {
-            let NodeKind::Split(axis) = self.0[parent].get().kind else {
-                return None;
-            };
-            let (index, positive) = match axis {
-                Axis::Horizontal => (0, p.x >= center.x),
-                Axis::Vertical => (1, p.y >= center.y),
-            };
-            let first = if positive {
-                Some(child)
-            } else {
-                self.0[child].previous_sibling()
-            };
-            if dividers[index].is_none()
-                && let Some(first) = first
-                && let Some(second) = self.0[first].next_sibling()
-            {
-                let left = self.0[first].get();
-                dividers[index] = Some(DividerSnapshot {
+        // Search from the leaf outward for the first boundary on each selected side.
+        let center = path.first()?.1.center();
+        let capture = |axis, positive| {
+            path.windows(2).find_map(|edge| {
+                let (child, _) = edge[0];
+                let (parent, area) = edge[1];
+                if self.parent_axis(child)? != axis {
+                    return None;
+                }
+                let preceding = if positive {
+                    child
+                } else {
+                    self.0[child].previous_sibling()?
+                };
+                let next = self.0[preceding].next_sibling()?;
+                Some(DividerSnapshot {
                     parent,
-                    preceding: first,
-                    weights: [left.weight, self.0[second].get().weight],
-                    total: parent
-                        .children(&self.0)
-                        .map(|c| self.0[c].get().weight)
-                        .sum(),
+                    children: [preceding, next],
                     area,
-                });
-            }
-        }
+                    weights: [self.0[preceding].get().weight, self.0[next].get().weight],
+                    total: self.total_weight(parent),
+                })
+            })
+        };
+        let dividers = [
+            capture(Axis::Horizontal, p.x >= center.x),
+            capture(Axis::Vertical, p.y >= center.y),
+        ];
         dividers.iter().any(Option::is_some).then_some(dividers)
     }
 
@@ -354,10 +345,9 @@ impl Layout {
         s: &DividerSnapshot,
         delta: i32,
     ) -> Option<()> {
-        let left = s.preceding;
+        let [left, right] = s.children;
         self.node(left)?;
-        let right = self.0[left].next_sibling()?;
-        if self.0[left].parent() != Some(s.parent) {
+        if self.0[left].parent() != Some(s.parent) || self.0[left].next_sibling() != Some(right) {
             return None;
         }
         let span = self.parent_axis(left)?.orient(s.area).width;
@@ -372,5 +362,16 @@ impl Layout {
             }
         }
         Some(())
+    }
+
+    pub(crate) fn restore_divider(&mut self, s: &DividerSnapshot) {
+        if self.set_divider_from_snapshot(s, 0).is_some() {
+            return;
+        }
+        for (child, weight) in s.children.into_iter().zip(s.weights) {
+            if self.node(child).is_some() && self.0[child].parent() == Some(s.parent) {
+                self.0[child].get_mut().weight = weight;
+            }
+        }
     }
 }

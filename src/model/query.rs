@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::command::QueryKind;
-use crate::model::{DesiredWindowPresentation, DesktopState, OutputState, Placement};
+use crate::model::{DesiredWindowPresentation, DesktopState, Placement};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RuntimeCapabilities {
@@ -57,21 +57,21 @@ pub fn query_state_json(
         }
         QueryKind::Tree | QueryKind::Workspaces => {
             let mut entries = Vec::new();
-            for ws in state.workspaces.values() {
+            for (&number, ws) in &state.workspaces {
                 let output = ws.assigned_output.and_then(|id| state.outputs.get(&id));
                 let name = output.map(|o| &o.name);
                 entries.push(if what == QueryKind::Tree {
                     json!({
-                        "workspace": ws.number,
+                        "workspace": number,
                         "output": name,
                         "root": state.layout.to_spec(ws.tree),
                         "floats": ws.floats,
                     })
                 } else {
                     json!({
-                        "number": ws.number,
+                        "number": number,
                         "output": name,
-                        "visible": output.is_some_and(|o| o.visible_workspace == ws.number),
+                        "visible": output.is_some_and(|o| o.visible_workspace == number),
                         "tiled_count": state.layout.leaves(ws.tree).count(),
                         "float_count": ws.floats.len(),
                         "focus_history": ws.focus_history,
@@ -85,40 +85,31 @@ pub fn query_state_json(
             }
         }
         QueryKind::Outputs => {
-            let logical = |mut head: Value, out: Option<&OutputState>| {
-                head["visible_workspace"] = json!(out.map(|o| o.visible_workspace));
-                head["focused"] = json!(out.is_some_and(|o| Some(o.id) == state.focused_output));
-                head["usable_rect"] = json!(out.map(|o| o.usable_rect));
-                head
-            };
-            let physical = physical_outputs();
-            if physical.is_empty() {
-                state
+            let mut heads = physical_outputs();
+            if heads.is_empty() {
+                return state
                     .outputs
                     .values()
                     .map(|out| {
-                        logical(
-                            json!({"name": out.name, "enabled": true, "full_rect": out.full_rect}),
-                            Some(out),
-                        )
+                        view!(out; name, full_rect, usable_rect, visible_workspace;
+                        "enabled": true, "focused": Some(out.id) == state.focused_output)
                     })
-                    .collect()
-            } else {
-                physical
-                    .into_iter()
-                    .map(|head| {
-                        let out = state.outputs.values().find(|o| head["name"] == o.name);
-                        logical(head, out)
-                    })
-                    .collect()
+                    .collect();
             }
+            for head in &mut heads {
+                let out = state.outputs.values().find(|o| head["name"] == o.name);
+                head["visible_workspace"] = json!(out.map(|o| o.visible_workspace));
+                head["focused"] = json!(out.is_some_and(|o| Some(o.id) == state.focused_output));
+                head["usable_rect"] = json!(out.map(|o| o.usable_rect));
+            }
+            heads.into()
         }
         QueryKind::Floats => {
             let mut visible = Vec::new();
             for (out, ws) in state.visible_layouts() {
                 for wid in &ws.floats {
                     visible
-                        .push(json!({"window": wid, "workspace": ws.number, "output": out.name}));
+                        .push(json!({"window": wid, "workspace": out.visible_workspace, "output": out.name}));
                 }
             }
             json!({ "visible": visible, "stashed": state.stash })

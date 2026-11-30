@@ -16,7 +16,7 @@ impl DesktopState {
         }
         if let Some((number, usable)) = destination {
             rec.float_rect = if rec.is_stashed() {
-                Some(restored_float_rect(rec.float_rect, usable, true))
+                Some(rec.float_rect_on(usable, true))
             } else {
                 rec.float_rect.map(|r| clamp_rect_to_usable(r, usable))
             };
@@ -34,20 +34,24 @@ impl DesktopState {
         }
     }
 
-    pub(super) fn move_floating_family(&mut self, root: &str, source: u32, destination: u32) {
-        let target = (destination, self.workspace_usable_rect(destination));
-        for wid in self.collect_floating_family(source, root) {
-            self.relocate_float(wid, Some(target));
+    pub(super) fn relocate_family(&mut self, root: &str, destination: Option<u32>) {
+        let Some(source) = self.windows[root].workspace() else {
+            return;
+        };
+        let target = destination.map(|n| (n, self.workspace_usable_rect(n)));
+        // Stash the root first, including a newly reparented tile. Workspace moves retain z-order.
+        if target.is_none() {
+            self.relocate_float(root.to_owned(), None);
         }
-    }
-
-    fn collect_floating_family(&self, ws_num: u32, root_wid: &str) -> Vec<WindowId> {
-        self.workspaces[&ws_num]
+        let family: Vec<_> = self.workspaces[&source]
             .floats
             .iter()
-            .filter(|w| *w == root_wid || self.is_descendant_of(w, root_wid))
+            .filter(|w| *w == root || self.is_descendant_of(w, root))
             .cloned()
-            .collect()
+            .collect();
+        for wid in family {
+            self.relocate_float(wid, target);
+        }
     }
 
     pub(crate) fn set_window_floating(
@@ -60,8 +64,7 @@ impl DesktopState {
             return Ok(false);
         }
         if let Placement::Tiled(_, node) = rec.placement {
-            let rect =
-                restored_float_rect(rec.float_rect, self.workspace_usable_rect(number), true);
+            let rect = rec.float_rect_on(self.workspace_usable_rect(number), true);
             let ws = self.workspaces.get_mut(&number).unwrap();
             let axis = self.layout.parent_axis(node);
             let sibling_window = self.layout.remove_leaf(&mut ws.tree, node);
@@ -123,59 +126,39 @@ impl DesktopState {
             rec.is_floating() => "window geometry override is only valid for floating windows";
             !rect.is_empty() => "floating window dimensions must be > 0";
         }
-        let changed = rec.float_rect != Some(rect);
-        rec.float_rect = Some(rect);
-        Ok(changed)
+        Ok(rec.float_rect.replace(rect) != Some(rect))
     }
 
-    pub(crate) fn floats_op(&mut self, op: FloatsOp) -> bool {
-        let Some(ws_num) = self.focused_workspace_num() else {
-            return false;
-        };
+    pub(crate) fn floats_op(&mut self, op: FloatsOp) -> Option<()> {
+        let ws_num = self.focused_workspace_num()?;
         let floats = &self.workspaces[&ws_num].floats;
         let do_stash = op == FloatsOp::Stash || (op == FloatsOp::Toggle && !floats.is_empty());
         if do_stash {
-            if floats.is_empty() {
-                return false;
-            }
+            floats.first()?;
             for wid in floats.clone() {
-                self.stash_window_and_family(&wid);
+                self.relocate_family(&wid, None);
             }
             self.repair_focus_after_change();
-            true
         } else {
-            if self.stash.is_empty() {
-                return false;
-            }
+            let last = self.stash.last()?.clone();
             let target = (ws_num, self.workspace_usable_rect(ws_num));
-            let restored = std::mem::take(&mut self.stash);
-            let last = restored.last().unwrap().clone();
-            for wid in restored {
+            for wid in std::mem::take(&mut self.stash) {
                 self.relocate_float(wid, Some(target));
             }
             self.focus_window_direct(&last);
             self.prune_empty_workspaces();
-            true
         }
-    }
-
-    pub(crate) fn stash_window_and_family(&mut self, wid: &str) {
-        let Some(ws_num) = self.windows.get(wid).and_then(|w| w.workspace()) else {
-            return;
-        };
-        let family = self.collect_floating_family(ws_num, wid);
-        self.relocate_float(wid.to_owned(), None);
-        for child in family.into_iter().filter(|w| w != wid) {
-            self.relocate_float(child, None);
-        }
+        Some(())
     }
 }
 
-pub(super) fn restored_float_rect(rect: Option<Rect>, usable: Rect, clamp: bool) -> Rect {
-    match rect {
-        Some(r) if clamp => clamp_rect_to_usable(r, usable),
-        Some(r) => r,
-        None => centered_float_rect(usable),
+impl super::WindowRecord {
+    pub(super) fn float_rect_on(&self, usable: Rect, clamp: bool) -> Rect {
+        match self.float_rect {
+            Some(r) if clamp => clamp_rect_to_usable(r, usable),
+            Some(r) => r,
+            None => centered_float_rect(usable),
+        }
     }
 }
 

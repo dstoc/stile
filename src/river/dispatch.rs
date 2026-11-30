@@ -60,16 +60,21 @@ protocol_events! {
                 Some([(min_width, min_height), (max_width, max_height)]);
         }
         E::Dimensions { width, height } => entry.observed_dimensions = Some((width, height)),
-        event @ (E::FullscreenRequested { .. }
-        | E::ExitFullscreenRequested
-        | E::PointerMoveRequested { .. }
-        | E::PointerResizeRequested { .. })
-            if state.window_proxies.contains_key(&entry.id) =>
-        {
-            state
-                .txn
-                .actions
-                .push(PendingManageAction::Window(entry.id.clone(), event));
+        event if state.window_proxies.contains_key(&entry.id) => {
+            use crate::command::ToggleMode::{Off, On};
+            use PendingManageAction::{Fullscreen, Grab};
+            let id = &entry.id;
+            state.txn.actions.push(match event {
+                E::FullscreenRequested { .. } => Fullscreen(id.clone(), On),
+                E::ExitFullscreenRequested => Fullscreen(id.clone(), Off),
+                E::PointerMoveRequested { seat } => Grab(id.clone(), seat, GestureKind::Move, None),
+                E::PointerResizeRequested { seat, edges } => {
+                    let bits = u32::from(edges);
+                    let sides = [Edges::Left, Edges::Right, Edges::Top, Edges::Bottom].map(|edge| bits & edge.bits() != 0);
+                    Grab(id.clone(), seat, GestureKind::Resize, Some(sides.into()))
+                }
+                _ => return,
+            });
         }
     }
     RiverOutputV1 [()] |state, proxy, _, _| [let out = state.outputs.get_mut(proxy)] {

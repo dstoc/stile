@@ -6,10 +6,16 @@ use wayland_client::{Proxy, QueueHandle, globals::GlobalList};
 
 macro_rules! objects {
     ($( $family:ident { $( $module:ident::$proxy:ident $( { $($extra:tt)* } )?
+        $( toggles { $($name:ident: $on:ident/$off:ident),+ } )?
         $( ($ignore:ident) )? $(optional($handle:ident, $version:literal))?
         $(required($required:ident, $range:expr))?; )* } )+) => {
         $($(
             pub(super) use $family::$module::{$proxy $(, $($extra)*)?};
+            $(impl $proxy {
+                $(pub(super) fn $name(&self, enabled: bool) {
+                    if enabled { self.$on() } else { self.$off() }
+                })+
+            })?
             $(wayland_client::delegate_noop!(super::RiverApp: $ignore $proxy);)?
         )*)+
         pub(super) struct Globals {
@@ -44,9 +50,11 @@ objects! {
     river_window_management_v1 {
         river_window_manager_v1::RiverWindowManagerV1 { EVT_WINDOW_OPCODE, EVT_OUTPUT_OPCODE, EVT_SEAT_OPCODE } required(wm, 4..=6);
         river_output_v1::RiverOutputV1;
-        river_window_v1::RiverWindowV1 { Capabilities, Edges, Event as WindowEvent };
+        river_window_v1::RiverWindowV1 { Capabilities, Edges } toggles {
+            set_visible: show/hide, set_informed_fullscreen: inform_fullscreen/inform_not_fullscreen
+        };
         river_seat_v1::RiverSeatV1 { Modifiers };
-        river_pointer_binding_v1::RiverPointerBindingV1;
+        river_pointer_binding_v1::RiverPointerBindingV1 toggles { set_enabled: enable/disable };
         river_node_v1::RiverNodeV1 (ignore);
         river_shell_surface_v1::RiverShellSurfaceV1 (ignore);
     }
@@ -78,7 +86,7 @@ objects! {
 
     river_xkb_bindings_v1 {
         river_xkb_bindings_v1::RiverXkbBindingsV1 (ignore) optional(xkb_bindings, 3);
-        river_xkb_binding_v1::RiverXkbBindingV1 { Event as KeyEvent };
+        river_xkb_binding_v1::RiverXkbBindingV1 { Event as KeyEvent } toggles { set_enabled: enable/disable };
         river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1;
     }
 

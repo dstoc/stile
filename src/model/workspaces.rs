@@ -1,6 +1,6 @@
 use crate::command::{Direction, Rect, WorkspaceTarget};
 
-use crate::model::{DesktopState, OutputId, OutputState, Placement, WorkspaceState};
+use crate::model::{DesktopState, OutputId, OutputState};
 
 impl DesktopState {
     pub fn add_output(&mut self, id: OutputId, name: String, full_rect: Rect, usable_rect: Rect) {
@@ -19,20 +19,13 @@ impl DesktopState {
             if ws.evacuated_from.as_ref() == Some(&name) && !visible.contains(&num) {
                 ws.assigned_output = Some(id);
                 ws.evacuated_from = None;
-                let rank = self
-                    .workspace_mru
-                    .iter()
-                    .position(|&n| n == num)
-                    .unwrap_or(0);
+                let rank = mru_rank(&self.workspace_mru, num);
                 returned_inactive = returned_inactive.max(Some((rank, num)));
             }
         }
-        let chosen_ws = returned_inactive
+        let preferred = returned_inactive
             .map(|(_, number)| number)
-            .or(parked_visible)
-            .or_else(|| self.assigned_workspaces(id).next())
-            .unwrap_or_else(|| self.new_workspace(id));
-
+            .or(parked_visible);
         self.outputs.insert(
             id,
             OutputState {
@@ -40,13 +33,13 @@ impl DesktopState {
                 name,
                 full_rect,
                 usable_rect,
-                visible_workspace: chosen_ws,
+                visible_workspace: 0,
             },
         );
-        self.touch_workspace_mru(chosen_ws);
+        let shown = self.show_workspace(id, preferred);
+        super::promote(&mut self.workspace_mru, shown);
         self.focused_output.get_or_insert(id);
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        self.settle_workspaces();
     }
 
     pub fn update_output_geometry(&mut self, id: OutputId, full_rect: Rect, usable_rect: Rect) {
@@ -91,8 +84,7 @@ impl DesktopState {
                 out.visible_workspace = removed.visible_workspace;
             }
         }
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        self.settle_workspaces();
     }
 
     pub(crate) fn first_output_by_name(&self) -> Option<OutputId> {
@@ -106,24 +98,6 @@ impl DesktopState {
         (1..).find(|n| !self.workspaces.contains_key(n)).unwrap()
     }
 
-    pub(crate) fn touch_workspace_mru(&mut self, ws_num: u32) {
-        self.workspace_mru.retain(|&n| n != ws_num);
-        self.workspace_mru.push(ws_num);
-    }
-
-    fn mru_rank(&self, ws_num: u32) -> usize {
-        self.workspace_mru
-            .iter()
-            .position(|&n| n == ws_num)
-            .unwrap_or(0)
-    }
-
-    fn new_workspace(&mut self, oid: OutputId) -> u32 {
-        let number = self.lowest_unused_workspace_number();
-        self.assign_if_new(number, oid);
-        number
-    }
-
     pub(super) fn assigned_workspaces(&self, oid: OutputId) -> impl Iterator<Item = u32> + '_ {
         self.workspaces
             .iter()
@@ -131,12 +105,11 @@ impl DesktopState {
             .map(|(&n, _)| n)
     }
 
-    pub(crate) fn replacement_workspace_for_output(&mut self, oid: OutputId, leaving: u32) -> u32 {
-        let best = self
-            .assigned_workspaces(oid)
+    pub(crate) fn replacement_workspace_for_output(&self, oid: OutputId, leaving: u32) -> u32 {
+        self.assigned_workspaces(oid)
             .filter(|&n| n != leaving)
-            .max_by_key(|&n| self.mru_rank(n));
-        best.unwrap_or_else(|| self.new_workspace(oid))
+            .max_by_key(|&n| mru_rank(&self.workspace_mru, n))
+            .unwrap_or_else(|| self.lowest_unused_workspace_number())
     }
 
     pub fn resolve_workspace_target(
@@ -147,43 +120,37 @@ impl DesktopState {
     ) -> Option<u32> {
         match target {
             WorkspaceTarget::Number(n) => (n >= 1).then_some(n),
-            WorkspaceTarget::NextOnOutput | WorkspaceTarget::PrevOnOutput => {
-                let list: Vec<_> = self.assigned_workspaces(oid).collect();
-                if list.len() <= 1 {
-                    return None;
-                }
-                let pos = list.iter().position(|&n| n == current_ws)?;
-                let next_idx = if target == WorkspaceTarget::NextOnOutput {
-                    (pos + 1) % list.len()
-                } else {
-                    (pos + list.len() - 1) % list.len()
-                };
-                Some(list[next_idx])
-            }
+            _ if self.workspaces.get(&current_ws)?.assigned_output != Some(oid) => None,
+            WorkspaceTarget::NextOnOutput => self
+                .assigned_workspaces(oid)
+                .filter(|&n| n != current_ws)
+                .min_by_key(|&n| (n < current_ws, n)),
+            WorkspaceTarget::PrevOnOutput => self
+                .assigned_workspaces(oid)
+                .filter(|&n| n != current_ws)
+                .max_by_key(|&n| (n < current_ws, n)),
         }
     }
 
     fn assign_if_new(&mut self, num: u32, fallback: OutputId) -> OutputId {
-        let ws = self
-            .workspaces
-            .entry(num)
-            .or_insert_with(|| WorkspaceState::new(num, Some(fallback)));
+        let ws = self.workspaces.entry(num).or_default();
         ws.evacuated_from = None;
         *ws.assigned_output.get_or_insert(fallback)
     }
 
-    pub(super) fn place_workspace(&mut self, workspace: u32, oid: OutputId) {
-        self.outputs.get_mut(&oid).unwrap().visible_workspace = workspace;
-        let ws = self
-            .workspaces
-            .entry(workspace)
-            .or_insert_with(|| WorkspaceState::new(workspace, Some(oid)));
-        ws.assigned_output = Some(oid);
-        ws.evacuated_from = None;
+    /// Attach and display a workspace, choosing an existing or unused number when none is requested.
+    pub(super) fn show_workspace(&mut self, oid: OutputId, preferred: Option<u32>) -> u32 {
+        let number = preferred
+            .or_else(|| self.assigned_workspaces(oid).next())
+            .unwrap_or_else(|| self.lowest_unused_workspace_number());
+        self.outputs.get_mut(&oid).unwrap().visible_workspace = number;
+        self.workspaces.entry(number).or_default().assigned_output = Some(oid);
+        number
     }
 
     fn show_on_output(&mut self, workspace: u32, oid: OutputId) {
-        self.place_workspace(workspace, oid);
+        self.show_workspace(oid, Some(workspace));
+        self.workspaces.get_mut(&workspace).unwrap().evacuated_from = None;
         let out = &self.outputs[&oid];
         let ws = &self.workspaces[&workspace];
         for wid in &ws.floats {
@@ -196,9 +163,9 @@ impl DesktopState {
     }
 
     fn select_workspace(&mut self, output: OutputId, workspace: u32) {
-        self.outputs.get_mut(&output).unwrap().visible_workspace = workspace;
+        self.show_workspace(output, Some(workspace));
         self.focused_output = Some(output);
-        self.touch_workspace_mru(workspace);
+        super::promote(&mut self.workspace_mru, workspace);
         self.focus_workspace_mru(workspace);
     }
 
@@ -247,15 +214,11 @@ impl DesktopState {
 
         self.assign_if_new(dest_num, src_oid);
 
-        match self.windows[&fwin].placement {
-            Placement::Tiled(..) => {
-                self.move_tile(&fwin, dest_num, None)
-                    .expect("destination workspace assigned");
-            }
-            Placement::Floating(..) => {
-                self.move_floating_family(&fwin, src_ws, dest_num);
-            }
-            Placement::Stashed => return Ok(false),
+        if self.windows[&fwin].is_floating() {
+            self.relocate_family(&fwin, Some(dest_num));
+        } else {
+            self.move_tile(&fwin, dest_num, None)
+                .expect("placed tile and assigned destination");
         }
 
         if follow {
@@ -293,13 +256,12 @@ impl DesktopState {
         let moved_ws = self.outputs[&src_oid].visible_workspace;
         let replacement = self.replacement_workspace_for_output(src_oid, moved_ws);
 
-        self.outputs.get_mut(&src_oid).unwrap().visible_workspace = replacement;
+        self.show_workspace(src_oid, Some(replacement));
         self.show_on_output(moved_ws, dest_oid);
         self.focused_output = Some(dest_oid);
-        self.touch_workspace_mru(moved_ws);
-        self.touch_workspace_mru(replacement);
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        super::promote(&mut self.workspace_mru, moved_ws);
+        super::promote(&mut self.workspace_mru, replacement);
+        self.settle_workspaces();
         Ok(true)
     }
 
@@ -345,8 +307,7 @@ impl DesktopState {
             self.focused_output = Some(oid_a);
         }
 
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        self.settle_workspaces();
         Ok(true)
     }
 
@@ -359,9 +320,13 @@ impl DesktopState {
         let candidates = self
             .outputs
             .values()
-            .filter(|o| o.id != src_oid)
-            .map(|o| (o.id, o.full_rect));
-        pick_directional_rect(src, dir, candidates, |id| id.to_string())
+            .map(|o| ((o.id.to_string(), o.id), o.full_rect));
+        pick_directional_rect(src, dir, candidates).map(|(_, id)| id)
+    }
+
+    pub(super) fn settle_workspaces(&mut self) {
+        self.repair_focus_after_change();
+        self.prune_empty_workspaces();
     }
 
     pub(crate) fn prune_empty_workspaces(&mut self) {
@@ -373,6 +338,10 @@ impl DesktopState {
         self.workspace_mru
             .retain(|ws_num| self.workspaces.contains_key(ws_num));
     }
+}
+
+fn mru_rank(history: &[u32], number: u32) -> usize {
+    history.iter().position(|&n| n == number).unwrap_or(0)
 }
 
 pub(crate) fn clamp_rect_to_usable(r: Rect, usable: Rect) -> Rect {
@@ -393,11 +362,10 @@ pub(crate) fn centered_float_rect(usable: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-pub(crate) fn pick_directional_rect<K, T: Ord>(
+pub(crate) fn pick_directional_rect<K: Ord>(
     src: Rect,
     dir: Direction,
     candidates: impl IntoIterator<Item = (K, Rect)>,
-    tie_key: impl Fn(&K) -> T,
 ) -> Option<K> {
     // In axis coordinates x is the search direction; y measures perpendicular overlap.
     let axis = dir.axis();
@@ -406,24 +374,24 @@ pub(crate) fn pick_directional_rect<K, T: Ord>(
         .into_iter()
         .filter_map(|(key, rect)| {
             let r = axis.orient(rect);
-            let (forward, gap) = if dir.is_positive() {
-                (
-                    r.center().x > src.center().x && r.right() > src.right(),
-                    r.x - src.right(),
-                )
+            let (near, far) = if dir.is_positive() {
+                (src, r)
             } else {
-                (
-                    r.center().x < src.center().x && r.x < src.x,
-                    src.x - r.right(),
-                )
+                (r, src)
             };
-            if !forward {
+            let extends = if dir.is_positive() {
+                r.right() > src.right()
+            } else {
+                r.x < src.x
+            };
+            if !extends || far.center().x <= near.center().x {
                 return None;
             }
+            let gap = (far.x - near.right()).max(0);
             let overlaps = r.y < src.bottom() && src.y < r.bottom();
             let cross_gap = (r.y - src.bottom()).max(src.y - r.bottom()).max(0);
-            Some(((!overlaps, gap.max(0), cross_gap, tie_key(&key)), key))
+            Some((!overlaps, gap, cross_gap, key))
         })
-        .min_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, key)| key)
+        .min()
+        .map(|(_, _, _, key)| key)
 }

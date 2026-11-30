@@ -32,55 +32,47 @@ crate::command::keywords! {
     pub ClickMethod: None = 0, ButtonAreas = 1, Clickfinger = 2;
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub version: u32,
-    #[serde(rename = "mod", default = "default_mod")]
-    pub mod_key: String,
-    #[serde(default)]
-    pub keyboard: KeyboardConfig,
-    #[serde(default)]
-    pub mouse: MouseConfig,
-    #[serde(default)]
-    pub cursor: CursorConfig,
-    #[serde(default)]
-    pub touchpad: TouchpadConfig,
-    #[serde(default)]
-    pub session: SessionConfig,
-    #[serde(default)]
-    pub bindings: BindingsConfig,
-    #[serde(default)]
-    pub window_rules: Vec<WindowRule>,
-    #[serde(default)]
-    pub outputs: Vec<OutputConfigPatch>,
-}
-
 fn default_mod() -> String {
     "Super".to_owned()
 }
 
-// Each table uses these defaults for omitted TOML fields and for Rust callers.
-macro_rules! config_table {
-    ($($name:ident { $($field:ident: $ty:ty $(= $value:expr)?),* $(,)? })+) => { $(
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        pub struct $name {
-            $(pub $field: $ty),*
+// Section declarations provide both the strict root's fields and each nested table's defaults.
+macro_rules! config_tables {
+    ($($section:ident: $name:ident $(+ $extra:ident)? {
+        $($key:ident: $ty:ty $(= $value:expr)?),* $(,)?
+    })+) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Config {
+            pub version: u32,
+            #[serde(rename = "mod", default = "default_mod")]
+            pub mod_key: String,
+            $(#[serde(default)] pub $section: $name,)+
+            #[serde(default)]
+            pub window_rules: Vec<WindowRule>,
+            #[serde(default)]
+            pub outputs: Vec<OutputConfigPatch>,
         }
 
-        impl Default for $name {
-            fn default() -> Self {
-                Self { $($field: config_table!(@default $($value)?)),* }
+        $(
+            #[derive(Debug, Clone, PartialEq, $($extra,)? Serialize, Deserialize)]
+            #[serde(default, deny_unknown_fields)]
+            pub struct $name {
+                $(pub $key: $ty),*
             }
-        }
-    )+ };
+            impl Default for $name {
+                fn default() -> Self {
+                    Self { $($key: config_tables!(@default $($value)?)),* }
+                }
+            }
+        )+
+    };
     (@default $value:expr) => { $value };
     (@default) => { Default::default() };
 }
 
-config_table! {
-    KeyboardConfig {
+config_tables! {
+    keyboard: KeyboardConfig + Eq {
         warp: bool = true,
         xkb_rules: Option<String>,
         xkb_model: Option<String>,
@@ -91,19 +83,19 @@ config_table! {
         repeat_delay: Option<i32>,
     }
 
-    MouseConfig {
+    mouse: MouseConfig + Eq {
         focus_follows_mouse: bool = true,
         r#move: String = "Mod+LeftButton".into(),
         resize: String = "Mod+RightButton".into(),
     }
 
-    CursorConfig {
+    cursor: CursorConfig + Eq {
         theme: Option<String>,
         size: u32 = 24,
         warp_on_new_window: bool,
     }
 
-    TouchpadConfig {
+    touchpad: TouchpadConfig + Eq {
         tap: Option<bool>,
         natural_scroll: Option<bool>,
         tap_button_map: Option<TapButtonMap>,
@@ -111,9 +103,15 @@ config_table! {
         clickfinger_button_map: Option<TapButtonMap>,
     }
 
-    SessionConfig {
+    session: SessionConfig + Eq {
         exec: Vec<Vec<String>>,
         exec_always: Vec<Vec<String>>,
+    }
+
+    bindings: BindingsConfig {
+        press: BTreeMap<String, BindingSpec>,
+        release: BTreeMap<String, BindingSpec>,
+        passthrough_chord: Option<String>,
     }
 }
 
@@ -127,14 +125,6 @@ pub struct BindingSpec<W = Option<bool>> {
     pub repeat: bool,
     #[serde(default)]
     pub cleanup: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct BindingsConfig {
-    pub press: BTreeMap<String, BindingSpec>,
-    pub release: BTreeMap<String, BindingSpec>,
-    pub passthrough_chord: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +391,13 @@ pub fn parse_pointer_chord(raw: &str, mod_mask: u32) -> Result<PointerChord, Str
 }
 
 impl KeyboardConfig {
+    pub(crate) fn repeat(&self) -> (i32, i32) {
+        (
+            self.repeat_rate.unwrap_or(25),
+            self.repeat_delay.unwrap_or(600),
+        )
+    }
+
     fn custom_keymap(&self) -> Result<Option<String>, String> {
         let any_xkb = self.xkb_rules.is_some()
             || self.xkb_model.is_some()

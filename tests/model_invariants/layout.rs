@@ -1,4 +1,5 @@
 use super::{common, setup_two_outputs};
+use stile::command::TreeKind;
 use stile::command::{Axis, Command, Direction, Rect, ToggleMode, TreeNodeSpec, WorkspaceTarget};
 use stile::model::DesktopState;
 
@@ -113,29 +114,33 @@ fn tree_set_reorganizes_rebalances_and_roundtrips() {
     );
 
     // Reorganize into H[V[c(1), a(2)] (default weight 1.0), b(3.0)] => 25% / 75% horizontally.
-    let next = TreeNodeSpec::Split {
-        axis: Axis::Horizontal,
-        children: vec![
-            TreeNodeSpec::Split {
-                axis: Axis::Vertical,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "c".into(),
-                        weight: Some(1.0),
-                    },
-                    TreeNodeSpec::Leaf {
-                        window: "a".into(),
-                        weight: Some(2.0),
-                    },
-                ],
-                weight: None,
-            },
-            TreeNodeSpec::Leaf {
-                window: "b".into(),
-                weight: Some(3.0),
-            },
-        ],
+    let next = TreeNodeSpec::Weighted {
         weight: None,
+        kind: TreeKind::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                TreeNodeSpec::Weighted {
+                    weight: None,
+                    kind: TreeKind::Split {
+                        axis: Axis::Vertical,
+                        children: vec![
+                            TreeNodeSpec::Weighted {
+                                weight: Some(1.0),
+                                kind: TreeKind::Leaf { window: "c".into() },
+                            },
+                            TreeNodeSpec::Weighted {
+                                weight: Some(2.0),
+                                kind: TreeKind::Leaf { window: "a".into() },
+                            },
+                        ],
+                    },
+                },
+                TreeNodeSpec::Weighted {
+                    weight: Some(3.0),
+                    kind: TreeKind::Leaf { window: "b".into() },
+                },
+            ],
+        },
     };
     assert!(
         s.apply_command(
@@ -178,14 +183,16 @@ fn tree_set_strict_validation_is_atomic() {
     s.add_window("other".into(), None, None, None);
 
     let before = (s.workspaces[&1].tree, s.layout.clone());
-    let leaf = |w: &str, weight: Option<f64>| TreeNodeSpec::Leaf {
-        window: w.into(),
+    let leaf = |w: &str, weight: Option<f64>| TreeNodeSpec::Weighted {
         weight,
+        kind: TreeKind::Leaf { window: w.into() },
     };
-    let split = |children: Vec<TreeNodeSpec>, weight: Option<f64>| TreeNodeSpec::Split {
-        axis: Axis::Horizontal,
-        children,
+    let split = |children: Vec<TreeNodeSpec>, weight: Option<f64>| TreeNodeSpec::Weighted {
         weight,
+        kind: TreeKind::Split {
+            axis: Axis::Horizontal,
+            children,
+        },
     };
 
     let bad_specs = [
@@ -278,19 +285,21 @@ fn same_axis_insertion_distributes_space_and_reverses_on_close() {
     s.apply_command(
         &Command::TreeSet {
             workspace: Some(1),
-            root: TreeNodeSpec::Split {
-                axis: Axis::Horizontal,
-                children: vec![
-                    TreeNodeSpec::Leaf {
-                        window: "a".into(),
-                        weight: Some(7.0),
-                    },
-                    TreeNodeSpec::Leaf {
-                        window: "b".into(),
-                        weight: Some(3.0),
-                    },
-                ],
+            root: TreeNodeSpec::Weighted {
                 weight: None,
+                kind: TreeKind::Split {
+                    axis: Axis::Horizontal,
+                    children: vec![
+                        TreeNodeSpec::Weighted {
+                            weight: Some(7.0),
+                            kind: TreeKind::Leaf { window: "a".into() },
+                        },
+                        TreeNodeSpec::Weighted {
+                            weight: Some(3.0),
+                            kind: TreeKind::Leaf { window: "b".into() },
+                        },
+                    ],
+                },
             },
         },
         None,

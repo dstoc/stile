@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -162,31 +162,25 @@ cli_commands! {
     }
 }
 
-fn absolute_binary(path: PathBuf) -> Result<String, String> {
+fn absolute_binary(mut path: PathBuf) -> Result<String, String> {
     if path.as_os_str().is_empty() {
         return Err("binary path must not be empty".into());
     }
-    let path = if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
+    if path.is_relative() {
+        path = std::env::current_dir()
             .map_err(|e| format!("failed to resolve binary path: {e}"))?
-            .join(path)
-    };
+            .join(path);
+    }
     Ok(path.to_string_lossy().into_owned())
 }
 
 fn parse_json_arg<T: serde::de::DeserializeOwned>(arg: &str, label: &str) -> Result<T, String> {
-    let mut buf = String::new();
-    let text = if arg == "-" {
-        io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("failed to read JSON from stdin: {e}"))?;
-        &buf
-    } else {
-        arg
-    };
-    serde_json::from_str(text).map_err(|e| format!("invalid {label} JSON: {e}"))
+    let stdin = (arg == "-")
+        .then(|| io::read_to_string(io::stdin()))
+        .transpose()
+        .map_err(|e| format!("failed to read JSON from stdin: {e}"))?;
+    serde_json::from_str(stdin.as_deref().unwrap_or(arg))
+        .map_err(|e| format!("invalid {label} JSON: {e}"))
 }
 
 pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {

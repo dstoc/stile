@@ -74,28 +74,27 @@ impl WindowRecord {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkspaceState<Output = OutputId, Tree = Option<NodeId>> {
-    pub number: u32,
+pub struct WorkspaceState<Output = OutputId, Tree = Option<NodeId>, Order = Vec<WindowId>> {
     pub assigned_output: Option<Output>,
     pub evacuated_from: Option<String>,
     pub was_visible_when_parked: bool,
     #[serde(rename = "root")]
     pub tree: Tree,
     /// Bottom-to-top stacking order of floating windows on this workspace.
-    pub floats: Vec<WindowId>,
-    /// Most-recent-first focus history of windows on this workspace.
-    pub focus_history: Vec<WindowId>,
+    pub floats: Order,
+    /// Least-to-most-recent focus history of windows on this workspace.
+    pub focus_history: Order,
+}
+
+/// Make an item most recent, removing older occurrences as restart data may contain duplicates.
+fn promote<T: PartialEq>(order: &mut Vec<T>, item: T) -> bool {
+    let changed = order.last() != Some(&item);
+    order.retain(|v| v != &item);
+    order.push(item);
+    changed
 }
 
 impl WorkspaceState {
-    pub fn new(number: u32, assigned_output: Option<OutputId>) -> Self {
-        Self {
-            number,
-            assigned_output,
-            ..Self::default()
-        }
-    }
-
     fn remove_member(&mut self, layout: &mut Layout, wid: &str, placement: &Placement) {
         self.focus_history.retain(|w| w != wid);
         match placement {
@@ -110,22 +109,18 @@ impl WorkspaceState {
     /// Try recent focus first, then floats in the caller's stack order, then tree order.
     fn preferred_window<'a>(
         &'a self,
-        layout: &Layout,
+        layout: &'a Layout,
         floats: impl Iterator<Item = &'a WindowId>,
-        matches: impl Fn(&WindowId) -> bool,
+        matches: impl Fn(&str) -> bool,
     ) -> Option<WindowId> {
-        self.focus_history
+        let stacked = self
+            .focus_history
             .iter()
             .rev()
             .chain(floats)
-            .find(|wid| matches(wid))
-            .cloned()
-            .or_else(|| {
-                layout
-                    .leaves(self.tree)
-                    .map(|(_, w)| w.to_owned())
-                    .find(matches)
-            })
+            .map(String::as_str);
+        let tiled = layout.leaves(self.tree).map(|(_, wid)| wid);
+        stacked.chain(tiled).find(|w| matches(w)).map(str::to_owned)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -155,7 +150,7 @@ pub struct HoverState {
     pub expected_warp_pos: Option<Point>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesiredWindowPresentation {
     pub window: WindowId,
     pub visible: bool,

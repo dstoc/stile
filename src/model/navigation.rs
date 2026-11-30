@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use crate::command::{Axis, Direction, LayerTarget, Rect, SplitOp, TreeNodeSpec};
+use crate::command::{Axis, Direction, LayerTarget, Rect, SplitOp, TreeKind, TreeNodeSpec};
 use crate::model::tree::{NodeId, WindowId};
-use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable, pick_directional_rect};
+use crate::model::workspaces::{clamp_rect_to_usable, pick_directional_rect};
 use crate::model::{DesktopState, OutputState, Placement};
 
 /// A center drop swaps leaves on one workspace; an edge inserts before or after the target.
@@ -25,9 +25,8 @@ impl DesktopState {
             self.outputs.get_mut(&oid).unwrap().visible_workspace = ws_num;
         }
         self.focused_window = Some(wid.to_owned());
-        ws.focus_history.retain(|w| w != wid);
-        ws.focus_history.push(wid.to_owned());
-        self.touch_workspace_mru(ws_num);
+        super::promote(&mut ws.focus_history, wid.to_owned());
+        super::promote(&mut self.workspace_mru, ws_num);
     }
 
     pub(crate) fn focus_window_by_id(&mut self, wid: &str) -> Result<bool, String> {
@@ -40,7 +39,7 @@ impl DesktopState {
 
     fn pick_workspace_mru(&self, ws_num: u32, floating_filter: Option<bool>) -> Option<WindowId> {
         let ws = self.workspaces.get(&ws_num)?;
-        let eligible = |w: &WindowId| {
+        let eligible = |w: &str| {
             self.is_window_eligible_for_focus(w)
                 && floating_filter.is_none_or(|f| self.windows[w].is_floating() == f)
         };
@@ -104,7 +103,7 @@ impl DesktopState {
                     .map(|(_, w, r)| (w, r)),
             )
         };
-        let full = self.active_fullscreen_on_workspace(ws.number);
+        let full = self.active_fullscreen_on_workspace(out.visible_workspace);
         rects.filter(move |(w, r)| {
             (floating || !r.is_empty())
                 && full
@@ -140,7 +139,7 @@ impl DesktopState {
         let mut local: Vec<_> = self.focusable_layer(out, floating).collect();
         let index = local.iter().position(|(w, _)| *w == fwin)?;
         let (_, src) = local.swap_remove(index);
-        let pick = |origin| pick_directional_rect(origin, dir, local.iter().copied(), |w| *w);
+        let pick = |origin| pick_directional_rect(origin, dir, local.iter().copied());
         let target = pick(src)
             .or_else(|| {
                 let next = self.neighbor_output_in_direction(fout, dir)?;
@@ -148,7 +147,6 @@ impl DesktopState {
                     src,
                     dir,
                     self.focusable_layer(&self.outputs[&next], floating),
-                    |w| *w,
                 )
             })
             .or_else(|| {
@@ -174,9 +172,7 @@ impl DesktopState {
         let (rec, ws_num) = self.placed_window(&fwin)?;
         let usable = self.workspace_usable_rect(ws_num);
         let Placement::Tiled(_, leaf) = rec.placement else {
-            let cur = rec
-                .float_rect
-                .unwrap_or_else(|| centered_float_rect(usable));
+            let cur = rec.float_rect_on(usable, false);
             let axis = dir.axis();
             let mut moved = axis.orient(cur);
             moved.x += if dir.is_positive() {
@@ -199,21 +195,13 @@ impl DesktopState {
         let Some(&(_, _, src_rect)) = cells.iter().find(|(n, _, _)| *n == leaf) else {
             return Ok(false);
         };
-        let eligible = cells.into_iter().map(|(n, w, r)| ((n, w), r));
-
-        if let Some((target_node, _)) =
-            pick_directional_rect(src_rect, dir, eligible, |(_, wid)| *wid)
-        {
-            return Ok(self
-                .move_tile(
-                    &fwin,
-                    ws_num,
-                    Some(TileDrop {
-                        node: target_node,
-                        side: Some((dir.axis(), !dir.is_positive())),
-                    }),
-                )
-                .is_some());
+        let eligible = cells.into_iter().map(|(n, w, r)| ((w, n), r));
+        if let Some((_, node)) = pick_directional_rect(src_rect, dir, eligible) {
+            let drop = TileDrop {
+                node,
+                side: Some((dir.axis(), !dir.is_positive())),
+            };
+            return Ok(self.move_tile(&fwin, ws_num, Some(drop)).is_some());
         }
 
         let Some(dest_oid) = ws
@@ -225,7 +213,6 @@ impl DesktopState {
         let dest_ws = self.outputs[&dest_oid].visible_workspace;
         self.move_tile(&fwin, dest_ws, None)
             .expect("neighbor has an assigned workspace");
-        self.focused_output = Some(dest_oid);
         self.focus_window_direct(&fwin);
         self.prune_empty_workspaces();
         Ok(true)
@@ -305,13 +292,12 @@ impl DesktopState {
         let mut remaining: BTreeSet<_> = self.layout.leaves(ws.tree).map(|(_, w)| w).collect();
         let mut spec = root.clone();
         let mut pending = vec![(&mut spec, true)];
-        while let Some((node, is_root)) = pending.pop() {
-            let value = node.weight().unwrap_or(1.0);
-            if !value.is_finite() || value <= 0.0 {
-                return Err(format!("invalid weight {value}: must be finite and > 0"));
-            }
-            let weight = match node {
-                TreeNodeSpec::Leaf { window, weight } => {
+        while let Some((TreeNodeSpec::Weighted { kind, weight }, is_root)) = pending.pop() {
+            let value = weight.unwrap_or(1.0);
+            require! { value.is_finite() && value > 0.0 => "invalid weight {value}: must be finite and > 0"; }
+            *weight = (!is_root).then_some(value);
+            match kind {
+                TreeKind::Leaf { window } => {
                     if !remaining.remove(window.as_str()) {
                         return Err(match self.windows.get(window) {
                             None => format!("unknown window '{window}'"),
@@ -323,22 +309,12 @@ impl DesktopState {
                             }
                         });
                     }
-                    weight
                 }
-                TreeNodeSpec::Split {
-                    children, weight, ..
-                } => {
-                    if children.len() < 2 {
-                        return Err(format!(
-                            "split must have at least 2 children (got {})",
-                            children.len()
-                        ));
-                    }
+                TreeKind::Split { children, .. } => {
+                    require! { children.len() >= 2 => "split must have at least 2 children (got {})", children.len(); }
                     pending.extend(children.iter_mut().rev().map(|c| (c, false)));
-                    weight
                 }
             };
-            *weight = (!is_root).then_some(value);
         }
         if let Some(w) = remaining.first() {
             return Err(format!(

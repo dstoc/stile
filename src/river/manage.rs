@@ -1,10 +1,10 @@
 use super::objects::*;
 use serde_json::{Value, json};
 
-use super::{PendingManageAction, RiverApp, Shutdown, WindowMetadata};
-use crate::command::{Command, Point, Rect, ToggleMode};
+use super::{PendingManageAction, RiverApp, Shutdown, WindowMetadata, changed};
+use crate::command::{Command, CommandResult, Rect};
 use crate::config::ResolvedKeyBinding;
-use crate::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
+use crate::interaction::{GestureKind, GrabEnd, begin_grab};
 use crate::river::bindings::ESCAPE;
 
 impl RiverApp {
@@ -118,7 +118,7 @@ impl RiverApp {
         });
         if just_adopted {
             self.state.pending_warp = None;
-        } else if had_new_windows && !self.state.exclusive_layer_focus {
+        } else if had_new_windows {
             self.clear_non_exclusive_defer();
         }
         let mut new_window_warp = focused_new.filter(|id| {
@@ -161,20 +161,18 @@ impl RiverApp {
                 && let Some(iw) = self.windows.get(&iw_obj).map(|w| w.id.clone())
             {
                 new_window_warp = None;
-                if !self.state.exclusive_layer_focus {
-                    self.clear_non_exclusive_defer();
-                }
+                self.clear_non_exclusive_defer();
                 self.state.handle_window_interaction(&iw);
             }
             if let Some((dx, dy)) = events.op_delta
                 && let Some((gsid, grab)) = &mut self.active_grab
                 && gsid == &sid
-                && !update_grab(&mut self.state, grab, dx, dy)
+                && grab.update(&mut self.state, dx, dy).is_none()
             {
                 self.cancel_active_grab();
             }
             if events.op_released && self.active_grab.as_ref().is_some_and(|(s, _)| s == &sid) {
-                self.end_grab(finish_grab);
+                self.end_grab(GrabEnd::Release);
             }
         }
 
@@ -196,70 +194,47 @@ impl RiverApp {
 
         self.process_pending_key_events();
 
-        let actions = std::mem::take(&mut self.txn.actions);
-        for act in actions {
+        use PendingManageAction::{Command as Run, Fullscreen, Grab};
+        for act in std::mem::take(&mut self.txn.actions) {
             match act {
-                PendingManageAction::Window(window, event) => match event {
-                    WindowEvent::FullscreenRequested { .. }
-                    | WindowEvent::ExitFullscreenRequested
-                        if !self.state.locked =>
-                    {
-                        let mode = if matches!(event, WindowEvent::ExitFullscreenRequested) {
-                            ToggleMode::Off
-                        } else {
-                            ToggleMode::On
-                        };
+                Fullscreen(window, mode) => {
+                    if !self.state.locked {
                         let _ = self.state.set_window_fullscreen(&window, mode);
                     }
-                    WindowEvent::PointerMoveRequested { seat } => {
-                        self.start_pointer_grab(seat, Some(&window), GestureKind::Move, None)
-                    }
-                    WindowEvent::PointerResizeRequested { seat, edges } => {
-                        let bits = u32::from(edges);
-                        let sides = (bits & 4 != 0, bits & 8 != 0, bits & 1 != 0, bits & 2 != 0);
-                        self.start_pointer_grab(
-                            seat,
-                            Some(&window),
-                            GestureKind::Resize,
-                            Some(sides),
-                        );
-                    }
-                    _ => {}
-                },
-                PendingManageAction::KeyRepeat(binding) => {
-                    if !self.state.locked {
-                        let _ =
-                            self.dispatch_manage_action(&binding.command, Some(binding.warp), true);
+                }
+                Grab(window, seat, kind, edges) => {
+                    self.start_pointer_grab(seat, Some(&window), kind, edges);
+                }
+                Run(Some(to), Command::Exit {}, _) if !self.state.locked => {
+                    self.drain_armed_cleanups();
+                    self.reply(to, Ok(json!({ "changed": true, "exiting": true })));
+                    self.extensions.wm.exit_session();
+                    self.shutdown = Some(Shutdown::ExitSession);
+                }
+                Run(Some(to), Command::Restart { binary }, _) => {
+                    let result = self.prepare_restart(binary);
+                    let ready = result.is_ok();
+                    self.reply(to, result);
+                    if ready {
+                        self.extensions.wm.stop();
+                        return;
                     }
                 }
-                PendingManageAction::Ipc(to, command, warp) => {
-                    if matches!(command, Command::Exit {}) && !self.state.locked {
-                        self.drain_armed_cleanups();
-                        self.reply(to, Ok(json!({ "changed": true, "exiting": true })));
-                        self.extensions.wm.exit_session();
-                        self.shutdown = Some(Shutdown::ExitSession);
-                    } else if let Command::Restart { binary } = command {
-                        let result = self.prepare_restart(binary);
-                        let ready = result.is_ok();
-                        self.reply(to, result);
-                        if ready {
-                            self.extensions.wm.stop();
-                            return;
-                        }
-                    } else {
-                        let outcome = self.dispatch_manage_action(&command, warp, false);
-                        self.txn.responses.push((to, outcome));
+                Run(None, _, _) if self.state.locked => {}
+                Run(reply, cmd, warp) => {
+                    let result = self.manage_command(&cmd, warp);
+                    if let Some(to) = reply {
+                        self.txn.responses.push((to, result));
                     }
                 }
             }
         }
 
-        if self.txn.warp_ready {
-            self.txn.warp_ready = false;
-            if let Some(pt) = self.state.take_ready_warp_target() {
-                for seat in self.seats.keys() {
-                    seat.pointer_warp(pt.x, pt.y);
-                }
+        if std::mem::take(&mut self.txn.warp_ready)
+            && let Some(pt) = self.state.take_ready_warp_target()
+        {
+            for seat in self.seats.keys() {
+                seat.pointer_warp(pt.x, pt.y);
             }
         }
 
@@ -278,29 +253,22 @@ impl RiverApp {
                 proxy.use_ssd();
                 proxy.set_capabilities(Capabilities::Fullscreen);
             }
-            if w.last_tiled_edges != Some(pres.tiled_edges) {
+            if changed(&mut w.last_tiled_edges, Some(pres.tiled_edges)) {
                 proxy.set_tiled(if pres.tiled_edges {
-                    Edges::Top | Edges::Bottom | Edges::Left | Edges::Right
+                    Edges::all()
                 } else {
                     Edges::None
                 });
-                w.last_tiled_edges = Some(pres.tiled_edges);
             }
-            if w.last_inform_fs != Some(pres.inform_fullscreen) {
-                if pres.inform_fullscreen {
-                    proxy.inform_fullscreen();
-                } else {
-                    proxy.inform_not_fullscreen();
-                }
-                w.last_inform_fs = Some(pres.inform_fullscreen);
+            if changed(&mut w.last_inform_fs, Some(pres.inform_fullscreen)) {
+                proxy.set_informed_fullscreen(pres.inform_fullscreen);
             }
 
             let leaving_fullscreen = target.is_none() && w.last_native_fs.is_some();
             if w.last_native_fs.as_ref() != target {
-                if let Some(out) = target {
-                    proxy.fullscreen(out);
-                } else {
-                    proxy.exit_fullscreen();
+                match target {
+                    Some(out) => proxy.fullscreen(out),
+                    None => proxy.exit_fullscreen(),
                 }
                 w.last_native_fs = target.cloned();
             }
@@ -318,21 +286,17 @@ impl RiverApp {
             }
         }
 
-        if !self.state.exclusive_layer_focus {
-            let focus_proxy = self
-                .txn
-                .frame
-                .focused_window
-                .as_ref()
-                .and_then(|wid| self.window_proxies.get(wid));
-            for (proxy, seat) in &self.seats {
-                if seat.layer_focus.is_some() {
-                    continue;
-                }
-                if let Some(fp) = focus_proxy {
-                    proxy.focus_window(fp);
-                } else {
-                    proxy.clear_focus();
+        let focus = self
+            .txn
+            .frame
+            .focused_window
+            .as_ref()
+            .and_then(|wid| self.window_proxies.get(wid));
+        for (proxy, seat) in &self.seats {
+            if !self.state.exclusive_layer_focus && seat.layer_focus.is_none() {
+                match focus {
+                    Some(window) => proxy.focus_window(window),
+                    None => proxy.clear_focus(),
                 }
             }
         }
@@ -351,7 +315,7 @@ impl RiverApp {
         self.extensions.wm.manage_finish();
 
         if just_adopted && !restored {
-            self.session.run_hooks(&self.state.config, !had_new_windows);
+            self.run_hooks(!had_new_windows);
         }
     }
 
@@ -385,29 +349,25 @@ impl RiverApp {
                 rec.observed_dimensions = Some(dims);
             }
             let node = w.node.get_or_insert_with(|| proxy.get_node(&self.qh, ()));
-            if pres.visible {
-                if w.hidden {
-                    proxy.show();
-                    w.hidden = false;
+            if changed(&mut w.hidden, !pres.visible) {
+                proxy.set_visible(pres.visible);
+            }
+            if !pres.visible {
+                continue;
+            }
+            let rect = pres.rect;
+            node.set_position(rect.x, rect.y);
+            node.place_top();
+            let clip = match w.observed_dimensions {
+                Some((width, height))
+                    if pres.tiled_edges && (width > rect.width || height > rect.height) =>
+                {
+                    (rect.width.max(1), rect.height.max(1))
                 }
-                node.set_position(pres.rect.x, pres.rect.y);
-                node.place_top();
-                let (width, height) = (pres.rect.width, pres.rect.height);
-                let oversized = pres.tiled_edges
-                    && w.observed_dimensions
-                        .is_some_and(|(ow, oh)| ow > width || oh > height);
-                let clip = if oversized {
-                    (width.max(1), height.max(1))
-                } else {
-                    (0, 0)
-                };
-                if w.last_clip != clip {
-                    proxy.set_clip_box(0, 0, clip.0, clip.1);
-                    w.last_clip = clip;
-                }
-            } else if !w.hidden {
-                proxy.hide();
-                w.hidden = true;
+                _ => (0, 0),
+            };
+            if changed(&mut w.last_clip, clip) {
+                proxy.set_clip_box(0, 0, clip.0, clip.1);
             }
         }
 
@@ -436,12 +396,7 @@ impl RiverApp {
         }
     }
 
-    pub(super) fn dispatch_manage_action(
-        &mut self,
-        cmd: &Command,
-        warp: Option<bool>,
-        from_keyboard: bool,
-    ) -> Result<Value, (&'static str, String)> {
+    pub(super) fn manage_command(&mut self, cmd: &Command, warp: Option<bool>) -> CommandResult {
         if self.state.locked && !cmd.is_allowed_when_locked() {
             return Err(("locked", "session is locked".into()));
         }
@@ -459,8 +414,7 @@ impl RiverApp {
                 Ok(json!({ "changed": true, "closed_requested": target }))
             }
             Command::Spawn { argv } => self
-                .session
-                .spawn(argv, &self.state.config)
+                .spawn(argv)
                 .map(|()| json!({ "changed": true, "spawned": argv }))
                 .map_err(|e| ("spawn_failed", e)),
             Command::Reload {} => self.reload_config().map_err(|e| ("invalid_config", e)),
@@ -471,7 +425,7 @@ impl RiverApp {
             _ => {
                 let out = self
                     .state
-                    .apply_command(cmd, warp, from_keyboard)
+                    .apply_command(cmd, warp, false)
                     .map_err(|e| ("rejected", e))?;
                 let out = if matches!(cmd, Command::CursorWarp { .. }) {
                     json!({ "changed": out, "warp_scheduled": true })
@@ -481,7 +435,7 @@ impl RiverApp {
                 if self.state.passthrough {
                     self.stop_repeat_if(|_| true);
                 }
-                if !self.state.exclusive_layer_focus && cmd.clears_layer_defer() {
+                if cmd.clears_layer_defer() {
                     self.clear_non_exclusive_defer();
                 }
                 Ok(out)
@@ -496,20 +450,17 @@ impl RiverApp {
             self.shutdown = Some(Shutdown::ExitSession);
             return true;
         }
-        self.dispatch_manage_action(&binding.command, Some(binding.warp), true)
+        self.manage_command(&binding.command, Some(binding.warp))
             .is_ok()
     }
 
     pub(crate) fn cancel_active_grab(&mut self) {
-        self.end_grab(cancel_grab);
+        self.end_grab(GrabEnd::Cancel);
     }
 
-    fn end_grab<R>(
-        &mut self,
-        finish: fn(&mut crate::model::DesktopState, crate::interaction::ActiveGrab) -> R,
-    ) {
+    fn end_grab(&mut self, end: GrabEnd) {
         if let Some((sid, grab)) = self.active_grab.take() {
-            finish(&mut self.state, grab);
+            grab.end(&mut self.state, end);
             if self.seats.contains_key(&sid) {
                 sid.op_end();
             }
@@ -588,7 +539,7 @@ impl RiverApp {
         self.output_ctl.defaults_pending = !self.state.config.raw.outputs.is_empty();
         self.apply_output_defaults();
         self.apply_input_config();
-        self.session.run_hooks(&self.state.config, false);
+        self.run_hooks(false);
         Ok(json!({
             "changed": true,
             "reloaded": true,
@@ -616,15 +567,10 @@ impl RiverApp {
                 }
                 seat.pointer_enabled = false;
             }
-            if seat.pointer_enabled != enabled {
+            if changed(&mut seat.pointer_enabled, enabled) {
                 for binding in &seat.buttons {
-                    if enabled {
-                        binding.enable();
-                    } else {
-                        binding.disable();
-                    }
+                    binding.set_enabled(enabled);
                 }
-                seat.pointer_enabled = enabled;
             }
         }
     }
@@ -634,12 +580,12 @@ impl RiverApp {
         seat_obj: RiverSeatV1,
         window: Option<&str>,
         kind: GestureKind,
-        edges: Option<(bool, bool, bool, bool)>,
+        edges: Option<crate::interaction::ResizeSides>,
     ) {
         let Some(seat) = self.seats.get(&seat_obj) else {
             return;
         };
-        let ptr = seat.pointer_pos.unwrap_or(Point { x: 0, y: 0 });
+        let ptr = seat.pointer_pos.unwrap_or_default();
         let entered = || {
             self.windows
                 .get(seat.entered_window.as_ref()?)
