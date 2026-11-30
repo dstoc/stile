@@ -1,5 +1,9 @@
 #[path = "river_integration/client.rs"]
 mod client;
+#[path = "river_integration/input.rs"]
+mod input;
+#[path = "river_integration/pointer.rs"]
+mod pointer;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -30,6 +34,10 @@ struct E2eEnv {
 
 impl E2eEnv {
     fn start(mode: &str, outputs: &str, cfg_text: &str) -> Self {
+        Self::start_with(mode, outputs, cfg_text, "headless", false)
+    }
+
+    fn start_with(mode: &str, outputs: &str, cfg_text: &str, backends: &str, trace: bool) -> Self {
         let river_bin = Path::new("/opt/tools/river-out/bin/river");
         assert!(river_bin.exists());
         let unique = format!(
@@ -50,7 +58,7 @@ impl E2eEnv {
             .args(["-no-xwayland", "-log-level", "info", "-c", &init_cmd])
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
-            .env("WLR_BACKENDS", "headless")
+            .env("WLR_BACKENDS", backends)
             .env("WLR_HEADLESS_OUTPUTS", outputs)
             .env("WLR_RENDERER", "pixman")
             .env(
@@ -59,7 +67,7 @@ impl E2eEnv {
             )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(fs::File::create(runtime_dir.join("river.log")).unwrap())
             .spawn()
             .unwrap();
 
@@ -71,14 +79,25 @@ impl E2eEnv {
                     break s;
                 }
             }
-            assert!(Instant::now() < deadline, "river startup timeout");
+            assert!(
+                Instant::now() < deadline,
+                "river startup timeout: {}",
+                fs::read_to_string(runtime_dir.join("river.log")).unwrap()
+            );
             thread::sleep(Duration::from_millis(20));
         };
 
         let cfg_path = runtime_dir.join("config.toml");
         fs::write(&cfg_path, cfg_text).unwrap();
         let stile_bin = env!("CARGO_BIN_EXE_stile");
-        let stile = Command::new(stile_bin)
+        let mut command = Command::new(stile_bin);
+        command.stderr(Stdio::null());
+        if trace {
+            command
+                .env("WAYLAND_DEBUG", "client")
+                .stderr(fs::File::create(runtime_dir.join("stile.trace")).unwrap());
+        }
+        let stile = command
             .args(["run", "--session", mode, "--config"])
             .arg(&cfg_path)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
@@ -89,7 +108,6 @@ impl E2eEnv {
             .env_remove("SYSTEMD_EXEC_PID")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
 

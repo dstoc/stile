@@ -2,6 +2,8 @@ use stile::command::TreeKind;
 mod common;
 #[path = "model_invariants/layout.rs"]
 mod layout;
+#[path = "model_invariants/queries.rs"]
+mod queries;
 
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,

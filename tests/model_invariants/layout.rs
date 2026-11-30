@@ -333,3 +333,65 @@ fn same_axis_insertion_distributes_space_and_reverses_on_close() {
     assert_eq!(restored["b"].width, 576);
     common::check_invariants(&s).unwrap();
 }
+
+#[test]
+fn split_command_rotates_the_focused_tiles_without_changing_their_order() {
+    use stile::command::SplitOp;
+    let mut s = setup_two_outputs();
+    s.add_window("a".into(), None, None, None);
+    s.add_window("b".into(), None, None, None);
+    let tiles = |state: &DesktopState| {
+        state
+            .layout
+            .compute_layout(state.workspaces[&1].tree, state.outputs[&1].usable_rect)
+    };
+    let horizontal = tiles(&s);
+    let vertical = Command::Split {
+        axis: SplitOp::Vertical,
+    };
+    assert!(s.apply_command(&vertical, None, false).unwrap());
+    assert_eq!(
+        tiles(&s),
+        vec![
+            ("a".into(), Rect::new(0, 0, 1920, 540)),
+            ("b".into(), Rect::new(0, 540, 1920, 540))
+        ]
+    );
+    assert!(!s.apply_command(&vertical, None, false).unwrap());
+    s.apply_command(
+        &Command::Split {
+            axis: SplitOp::Toggle,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(tiles(&s), horizontal);
+}
+
+#[test]
+fn geometry_override_rejects_tiles_and_updates_a_float_only_once() {
+    let mut s = setup_two_outputs();
+    let rect = Rect::new(15, 30, 450, 300);
+    let cmd = Command::WindowGeometry {
+        window: "a".into(),
+        rect,
+    };
+    s.add_window("a".into(), None, None, None);
+    assert_eq!(
+        s.apply_command(&cmd, None, false).unwrap_err(),
+        "window geometry override is only valid for floating windows"
+    );
+    s.apply_command(
+        &Command::Floating {
+            mode: ToggleMode::On,
+            window: Some("a".into()),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(s.apply_command(&cmd, None, false).unwrap());
+    assert_eq!(s.compute_frame_plan().windows[0].rect, rect);
+    assert!(!s.apply_command(&cmd, None, false).unwrap());
+}
