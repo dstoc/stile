@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/dstoc/stile/compare/v0.1.0...v0.1.1) (2026-11-30)
+
+
+### Features
+
+* publish workspace and output snapshots to IPC subscribers ([#6](https://github.com/dstoc/stile/issues/6)) ([334c32b](https://github.com/dstoc/stile/commit/334c32ba0cbccc6982e5d85bb6f8f6b3bdabceb9))
+
 ## 0.1.0 (2026-11-30)
 
 
