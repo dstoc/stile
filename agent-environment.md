@@ -32,6 +32,10 @@ LD_LIBRARY_PATH=/opt/tools/river-out/lib/x86_64-linux-gnu \
 
 - `rustc 1.98.1`, `cargo 1.98.1`, `rustfmt`, `clippy-driver` live in `/home/user/.cargo/bin` (not on default non-login `PATH`). Prepend `/home/user/.cargo/bin` before `/opt/tools/bin` on `PATH` when `rust-toolchain.toml` is present.
 
+## Local checks
+
+Run `scripts/all-checks.sh` from a checkout with Git, Python 3, the pinned Rust toolchain, libxkbcommon development files, River and wtype installed. CI uses Arch's packaged River and links it at the test harness path above.
+
 ## Input integration tests
 
 The headless River tests use the `wtype` executable for a virtual keyboard and the wlroots virtual-pointer protocol for pointer gestures. Run them with `cargo test --test river_integration`.

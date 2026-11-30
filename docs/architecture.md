@@ -35,4 +35,4 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 The count includes nonblank, noncomment lines in all 25 Rust files under `src/`, including macro definitions and their invocations. These contribute **5,983 code lines** out of 6,540 physical lines. The largest production file has 606 physical lines. [manage.rs](../src/river/manage.rs)
 
-The display helper contributes **14 code lines** out of 15 physical lines, bringing the total to **5,997** against the 6,000-line target. [display.sh](../examples/display.sh)
+Run `scripts/all-checks.sh` to measure the production total and check the per-file limit.
