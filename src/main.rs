@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use stile::cli::{Cli, ConfigSubcommand, RootSubcommand, to_command};
 use stile::command::{Command, IPC_PROTOCOL_VERSION, RequestEnvelope};
 use stile::config::{load_and_validate, resolve_config_path};
-use stile::ipc::{resolve_socket_path, send_request, subscribe_stream, transport_error_json};
+use stile::ipc::{first_response, resolve_socket_path, responses, transport_error_json};
 
 fn config_summary(path: Option<&Path>) -> Result<Value, String> {
     let path = resolve_config_path(path)?;
@@ -28,21 +28,25 @@ fn send(sub: RootSubcommand, path: Option<&Path>, warp: Option<bool>) -> Result<
     let command = to_command(sub).map_err(|e| transport_error_json(1, "invalid_arguments", &e))?;
     let socket = resolve_socket_path(path).map_err(|e| transport_error_json(1, "no_socket", &e))?;
     let transport = |e: String| transport_error_json(1, "transport_error", &e);
-    if let Command::Subscribe { topics } = command {
-        subscribe_stream(&socket, topics, |line| {
-            println!("{line}");
-            true
-        })
-        .map_err(transport)?;
-        return Ok(true);
-    }
+    let subscribe = matches!(command, Command::Subscribe { .. });
     let req = RequestEnvelope {
         version: IPC_PROTOCOL_VERSION,
         id: 1,
         command,
-        warp,
+        warp: if subscribe { None } else { warp },
     };
-    let response = send_request(&socket, &req).map_err(transport)?;
+    let lines = responses(&socket, &req).map_err(transport)?;
+    if subscribe {
+        for line in lines {
+            let line = line.map_err(|e| transport(format!("subscription read error: {e}")))?;
+            let line = line.trim_end_matches('\r');
+            if !line.is_empty() {
+                println!("{line}");
+            }
+        }
+        return Ok(true);
+    }
+    let response = first_response(lines).map_err(transport)?;
     let line = serde_json::to_string(&response).map_err(|e| transport(e.to_string()))?;
     println!("{line}");
     Ok(response.ok)

@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rect {
     pub x: i32,
@@ -158,6 +158,14 @@ impl Direction {
 }
 
 impl Axis {
+    /// Express either split axis as x. Applying the same projection restores desktop coordinates.
+    pub(crate) fn orient(self, rect: Rect) -> Rect {
+        match self {
+            Self::Horizontal => rect,
+            Self::Vertical => Rect::new(rect.y, rect.x, rect.height, rect.width),
+        }
+    }
+
     pub const fn toggled(self) -> Self {
         match self {
             Self::Horizontal => Self::Vertical,
@@ -166,36 +174,36 @@ impl Axis {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DropEdge {
-    Center,
-    Left,
-    Right,
-    Top,
-    Bottom,
+// The IPC spellings and Wayland enum variants form one bidirectional mapping.
+macro_rules! output_transforms {
+    ($( $name:ident = $wire:literal => $wayland:ident; )*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum OutputTransform {
+            $( #[serde(rename = $wire)] $name, )*
+        }
+        impl From<OutputTransform> for Transform {
+            fn from(value: OutputTransform) -> Self {
+                match value { $(OutputTransform::$name => Self::$wayland,)* }
+            }
+        }
+        impl From<Transform> for OutputTransform {
+            fn from(value: Transform) -> Self {
+                match value { $(Transform::$wayland => Self::$name,)* _ => Self::Normal }
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u32)]
-pub enum OutputTransform {
-    #[serde(rename = "normal")]
-    Normal = Transform::Normal as u32,
-    #[serde(rename = "90")]
-    Rotate90 = Transform::_90 as u32,
-    #[serde(rename = "180")]
-    Rotate180 = Transform::_180 as u32,
-    #[serde(rename = "270")]
-    Rotate270 = Transform::_270 as u32,
-    #[serde(rename = "flipped")]
-    Flipped = Transform::Flipped as u32,
-    #[serde(rename = "flipped-90")]
-    Flipped90 = Transform::Flipped90 as u32,
-    #[serde(rename = "flipped-180")]
-    Flipped180 = Transform::Flipped180 as u32,
-    #[serde(rename = "flipped-270")]
-    Flipped270 = Transform::Flipped270 as u32,
+output_transforms! {
+    Normal = "normal" => Normal;
+    Rotate90 = "90" => _90;
+    Rotate180 = "180" => _180;
+    Rotate270 = "270" => _270;
+    Flipped = "flipped" => Flipped;
+    Flipped90 = "flipped-90" => Flipped90;
+    Flipped180 = "flipped-180" => Flipped180;
+    Flipped270 = "flipped-270" => Flipped270;
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceTarget {
@@ -250,7 +258,7 @@ impl<'de> Deserialize<'de> for WorkspaceTarget {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputModeSpec {
     pub width: i32,
@@ -258,35 +266,35 @@ pub struct OutputModeSpec {
     pub refresh_mhz: i32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputConfigPatch {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<OutputModeSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<[i32; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transform: Option<OutputTransform>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adaptive_sync: Option<bool>,
+macro_rules! output_properties {
+    ($( $field:ident: $ty:ty = $initial:expr; )*) => {
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct OutputConfigPatch {
+            pub name: String,
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,
+            )*
+        }
+        impl OutputConfigPatch {
+            pub(crate) fn initial_head() -> Self {
+                Self { name: String::new(), $( $field: $initial, )* }
+            }
+            pub(crate) fn inherit(&mut self, previous: &Self) {
+                $( self.$field = self.$field.or(previous.$field); )*
+            }
+        }
+    };
 }
 
-impl OutputConfigPatch {
-    pub(crate) fn inherit(&mut self, previous: &Self) {
-        self.enabled = self.enabled.or(previous.enabled);
-        self.position = self.position.or(previous.position);
-        self.scale = self.scale.or(previous.scale);
-        self.transform = self.transform.or(previous.transform);
-        self.adaptive_sync = self.adaptive_sync.or(previous.adaptive_sync);
-        if self.mode.is_none() {
-            self.mode.clone_from(&previous.mode);
-        }
-    }
+output_properties! {
+    enabled: bool = Some(true);
+    mode: OutputModeSpec = None;
+    scale: f64 = Some(1.0);
+    position: [i32; 2] = Some([0, 0]);
+    transform: OutputTransform = Some(OutputTransform::Normal);
+    adaptive_sync: bool = Some(false);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -479,37 +487,44 @@ pub struct ResponseEnvelope {
     pub error: Option<ErrorBody>,
 }
 
-impl ResponseEnvelope {
-    pub fn ok(id: u64, instance: &str, revision: u64, result: serde_json::Value) -> Self {
-        Self {
+pub type CommandResult = Result<serde_json::Value, (&'static str, String)>;
+
+#[derive(Clone, Copy)]
+pub struct Revision<'a> {
+    pub instance: &'a str,
+    pub number: u64,
+}
+
+impl Revision<'_> {
+    pub fn reply(self, id: u64, outcome: CommandResult) -> ResponseEnvelope {
+        let (result, error) = match outcome {
+            Ok(value) => (Some(value), None),
+            Err((code, message)) => (
+                None,
+                Some(ErrorBody {
+                    code: code.into(),
+                    message,
+                }),
+            ),
+        };
+        ResponseEnvelope {
             version: IPC_PROTOCOL_VERSION,
             id,
-            ok: true,
-            instance: instance.to_owned(),
-            revision,
-            result: Some(result),
-            error: None,
+            ok: error.is_none(),
+            instance: self.instance.into(),
+            revision: self.number,
+            result,
+            error,
         }
     }
 
-    pub fn err(
-        id: u64,
-        instance: &str,
-        revision: u64,
-        code: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
+    pub fn event(self, name: &str, data: serde_json::Value) -> EventEnvelope {
+        EventEnvelope {
             version: IPC_PROTOCOL_VERSION,
-            id,
-            ok: false,
-            instance: instance.to_owned(),
-            revision,
-            result: None,
-            error: Some(ErrorBody {
-                code: code.into(),
-                message: message.into(),
-            }),
+            instance: self.instance.into(),
+            revision: self.number,
+            event: name.into(),
+            data,
         }
     }
 }

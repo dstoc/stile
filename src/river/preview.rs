@@ -1,8 +1,8 @@
-use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_surface::WlSurface;
 
+use super::Protocols;
 use crate::command::Rect;
 use crate::protocol::river_window_management_v1::river_node_v1::RiverNodeV1;
 use crate::protocol::river_window_management_v1::river_shell_surface_v1::RiverShellSurfaceV1;
@@ -10,7 +10,6 @@ use crate::protocol::river_window_management_v1::river_window_manager_v1::RiverW
 use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use crate::protocol::viewporter::wp_viewport::WpViewport;
 use crate::protocol::viewporter::wp_viewporter::WpViewporter;
-use crate::river::RiverApp;
 
 pub struct DropPreview {
     surface: WlSurface,
@@ -22,13 +21,14 @@ pub struct DropPreview {
 }
 
 impl DropPreview {
-    pub fn new(
-        qh: &QueueHandle<RiverApp>,
-        compositor: &WlCompositor,
-        spbm: &WpSinglePixelBufferManagerV1,
-        viewporter: &WpViewporter,
+    pub(super) fn new(
+        protocols: &Protocols<'_>,
         wm: &RiverWindowManagerV1,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let qh = protocols.qh;
+        let compositor: WlCompositor = protocols.required(4..=6)?;
+        let spbm: WpSinglePixelBufferManagerV1 = protocols.required(1..=1)?;
+        let viewporter: WpViewporter = protocols.required(1..=1)?;
         let surface = compositor.create_surface(qh, ());
         let empty = compositor.create_region(qh, ());
         surface.set_input_region(Some(&empty));
@@ -40,14 +40,14 @@ impl DropPreview {
         let shell_surface = wm.get_shell_surface(&surface, qh, ());
         let node = shell_surface.get_node(qh, ());
 
-        Self {
+        Ok(Self {
             surface,
             buffer,
             viewport,
             shell_surface,
             node,
             last_rect: None,
-        }
+        })
     }
 
     pub fn sync_in_render(&mut self, rect: Option<Rect>) {

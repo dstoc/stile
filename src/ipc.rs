@@ -1,19 +1,21 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::{Rc, Weak};
 
 use calloop::PostAction;
 use rustix::process::getuid;
 use serde_json::{Value, json};
 
 use crate::command::{
-    Command, EventEnvelope, IPC_PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope, SubscribeTopic,
+    Command, IPC_PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope, Revision, SubscribeTopic,
 };
 
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
@@ -50,120 +52,112 @@ fn socket_path(runtime: &str, wayland_display: &str) -> Result<PathBuf, String> 
         .join("stile.sock"))
 }
 
-pub struct IpcClientConn {
-    pub stream: Arc<UnixStream>,
-    read_buf: Vec<u8>,
-    write_buf: VecDeque<Arc<[u8]>>,
-    write_offset: usize,
-    subscribed: Option<Vec<SubscribeTopic>>,
-    pub closed: bool,
+#[derive(Debug)]
+pub struct IpcClient {
+    stream: UnixStream,
+    outbox: RefCell<VecDeque<(Rc<[u8]>, usize)>>,
 }
 
-impl IpcClientConn {
-    fn new(stream: UnixStream) -> io::Result<Self> {
-        stream.set_nonblocking(true)?;
-        Ok(Self {
-            stream: Arc::new(stream),
-            read_buf: Vec::new(),
-            write_buf: VecDeque::new(),
-            write_offset: 0,
-            subscribed: None,
-            closed: false,
-        })
+impl AsFd for IpcClient {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+impl IpcClient {
+    pub fn accept(listener: &UnixListener) -> impl Iterator<Item = Rc<Self>> + '_ {
+        listener
+            .incoming()
+            .map_while(Result::ok)
+            .filter_map(|stream| {
+                stream.set_nonblocking(true).ok()?;
+                Some(Rc::new(Self {
+                    stream,
+                    outbox: RefCell::default(),
+                }))
+            })
     }
 
-    fn send(&mut self, frame: Arc<[u8]>) {
-        if self.write_buf.len() == MAX_OUTBOUND_MESSAGES {
-            self.closed = true;
-            // Wake the peer's registered source so it can retire the connection.
+    fn send(&self, frame: Rc<[u8]>) {
+        if self.outbox.borrow().len() >= MAX_OUTBOUND_MESSAGES {
             let _ = self.stream.shutdown(Shutdown::Both);
         } else {
-            self.write_buf.push_back(frame);
-            self.flush_writes();
+            self.outbox.borrow_mut().push_back((frame, 0));
+            self.flush();
         }
     }
 
-    pub fn flush_writes(&mut self) {
-        while let Some(front) = self.write_buf.front() {
-            let written = (&*self.stream).write(&front[self.write_offset..]);
-            let n = match written {
+    pub fn send_json(&self, value: &impl serde::Serialize) {
+        if let Ok(bytes) = json_line(value) {
+            self.send(bytes.into());
+        }
+    }
+
+    fn flush(&self) {
+        let mut outbox = self.outbox.borrow_mut();
+        while let Some((bytes, offset)) = outbox.front_mut() {
+            match (&self.stream).write(&bytes[*offset..]) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) | Ok(0) => {
-                    self.closed = true;
+                Ok(0) | Err(_) => {
+                    let _ = self.stream.shutdown(Shutdown::Both);
                     break;
                 }
-                Ok(n) => n,
-            };
-            self.write_offset += n;
-            if self.write_offset == front.len() {
-                self.write_buf.pop_front();
-                self.write_offset = 0;
+                Ok(n) => *offset += n,
+            }
+            if *offset == bytes.len() {
+                outbox.pop_front();
             }
         }
     }
 
-    fn receive(
-        &mut self,
-        instance: &str,
-        revision: u64,
-        requests: &mut Vec<RequestEnvelope>,
-    ) -> PostAction {
-        let start = self.read_buf.len();
-        let mut input = (&*self.stream).take((MAX_RECORD_BYTES - start) as u64);
-        match input.read_to_end(&mut self.read_buf) {
-            Ok(_) => self.closed |= input.limit() != 0,
-            Err(e) => self.closed |= e.kind() != io::ErrorKind::WouldBlock,
-        }
-        let exhausted = input.limit() == 0;
-        let reject = |conn: &mut Self, req_id, code, message: &str| {
-            enqueue_json(
-                conn,
-                &ResponseEnvelope::err(req_id, instance, revision, code, message),
-            );
-        };
-        if let Some(last) = self.read_buf[start..].iter().rposition(|&b| b == b'\n') {
-            let tail = self.read_buf.split_off(start + last + 1);
-            let frames = std::mem::replace(&mut self.read_buf, tail);
-            for line in frames.split(|&b| b == b'\n') {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if line.is_empty() {
-                    continue;
+    pub fn receive(
+        &self,
+        partial: &mut Vec<u8>,
+        at: Revision<'_>,
+    ) -> (Vec<RequestEnvelope>, PostAction) {
+        self.flush();
+        let remaining = MAX_RECORD_BYTES - partial.len();
+        let mut input = BufReader::new((&self.stream).take(remaining as u64));
+        let mut requests = Vec::new();
+        let reject =
+            |id, code, message: &str| self.send_json(&at.reply(id, Err((code, message.into()))));
+        let action = loop {
+            match input.read_until(b'\n', partial) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break PostAction::Continue,
+                Err(_) => break PostAction::Remove,
+                Ok(_) if !partial.ends_with(b"\n") => {
+                    if partial.len() == MAX_RECORD_BYTES {
+                        reject(0, "invalid_request", "IPC request exceeds 256 KiB limit");
+                    } else if input.get_ref().limit() == 0 {
+                        // Re-arm when there could already be more records on this socket.
+                        break PostAction::Reregister;
+                    }
+                    break PostAction::Remove;
                 }
-                let Ok(line) = std::str::from_utf8(line) else {
-                    self.closed = true;
-                    reject(self, 0, "invalid_request", "IPC request is not valid UTF-8");
-                    break;
-                };
+                Ok(_) => {}
+            }
+            partial.pop();
+            let bytes = partial.strip_suffix(b"\r").unwrap_or(partial);
+            let Ok(line) = std::str::from_utf8(bytes) else {
+                reject(0, "invalid_request", "IPC request is not valid UTF-8");
+                break PostAction::Remove;
+            };
+            if !line.is_empty() {
                 match parse_request_line(line) {
                     Ok(request) => requests.push(request),
-                    Err((req_id, code, message)) => reject(self, req_id, code, &message),
+                    Err((id, code, msg)) => reject(id, code, &msg),
                 }
             }
-        } else if exhausted {
-            self.closed = true;
-            reject(
-                self,
-                0,
-                "invalid_request",
-                "IPC request exceeds 256 KiB limit",
-            );
-        }
-        if self.closed {
-            PostAction::Remove
-        } else if exhausted {
-            // Re-arm after using the read budget: the socket may already hold more records.
-            PostAction::Reregister
-        } else {
-            PostAction::Continue
-        }
+            partial.clear();
+        };
+        (requests, action)
     }
 }
 
 pub struct IpcServer {
     pub socket_path: PathBuf,
-    pub listener: Arc<UnixListener>,
-    pub clients: BTreeMap<u64, IpcClientConn>,
-    next_client_id: u64,
+    pub listener: Rc<UnixListener>,
+    subscribers: Vec<(Weak<IpcClient>, Vec<SubscribeTopic>)>,
 }
 
 impl IpcServer {
@@ -205,91 +199,45 @@ impl IpcServer {
 
         Ok(Self {
             socket_path,
-            listener: Arc::new(listener),
-            clients: BTreeMap::new(),
-            next_client_id: 1,
+            listener: Rc::new(listener),
+            subscribers: Vec::new(),
         })
-    }
-
-    pub fn accept_pending(&mut self) -> Vec<(u64, Arc<UnixStream>)> {
-        let mut accepted = Vec::new();
-        while let Ok((stream, _)) = self.listener.accept() {
-            let id = self.next_client_id;
-            self.next_client_id += 1;
-            if let Ok(conn) = IpcClientConn::new(stream) {
-                accepted.push((id, Arc::clone(&conn.stream)));
-                self.clients.insert(id, conn);
-            }
-        }
-        accepted
-    }
-
-    pub fn service_client(
-        &mut self,
-        id: u64,
-        instance: &str,
-        revision: u64,
-    ) -> (Vec<RequestEnvelope>, PostAction) {
-        let mut requests = Vec::new();
-        let action = self
-            .clients
-            .get_mut(&id)
-            .map_or(PostAction::Remove, |conn| {
-                conn.flush_writes();
-                if conn.closed {
-                    PostAction::Remove
-                } else {
-                    conn.receive(instance, revision, &mut requests)
-                }
-            });
-        if action == PostAction::Remove {
-            self.clients.remove(&id);
-        }
-        (requests, action)
-    }
-
-    pub fn send_response(&mut self, client_id: u64, resp: &ResponseEnvelope) {
-        if let Some(conn) = self.clients.get_mut(&client_id) {
-            enqueue_json(conn, resp);
-        }
     }
 
     pub fn register_subscription(
         &mut self,
-        client_id: u64,
+        client: &Rc<IpcClient>,
         topics: Vec<SubscribeTopic>,
-        instance_id: &str,
-        revision: u64,
+        at: Revision<'_>,
         snapshot: Value,
     ) {
-        if let Some(conn) = self.clients.get_mut(&client_id) {
-            conn.subscribed = Some(topics);
-            enqueue_json(conn, &event(instance_id, revision, "snapshot", snapshot));
-        }
+        let weak = Rc::downgrade(client);
+        self.subscribers
+            .retain(|(peer, _)| peer.strong_count() != 0 && !peer.ptr_eq(&weak));
+        self.subscribers.push((weak, topics));
+        client.send_json(&at.event("snapshot", snapshot));
     }
 
     pub fn publish_event(
         &mut self,
         topic: SubscribeTopic,
         event_name: &str,
-        instance_id: &str,
-        revision: u64,
+        at: Revision<'_>,
         data: Value,
     ) {
-        let envelope = event(instance_id, revision, event_name, data);
-        let Ok(frame) = json_line(&envelope).map(Arc::<[u8]>::from) else {
+        let envelope = at.event(event_name, data);
+        let Ok(frame) = json_line(&envelope).map(Rc::<[u8]>::from) else {
             return;
         };
-        for conn in self.clients.values_mut() {
-            if !conn.closed
-                && conn
-                    .subscribed
-                    .as_ref()
-                    .is_some_and(|topics| topics.is_empty() || topics.contains(&topic))
-            {
-                conn.send(frame.clone());
+        self.subscribers.retain(|(peer, topics)| {
+            let Some(client) = peer.upgrade() else {
+                return false;
+            };
+            if topics.is_empty() || topics.contains(&topic) {
+                client.send(frame.clone());
             }
-        }
+            true
+        });
     }
 }
 
@@ -332,73 +280,34 @@ pub fn parse_request_line(line: &str) -> Result<RequestEnvelope, (u64, &'static 
     Ok(req)
 }
 
-fn event(instance: &str, revision: u64, name: &str, data: Value) -> EventEnvelope {
-    EventEnvelope {
-        version: IPC_PROTOCOL_VERSION,
-        instance: instance.into(),
-        revision,
-        event: name.into(),
-        data,
-    }
-}
-
 fn json_line(value: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-fn enqueue_json(conn: &mut IpcClientConn, value: &impl serde::Serialize) {
-    if let Ok(bytes) = json_line(value) {
-        conn.send(bytes.into());
-    }
-}
-
-fn connect_and_write(
+pub fn responses(
     socket: &Path,
     req: &RequestEnvelope,
-) -> Result<BufReader<UnixStream>, String> {
+) -> Result<io::Lines<BufReader<UnixStream>>, String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("failed to connect to {}: {e}", socket.display()))?;
     let line = json_line(req).map_err(|e| e.to_string())?;
     stream
         .write_all(&line)
         .map_err(|e| format!("failed to write request: {e}"))?;
-    stream.flush().map_err(|e| e.to_string())?;
-    Ok(BufReader::new(stream))
+    Ok(BufReader::new(stream).lines())
 }
 
-pub fn send_request(socket: &Path, req: &RequestEnvelope) -> Result<ResponseEnvelope, String> {
-    let mut reader = connect_and_write(socket, req)?;
-    let mut resp_line = String::new();
-    let n = reader
-        .read_line(&mut resp_line)
-        .map_err(|e| format!("failed to read response: {e}"))?;
-    if n == 0 {
-        return Err("connection closed before receiving IPC response".into());
-    }
-    serde_json::from_str(&resp_line).map_err(|e| format!("invalid response JSON: {e}"))
-}
-
-pub fn subscribe_stream(
-    socket: &Path,
-    topics: Vec<SubscribeTopic>,
-    mut on_line: impl FnMut(&str) -> bool,
-) -> Result<(), String> {
-    let req = RequestEnvelope {
-        version: IPC_PROTOCOL_VERSION,
-        id: 1,
-        command: Command::Subscribe { topics },
-        warp: None,
-    };
-    for line in connect_and_write(socket, &req)?.lines() {
-        let line = line.map_err(|e| format!("subscription read error: {e}"))?;
-        let record = line.trim_end_matches('\r');
-        if !record.is_empty() && !on_line(record) {
-            break;
-        }
-    }
-    Ok(())
+pub fn first_response(
+    mut lines: impl Iterator<Item = io::Result<String>>,
+) -> Result<ResponseEnvelope, String> {
+    let line = lines
+        .next()
+        .transpose()
+        .map_err(|e| format!("failed to read response: {e}"))?
+        .ok_or("connection closed before receiving IPC response")?;
+    serde_json::from_str(&line).map_err(|e| format!("invalid response JSON: {e}"))
 }
 
 pub fn transport_error_json(id: u64, code: &str, msg: &str) -> String {

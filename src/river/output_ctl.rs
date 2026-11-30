@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use serde_json::{Value, json};
-use wayland_client::protocol::wl_output::{Transform, WlOutput};
-use wayland_client::{Proxy, QueueHandle, WEnum};
+use wayland_client::{Proxy, WEnum};
 
 use crate::command::{OutputConfigPatch, OutputModeSpec, OutputTransform, PowerMode};
-use crate::model::query::EffectiveOutputInfo;
+use crate::model::DesktopState;
 use crate::protocol::wlr_output_management::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1;
 use crate::protocol::wlr_output_management::zwlr_output_configuration_v1::{
     self, ZwlrOutputConfigurationV1,
@@ -41,8 +40,20 @@ impl WlrHeadInfo {
 pub struct PendingOutputBatch {
     pub ipc_reply: Option<super::ReplyTo>,
     pub patches: Vec<OutputConfigPatch>,
-    pub testing: bool,
-    pub record_overrides: bool,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum OutputReport {
+    Query,
+    Applied,
+    Rejected,
+}
+
+pub struct WlOutputInfo {
+    pub name: Option<String>,
+    pub power: Option<ZwlrOutputPowerV1>,
+    pub on: bool,
 }
 
 #[derive(Default)]
@@ -51,143 +62,149 @@ pub struct OutputController {
     pub power_manager: Option<ZwlrOutputPowerManagerV1>,
     pub serial: Option<u32>,
     pub heads: HashMap<ZwlrOutputHeadV1, WlrHeadInfo>,
-    pub power_objs: HashMap<u32, (ZwlrOutputPowerV1, bool)>,
+    pub globals: HashMap<u32, WlOutputInfo>,
     pub session_overrides: BTreeMap<String, OutputConfigPatch>,
     pub pending_batch: Option<PendingOutputBatch>,
     pub defaults_pending: bool,
 }
 
 impl OutputController {
-    pub fn bind_power_for_wl_output(
-        &mut self,
-        wl_global_name: u32,
-        wl_out: &WlOutput,
-        qh: &QueueHandle<RiverApp>,
-    ) {
-        if let Some(pm) = &self.power_manager
-            && !self.power_objs.contains_key(&wl_global_name)
-        {
-            let pwr = pm.get_output_power(wl_out, qh, wl_global_name);
-            self.power_objs.insert(wl_global_name, (pwr, true));
-        }
-    }
-
-    pub fn effective_outputs(
-        &self,
-        wl_outputs: &HashMap<u32, (WlOutput, Option<String>)>,
-        logical_outputs: &BTreeMap<u64, crate::model::OutputState>,
-    ) -> Vec<EffectiveOutputInfo> {
-        let mut out: Vec<EffectiveOutputInfo> = self
+    pub(super) fn output_rows(&self, state: &DesktopState, report: OutputReport) -> Vec<Value> {
+        let mut named: Vec<_> = self
             .heads
             .values()
-            .filter_map(|h| {
-                let name = h.name.as_ref()?;
-                let mut layout = h.observed.clone();
-                layout.name.clone_from(name);
-                layout.enabled.get_or_insert(true);
-                layout.position.get_or_insert([0, 0]);
-                layout.scale.get_or_insert(1.0);
-                layout.transform.get_or_insert(OutputTransform::Normal);
-                layout.adaptive_sync.get_or_insert(false);
-                layout.mode = Some(
-                    h.current_mode()
-                        .map(|(_, mode)| mode.clone())
-                        .or_else(|| {
-                            let out = logical_outputs.values().find(|lo| lo.name == layout.name)?;
-                            Some(OutputModeSpec {
-                                width: out.full_rect.width,
-                                height: out.full_rect.height,
-                                refresh_mhz: 0,
-                            })
-                        })
-                        .unwrap_or_default(),
-                );
-                let power_on = wl_outputs
-                    .iter()
-                    .find(|(_, (_, name))| name.as_ref() == Some(&layout.name))
-                    .and_then(|(id, _)| self.power_objs.get(id))
-                    .is_none_or(|(_, on)| *on);
-                Some(EffectiveOutputInfo {
-                    layout,
-                    description: h.description.clone(),
-                    power_on,
-                    modes: h.modes.values().cloned().collect(),
-                })
-            })
+            .filter_map(|h| Some((h.name.as_ref()?, h)))
             .collect();
-        out.sort_by(|a, b| a.layout.name.cmp(&b.layout.name));
-        out
+        named.sort_by_key(|(name, _)| *name);
+        named
+            .into_iter()
+            .map(|(name, head)| {
+                let logical = state.outputs.values().find(|o| &o.name == name);
+                let mut layout = head.observed.clone();
+                layout.name.clone_from(name);
+                if report != OutputReport::Rejected {
+                    layout.mode = Some(head.current_mode().map(|(_, mode)| *mode).unwrap_or_else(
+                        || OutputModeSpec {
+                            width: logical.map_or(0, |o| o.full_rect.width),
+                            height: logical.map_or(0, |o| o.full_rect.height),
+                            refresh_mhz: 0,
+                        },
+                    ));
+                }
+                let mut row = json!(layout);
+                if report == OutputReport::Query {
+                    let power = self
+                        .globals
+                        .values()
+                        .find(|o| o.name.as_ref() == Some(name));
+                    row["description"] = json!(head.description);
+                    row["power_on"] = json!(power.is_none_or(|o| o.on));
+                    row["modes"] = head.modes.values().map(|m| json!(m)).collect();
+                }
+                row
+            })
+            .collect()
     }
 
-    pub fn set_power(&mut self, wl_global_name: u32, mode: PowerMode) -> Result<bool, String> {
-        let Some((pwr, on)) = self.power_objs.get_mut(&wl_global_name) else {
-            return Err("output power management is unavailable for target output".into());
-        };
-        let want_on = mode == PowerMode::On;
-        if *on == want_on {
-            return Ok(false);
+    pub fn set_power(
+        &mut self,
+        mode: PowerMode,
+        target: Option<&str>,
+        state: &crate::model::DesktopState,
+    ) -> super::CommandResult {
+        let all = target == Some("*");
+        let target = target
+            .or_else(|| Some(state.outputs.get(&state.focused_output?)?.name.as_str()))
+            .ok_or(("not_found", "no focused output".to_owned()))?;
+        let want = mode == PowerMode::On;
+        let mut changed = false;
+        let mut names = Vec::new();
+        if all && self.globals.is_empty() {
+            return Err(("not_found", "no outputs available".to_owned()));
         }
-        pwr.set_mode(if want_on {
-            WlrPowerMode::On
-        } else {
-            WlrPowerMode::Off
-        });
-        *on = want_on;
-        Ok(true)
+        for out in self
+            .globals
+            .values_mut()
+            .filter(|o| all || o.name.as_deref() == Some(target))
+        {
+            let power = out.power.as_ref().ok_or_else(|| {
+                (
+                    "unsupported",
+                    "output power management is unavailable for target output".to_owned(),
+                )
+            })?;
+            if out.on != want {
+                power.set_mode(if want {
+                    WlrPowerMode::On
+                } else {
+                    WlrPowerMode::Off
+                });
+                out.on = want;
+                changed = true;
+            }
+            if !all {
+                return Ok(json!({"changed": changed, "output": target}));
+            }
+            names.extend(out.name.as_deref());
+        }
+        if !all {
+            return Err(("not_found", format!("output '{target}' not found")));
+        }
+        Ok(json!({"changed": changed, "outputs": names}))
     }
+}
 
-    pub fn start_configure(
+impl RiverApp {
+    pub(super) fn start_configure(
         &mut self,
         mut patches: Vec<OutputConfigPatch>,
         ipc_reply: Option<super::ReplyTo>,
-        record_overrides: bool,
-        xwayland_enabled: bool,
-        qh: &QueueHandle<RiverApp>,
     ) -> Result<(), String> {
-        if self.pending_batch.is_some() {
+        let ctl = &self.output_ctl;
+        if ctl.pending_batch.is_some() {
             return Err("another output configuration transaction is already in flight".into());
         }
         crate::config::validate_output_patches(&patches)?;
         for patch in &mut patches {
-            if let Some(previous) = self.session_overrides.get(&patch.name) {
+            if let Some(previous) = ctl.session_overrides.get(&patch.name) {
                 patch.inherit(previous);
             }
         }
-        self.build_wlr_config(&patches, xwayland_enabled, qh)?
-            .test();
-        self.pending_batch = Some(PendingOutputBatch {
-            ipc_reply,
-            patches,
-            testing: true,
-            record_overrides,
-        });
-        Ok(())
+        self.submit_output_batch(
+            PendingOutputBatch {
+                ipc_reply,
+                patches,
+                generation: self.config_gen,
+            },
+            true,
+        )
     }
 
-    fn build_wlr_config(
-        &self,
-        patches: &[OutputConfigPatch],
-        xwayland_enabled: bool,
-        qh: &QueueHandle<RiverApp>,
-    ) -> Result<ZwlrOutputConfigurationV1, String> {
-        let mgr = self
+    fn submit_output_batch(
+        &mut self,
+        batch: PendingOutputBatch,
+        testing: bool,
+    ) -> Result<(), String> {
+        let ctl = &mut self.output_ctl;
+        let mgr = ctl
             .manager
             .as_ref()
             .ok_or("zwlr_output_manager_v1 is not advertised")?;
-        let serial = self
+        let serial = ctl
             .serial
             .ok_or("output manager has not completed initial discovery")?;
-        let mut requested: BTreeMap<_, _> = patches.iter().map(|p| (p.name.as_str(), p)).collect();
+        let mut requested: BTreeMap<_, _> =
+            batch.patches.iter().map(|p| (p.name.as_str(), p)).collect();
         let mut disabled = Vec::new();
         let mut enabled = Vec::new();
         let mut origin = [0, 0];
-        for (proxy, head) in &self.heads {
+        for (proxy, head) in &ctl.heads {
             let Some(name) = &head.name else {
                 continue;
             };
             let proposal = requested
                 .remove(name.as_str())
-                .or_else(|| self.session_overrides.get(name));
+                .or_else(|| ctl.session_overrides.get(name));
             let mut layout = proposal.cloned().unwrap_or_default();
             let requested_vrr = layout.adaptive_sync;
             layout.inherit(&head.observed);
@@ -206,7 +223,7 @@ impl OutputController {
                 found
             } else {
                 head.current_mode().map(|(proxy, spec)| {
-                    layout.mode = Some(spec.clone());
+                    layout.mode = Some(*spec);
                     proxy
                 })
             };
@@ -240,19 +257,19 @@ impl OutputController {
                 .mode
                 .as_ref()
                 .map_or((1920, 1080), |m| (m.width, m.height));
-            if xwayland_enabled
+            if self.caps.xwayland_enabled
                 && (pos[0].saturating_add(w) > i32::from(i16::MAX)
                     || pos[1].saturating_add(h) > i32::from(i16::MAX))
             {
                 return Err("normalized output coordinates exceed Xwayland i16 bounds".into());
             }
         }
-        let cfg = mgr.create_configuration(serial, qh, ());
+        let cfg = mgr.create_configuration(serial, &self.qh, testing);
         for proxy in disabled {
             cfg.disable_head(proxy);
         }
         for (proxy, layout, advertised) in enabled {
-            let ch = cfg.enable_head(proxy, qh, ());
+            let ch = cfg.enable_head(proxy, &self.qh, ());
             if let Some(mode) = advertised {
                 ch.set_mode(mode);
             } else if let Some(m) = layout.mode {
@@ -260,9 +277,7 @@ impl OutputController {
             }
             let [x, y] = layout.position.unwrap_or_default();
             ch.set_position(x, y);
-            ch.set_transform(to_wl_transform(
-                layout.transform.unwrap_or(OutputTransform::Normal),
-            ));
+            ch.set_transform(layout.transform.unwrap_or(OutputTransform::Normal).into());
             ch.set_scale(layout.scale.unwrap_or(1.0));
             if let Some(vrr) = layout.adaptive_sync {
                 ch.set_adaptive_sync(if vrr {
@@ -272,56 +287,39 @@ impl OutputController {
                 });
             }
         }
-        Ok(cfg)
-    }
-}
-
-pub fn to_wl_transform(t: OutputTransform) -> Transform {
-    Transform::try_from(t as u32).expect("OutputTransform variants use wl_output discriminants")
-}
-
-pub fn from_wl_transform(t: Transform) -> OutputTransform {
-    match t {
-        Transform::_90 => OutputTransform::Rotate90,
-        Transform::_180 => OutputTransform::Rotate180,
-        Transform::_270 => OutputTransform::Rotate270,
-        Transform::Flipped => OutputTransform::Flipped,
-        Transform::Flipped90 => OutputTransform::Flipped90,
-        Transform::Flipped180 => OutputTransform::Flipped180,
-        Transform::Flipped270 => OutputTransform::Flipped270,
-        _ => OutputTransform::Normal,
+        if testing {
+            cfg.test();
+        } else {
+            cfg.apply();
+        }
+        ctl.pending_batch = Some(batch);
+        Ok(())
     }
 }
 
 impl RiverApp {
     fn finish_output_batch(
         &mut self,
-        mut batch: PendingOutputBatch,
+        batch: PendingOutputBatch,
+        testing: bool,
         event: zwlr_output_configuration_v1::Event,
     ) {
         use zwlr_output_configuration_v1::Event as E;
-        let rejected = match event {
-            E::Succeeded if batch.testing => {
-                match self.output_ctl.build_wlr_config(
-                    &batch.patches,
-                    self.caps.xwayland_enabled,
-                    &self.qh,
-                ) {
-                    Ok(cfg) => {
-                        cfg.apply();
-                        batch.testing = false;
-                        self.output_ctl.pending_batch = Some(batch);
-                    }
-                    Err(msg) => {
-                        if let Some(to) = batch.ipc_reply {
-                            self.reply(to, Err(("output_config_failed", msg)));
-                        }
-                    }
-                }
-                return;
+        if matches!(event, E::Succeeded) && testing {
+            let reply = batch.ipc_reply.clone();
+            if let Err(msg) = self.submit_output_batch(batch, false)
+                && let Some(to) = reply
+            {
+                self.reply(to, Err(("output_config_failed", msg)));
             }
+            return;
+        }
+        let Some(to) = batch.ipc_reply else {
+            return;
+        };
+        let rejected = match event {
             E::Succeeded => {
-                if batch.record_overrides {
+                if batch.generation == self.config_gen {
                     self.output_ctl
                         .session_overrides
                         .extend(batch.patches.into_iter().map(|p| (p.name.clone(), p)));
@@ -332,21 +330,12 @@ impl RiverApp {
             E::Cancelled => Some("cancelled"),
             _ => return,
         };
-        let Some(to) = batch.ipc_reply else {
-            return;
+        let report = if rejected.is_some() {
+            OutputReport::Rejected
+        } else {
+            OutputReport::Applied
         };
-        let outputs: Value = self
-            .output_ctl
-            .effective_outputs(&self.wl_outputs, &self.state.outputs)
-            .into_iter()
-            .map(|o| {
-                let mut layout = o.layout;
-                if rejected.is_some() {
-                    layout.mode = None;
-                }
-                json!(layout)
-            })
-            .collect();
+        let outputs = Value::Array(self.output_ctl.output_rows(&self.state, report));
         let result = match rejected {
             Some(kind) => Err((
                 "output_config_rejected",
@@ -361,13 +350,7 @@ impl RiverApp {
         let ctl = &mut self.output_ctl;
         if ctl.defaults_pending && ctl.pending_batch.is_none() && ctl.serial.is_some() {
             ctl.defaults_pending = false;
-            if let Err(e) = ctl.start_configure(
-                self.state.config.raw.outputs.clone(),
-                None,
-                false,
-                self.caps.xwayland_enabled,
-                &self.qh,
-            ) {
+            if let Err(e) = self.start_configure(self.state.config.raw.outputs.clone(), None) {
                 tracing::warn!("could not apply configured outputs: {e}");
             }
         }
@@ -377,7 +360,10 @@ impl RiverApp {
 river_dispatch!(ZwlrOutputManagerV1, (), |state, _p, event, _d, _qh| {
     match event {
         zwlr_output_manager_v1::Event::Head { head } => {
-            state.output_ctl.heads.entry(head).or_default();
+            state.output_ctl.heads.entry(head).or_insert_with(|| WlrHeadInfo {
+                observed: OutputConfigPatch::initial_head(),
+                ..Default::default()
+            });
         }
         zwlr_output_manager_v1::Event::Done { serial } => {
             state.output_ctl.serial = Some(serial);
@@ -415,7 +401,7 @@ river_dispatch!(ZwlrOutputHeadV1, (), |state, proxy, event, _d, _qh| {
         zwlr_output_head_v1::Event::Transform {
             transform: WEnum::Value(t),
         } => {
-            head.observed.transform = Some(from_wl_transform(t));
+            head.observed.transform = Some(t.into());
         }
         zwlr_output_head_v1::Event::Scale { scale } => head.observed.scale = Some(scale),
         zwlr_output_head_v1::Event::AdaptiveSync {
@@ -463,11 +449,11 @@ river_dispatch!(
 
 river_dispatch!(
     ZwlrOutputConfigurationV1,
-    (),
-    |state, proxy, event, _d, _qh| {
+    bool,
+    |state, proxy, event, testing, _qh| {
         proxy.destroy();
         if let Some(batch) = state.output_ctl.pending_batch.take() {
-            state.finish_output_batch(batch, event);
+            state.finish_output_batch(batch, *testing, event);
             state.apply_output_defaults();
         }
     }
@@ -480,9 +466,9 @@ river_dispatch!(
         if let zwlr_output_power_v1::Event::Mode {
             mode: WEnum::Value(m),
         } = event
-            && let Some((_, on)) = state.output_ctl.power_objs.get_mut(wl_global)
+            && let Some(out) = state.output_ctl.globals.get_mut(wl_global)
         {
-            *on = matches!(m, WlrPowerMode::On);
+            out.on = matches!(m, WlrPowerMode::On);
         }
     }
 );

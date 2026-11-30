@@ -124,7 +124,7 @@ impl DesktopState {
         number
     }
 
-    fn assigned_workspaces(&self, oid: OutputId) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn assigned_workspaces(&self, oid: OutputId) -> impl Iterator<Item = u32> + '_ {
         self.workspaces
             .iter()
             .filter(move |(_, ws)| ws.assigned_output == Some(oid))
@@ -172,12 +172,20 @@ impl DesktopState {
         *ws.assigned_output.get_or_insert(fallback)
     }
 
-    fn show_on_output(&mut self, workspace: u32, oid: OutputId) {
-        let out = self.outputs.get_mut(&oid).unwrap();
-        out.visible_workspace = workspace;
-        let ws = self.workspaces.get_mut(&workspace).unwrap();
+    pub(super) fn place_workspace(&mut self, workspace: u32, oid: OutputId) {
+        self.outputs.get_mut(&oid).unwrap().visible_workspace = workspace;
+        let ws = self
+            .workspaces
+            .entry(workspace)
+            .or_insert_with(|| WorkspaceState::new(workspace, Some(oid)));
         ws.assigned_output = Some(oid);
         ws.evacuated_from = None;
+    }
+
+    fn show_on_output(&mut self, workspace: u32, oid: OutputId) {
+        self.place_workspace(workspace, oid);
+        let out = &self.outputs[&oid];
+        let ws = &self.workspaces[&workspace];
         for wid in &ws.floats {
             if let Some(rec) = self.windows.get_mut(wid) {
                 rec.float_rect = rec
@@ -240,11 +248,11 @@ impl DesktopState {
         self.assign_if_new(dest_num, src_oid);
 
         match self.windows[&fwin].placement {
-            Placement::Tiled { node, .. } => {
+            Placement::Tiled(_, node) => {
                 self.move_tile(src_ws, node, dest_num, None)?;
             }
-            Placement::Floating { .. } => {
-                self.move_floating_family_to_workspace(&fwin, src_ws, dest_num);
+            Placement::Floating(..) => {
+                self.move_floating_family(&fwin, src_ws, dest_num);
             }
             Placement::Stashed => return Ok(false),
         }
@@ -396,38 +404,30 @@ pub(crate) fn pick_directional_rect<K, T: Ord>(
     candidates: impl IntoIterator<Item = (K, Rect)>,
     tie_key: impl Fn(&K) -> T,
 ) -> Option<K> {
-    let sc = src.center();
+    // In axis coordinates x is the search direction; y measures perpendicular overlap.
+    let axis = dir.axis();
+    let src = axis.orient(src);
     candidates
         .into_iter()
-        .filter_map(|(key, r)| {
-            let rc = r.center();
-            let in_dir = match dir {
-                Direction::Left => rc.x < sc.x && r.x < src.x,
-                Direction::Right => rc.x > sc.x && r.right() > src.right(),
-                Direction::Up => rc.y < sc.y && r.y < src.y,
-                Direction::Down => rc.y > sc.y && r.bottom() > src.bottom(),
+        .filter_map(|(key, rect)| {
+            let r = axis.orient(rect);
+            let (forward, gap) = if dir.is_positive() {
+                (
+                    r.center().x > src.center().x && r.right() > src.right(),
+                    r.x - src.right(),
+                )
+            } else {
+                (
+                    r.center().x < src.center().x && r.x < src.x,
+                    src.x - r.right(),
+                )
             };
-            if !in_dir {
+            if !forward {
                 return None;
             }
-            let edge_dist = match dir {
-                Direction::Left => (src.x - r.right()).max(0),
-                Direction::Right => (r.x - src.right()).max(0),
-                Direction::Up => (src.y - r.bottom()).max(0),
-                Direction::Down => (r.y - src.bottom()).max(0),
-            };
-            let (s0, s1, c0, c1) = match dir.axis() {
-                crate::command::Axis::Horizontal => (src.y, src.bottom(), r.y, r.bottom()),
-                crate::command::Axis::Vertical => (src.x, src.right(), r.x, r.right()),
-            };
-            let overlaps = s0 < c1 && c0 < s1;
-            let overlap_rank = if overlaps { 0u8 } else { 1u8 };
-            let perp_dist = if overlaps {
-                0
-            } else {
-                (c0 - s1).max(s0 - c1).max(0)
-            };
-            Some(((overlap_rank, edge_dist, perp_dist, tie_key(&key)), key))
+            let overlaps = r.y < src.bottom() && src.y < r.bottom();
+            let cross_gap = (r.y - src.bottom()).max(src.y - r.bottom()).max(0);
+            Some(((!overlaps, gap.max(0), cross_gap, tie_key(&key)), key))
         })
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, key)| key)

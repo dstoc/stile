@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::{PendingManageAction, RiverApp, WindowMetadata};
 use crate::command::{Command, Point, Rect, ToggleMode};
 use crate::config::ResolvedKeyBinding;
 use crate::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
@@ -7,12 +8,11 @@ use crate::protocol::river_window_management_v1::{
     river_seat_v1::{Modifiers, RiverSeatV1},
     river_window_v1::{Capabilities, Edges, Event as WindowEvent},
 };
-use crate::river::bindings::{BindingId, BindingSlot, LayerFocus, PendingKeyEvent, escape_chord};
-use crate::river::{PendingManageAction, RiverApp};
+use crate::river::bindings::{BindingId, BindingSlot, LayerFocus, escape_chord};
 
 impl RiverApp {
     pub fn on_manage_start(&mut self) {
-        if let Some(locked) = self.pending_lock_change.take() {
+        if let Some(locked) = self.txn.lock_change.take() {
             self.state.locked = locked;
             if locked {
                 self.drain_armed_cleanups();
@@ -22,16 +22,15 @@ impl RiverApp {
 
         let closed: Vec<_> = self.windows.extract_if(|_, w| w.closed).collect();
         for (proxy, window) in closed {
-            if let Some(wid) = window.model_id {
-                self.window_proxies.remove(&wid);
+            if self.window_proxies.remove(&window.id).is_some() {
                 if self
                     .active_grab
                     .as_ref()
-                    .is_some_and(|(_, grab)| grab.target_window() == wid)
+                    .is_some_and(|(_, grab)| grab.target_window() == window.id)
                 {
                     self.cancel_active_grab();
                 }
-                self.state.remove_window(&wid);
+                self.state.remove_window(&window.id);
             }
             if let Some(node) = window.node {
                 node.destroy();
@@ -104,35 +103,24 @@ impl RiverApp {
         let mut new_windows: Vec<_> = self
             .windows
             .iter_mut()
-            .filter(|(_, w)| w.model_id.is_none())
+            .filter(|(_, w)| !self.window_proxies.contains_key(&w.id))
             .collect();
-        new_windows.sort_by(|(_, a), (_, b)| {
-            a.identifier
-                .as_deref()
-                .unwrap_or_default()
-                .cmp(b.identifier.as_deref().unwrap_or_default())
-        });
+        new_windows.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        let had_new_windows = !new_windows.is_empty();
         let mut added = Vec::with_capacity(new_windows.len());
-        for (proxy, window) in new_windows {
-            let wid = window.identifier.take().unwrap_or_else(|| {
-                let t = self.next_temp_wid;
+        for (proxy, w) in new_windows {
+            if w.id.is_empty() {
+                w.id = format!("tmp-{}", self.next_temp_wid);
                 self.next_temp_wid += 1;
-                format!("tmp-{t}")
-            });
-            self.window_proxies.insert(wid.clone(), proxy.clone());
-            window.model_id = Some(wid.clone());
-            added.push((wid, std::mem::take(&mut window.pending)));
+            }
+            self.window_proxies.insert(w.id.clone(), proxy.clone());
+            added.push((w.id.clone(), w.pending.take().unwrap_or_default()));
         }
-        let had_new_windows = !added.is_empty();
         let mut focused_new = None;
-        for (wid, meta) in added {
-            let parent = meta
-                .parent
-                .and_then(|p| self.windows.get(&p)?.model_id.clone());
-            self.state
-                .add_window(wid.clone(), meta.app_id, meta.title, parent);
-            if self.state.focused_window.as_ref() == Some(&wid) {
-                focused_new = Some(wid);
+        for (id, meta) in added {
+            self.apply_window_metadata(&id, meta, true);
+            if self.state.focused_window.as_ref() == Some(&id) {
+                focused_new = Some(id);
             }
         }
         let just_adopted = !self.initial_adopted;
@@ -160,27 +148,16 @@ impl RiverApp {
             None
         };
         if new_window_warp_candidate.is_some() {
-            self.warp_ready_for_manage = false;
+            self.txn.warp_ready = false;
         }
 
-        let mut updates = Vec::new();
-        for w in self.windows.values_mut() {
-            let Some(wid) = &w.model_id else { continue };
-            if let Some(rec) = self.state.windows.get_mut(wid) {
-                rec.min_size = w.min_size;
-                rec.max_size = w.max_size;
-            }
-            if w.pending.app_id.is_some() || w.pending.title.is_some() || w.pending.parent.is_some()
-            {
-                updates.push((wid.clone(), std::mem::take(&mut w.pending)));
-            }
-        }
-        for (wid, meta) in updates {
-            let parent = meta
-                .parent
-                .and_then(|p| self.windows.get(&p)?.model_id.clone());
-            self.state
-                .update_window_metadata(&wid, meta.app_id, meta.title, parent);
+        let updates: Vec<_> = self
+            .windows
+            .values_mut()
+            .filter_map(|w| Some((w.id.clone(), w.pending.take()?)))
+            .collect();
+        for (id, meta) in updates {
+            self.apply_window_metadata(&id, meta, false);
         }
         let seat_ids: Vec<RiverSeatV1> = self.seats.keys().cloned().collect();
         let mut any_window_interaction = false;
@@ -195,12 +172,13 @@ impl RiverApp {
                     let entered_wid = seat
                         .entered_window
                         .as_ref()
-                        .and_then(|o| self.windows.get(o)?.model_id.as_deref());
+                        .and_then(|o| self.windows.get(o))
+                        .map(|w| w.id.as_str());
                     self.state.observe_pointer_position(p, entered_wid);
                 }
             }
             if let Some(iw_obj) = events.interacted_window
-                && let Some(iw) = self.windows.get(&iw_obj).and_then(|w| w.model_id.clone())
+                && let Some(iw) = self.windows.get(&iw_obj).map(|w| w.id.clone())
             {
                 any_window_interaction = true;
                 if !self.state.exclusive_layer_focus {
@@ -230,7 +208,7 @@ impl RiverApp {
             self.state.schedule_focused_window_warp();
         }
 
-        if let Some((sid, kind)) = self.pending_pointer_press.take()
+        if let Some((sid, kind)) = self.txn.pointer_press.take()
             && !self.state.passthrough
             && !self.state.locked
             && let Some(seat) = self.seats.get(&sid)
@@ -238,7 +216,8 @@ impl RiverApp {
             let target = seat
                 .entered_window
                 .as_ref()
-                .and_then(|p| self.windows.get(p)?.model_id.clone())
+                .and_then(|p| self.windows.get(p))
+                .map(|w| w.id.clone())
                 .or_else(|| self.state.focused_window.clone());
             if let Some(id) = target {
                 self.start_pointer_grab(sid, &id, kind, None);
@@ -247,7 +226,7 @@ impl RiverApp {
 
         self.process_pending_key_events();
 
-        let actions = std::mem::take(&mut self.pending_actions);
+        let actions = std::mem::take(&mut self.txn.actions);
         for act in actions {
             match act {
                 PendingManageAction::Window(window, event) => match event {
@@ -294,14 +273,14 @@ impl RiverApp {
                         }
                     } else {
                         let outcome = self.dispatch_manage_action(&command, warp, false);
-                        self.pending_responses.push((to, outcome));
+                        self.txn.responses.push((to, outcome));
                     }
                 }
             }
         }
 
-        if self.warp_ready_for_manage {
-            self.warp_ready_for_manage = false;
+        if self.txn.warp_ready {
+            self.txn.warp_ready = false;
             if let Some(pt) = self.state.take_ready_warp_target() {
                 for seat in self.seats.keys() {
                     seat.pointer_warp(pt.x, pt.y);
@@ -312,13 +291,14 @@ impl RiverApp {
         let plan = self.state.compute_frame_plan();
         // A render-only sequence can update client dimensions, while layout and stacking
         // stay fixed until the next manage sequence.
-        self.render_order.clear();
-        self.render_order
+        self.txn.render_order.clear();
+        self.txn
+            .render_order
             .extend(plan.windows.into_iter().filter_map(|pres| {
                 let proxy = self.window_proxies.get(&pres.window)?;
                 Some((proxy.clone(), pres))
             }));
-        for (proxy, pres) in &self.render_order {
+        for (proxy, pres) in &self.txn.render_order {
             let target = pres.native_fullscreen_output.and_then(|id| {
                 self.outputs
                     .iter()
@@ -405,8 +385,28 @@ impl RiverApp {
         }
     }
 
+    fn apply_window_metadata(&mut self, id: &str, meta: WindowMetadata, new: bool) {
+        let parent = meta
+            .parent
+            .and_then(|p| self.windows.get(&p))
+            .map(|w| w.id.clone());
+        if new {
+            self.state
+                .add_window(id.to_owned(), meta.app_id, meta.title, parent);
+        } else {
+            self.state
+                .update_window_metadata(id, meta.app_id, meta.title, parent);
+        }
+        if let Some([min, max]) = meta.size_hint
+            && let Some(w) = self.state.windows.get_mut(id)
+        {
+            w.min_size = min;
+            w.max_size = max;
+        }
+    }
+
     pub fn on_render_start(&mut self) {
-        for (proxy, pres) in &self.render_order {
+        for (proxy, pres) in &self.txn.render_order {
             let w = self.windows.get_mut(proxy).unwrap();
             if let Some(dims) = w.observed_dimensions
                 && let Some(rec) = self.state.windows.get_mut(&pres.window)
@@ -454,13 +454,13 @@ impl RiverApp {
         self.publish_changes();
 
         if self.state.pending_warp.is_some() {
-            self.warp_ready_for_manage = true;
+            self.txn.warp_ready = true;
             self.wm.manage_dirty();
         }
     }
 
     pub(crate) fn flush_pending_responses(&mut self) {
-        for (to, result) in std::mem::take(&mut self.pending_responses) {
+        for (to, result) in std::mem::take(&mut self.txn.responses) {
             self.reply(to, result);
         }
     }
@@ -494,51 +494,19 @@ impl RiverApp {
                 .map_err(|e| ("spawn_failed", e)),
             Command::Reload {} => self.reload_config().map_err(|e| ("invalid_config", e)),
             Command::OutputPower { mode, output } => {
-                if output.as_deref() == Some("*") {
-                    let globals: Vec<u32> = self.wl_outputs.keys().copied().collect();
-                    if globals.is_empty() {
-                        return Err(("not_found", "no outputs available".to_owned()));
-                    }
-                    let mut changed = false;
-                    let mut updated = Vec::new();
-                    for g in globals {
-                        changed |= self
-                            .output_ctl
-                            .set_power(g, *mode)
-                            .map_err(|e| ("unsupported", e))?;
-                        if let Some((_, Some(name))) = self.wl_outputs.get(&g) {
-                            updated.push(name.clone());
-                        }
-                    }
-                    return Ok(json!({ "changed": changed, "outputs": updated }));
-                }
-                let target_name = match output {
-                    Some(n) => n.clone(),
-                    None => self
-                        .state
-                        .focused_output
-                        .and_then(|oid| self.state.outputs.get(&oid))
-                        .map(|o| o.name.clone())
-                        .ok_or(("not_found", "no focused output".to_owned()))?,
-                };
-                let wl_global = self
-                    .wl_outputs
-                    .iter()
-                    .find(|(_, (_, n))| n.as_deref() == Some(target_name.as_str()))
-                    .map(|(&g, _)| g)
-                    .ok_or(("not_found", format!("output '{target_name}' not found")))?;
-                let changed = self
-                    .output_ctl
-                    .set_power(wl_global, *mode)
-                    .map_err(|e| ("unsupported", e))?;
-                Ok(json!({ "changed": changed, "output": target_name }))
+                self.output_ctl
+                    .set_power(*mode, output.as_deref(), &self.state)
             }
             _ => {
                 let out = self
                     .state
                     .apply_command(cmd, warp, from_keyboard)
-                    .map(|o| o.result)
                     .map_err(|e| ("rejected", e))?;
+                let out = if matches!(cmd, Command::CursorWarp { .. }) {
+                    json!({ "changed": out, "warp_scheduled": true })
+                } else {
+                    json!({ "changed": out })
+                };
                 if self.state.passthrough {
                     self.cancel_repeat();
                 }
@@ -584,14 +552,10 @@ impl RiverApp {
 
     fn process_pending_key_events(&mut self) {
         use crate::protocol::river_xkb_bindings_v1::river_xkb_binding_v1::Event;
-        for ev in std::mem::take(&mut self.bindings.pending_events) {
-            let (key, event) = match ev {
-                PendingKeyEvent::ModifiersUpdate(mods) => {
-                    self.state.active_modifiers = mods;
-                    continue;
-                }
-                PendingKeyEvent::Binding(key, event) => (key, event),
-            };
+        if let Some(mods) = self.bindings.modifiers.take() {
+            self.state.active_modifiers = mods;
+        }
+        for (key, event) in std::mem::take(&mut self.bindings.pending_events) {
             let configured = self.state.config.bindings.get(&key.1);
             let allowed = !self.state.locked
                 && (!self.state.passthrough || configured.is_some_and(|b| b.passthrough));
@@ -660,9 +624,6 @@ impl RiverApp {
         self.state.config = new_cfg;
         self.config_gen += 1;
         self.output_ctl.session_overrides.clear();
-        if let Some(batch) = &mut self.output_ctl.pending_batch {
-            batch.record_overrides = false;
-        }
         self.output_ctl.defaults_pending = !self.state.config.raw.outputs.is_empty();
         self.apply_output_defaults();
         self.input_ctl

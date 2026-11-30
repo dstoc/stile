@@ -393,8 +393,8 @@ fn directional_focus_wrapping_and_monitor_swap_warp() {
             true,
         )
         .unwrap();
-    assert!(out.changed);
-    assert!(out.needs_warp_on_render);
+    assert!(out);
+    assert!(s.pending_warp.is_some());
     assert_eq!(s.outputs[&2].visible_workspace, 1);
     assert_eq!(s.focused_output, Some(2));
     assert_eq!(s.focused_window.as_deref(), Some("l1"));
@@ -801,7 +801,7 @@ fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
             false,
         )
         .unwrap();
-    assert!(outcome.changed);
+    assert!(outcome);
     assert_eq!(s.focused_window.as_deref(), Some("f1"));
     assert_eq!(s.workspaces[&1].floats, vec!["f2", "f1"]);
     let frame_order: Vec<String> = s
@@ -828,7 +828,7 @@ fn floating_keyboard_focus_raises_to_top_while_hover_does_not() {
             false,
         )
         .unwrap();
-    assert!(outcome.changed);
+    assert!(outcome);
     assert_eq!(s.workspaces[&1].floats, vec!["f1", "f2"]);
 
     // FocusLayer switching from tiling back to floating keeps the focused float on top.

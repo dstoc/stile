@@ -1,35 +1,32 @@
 use std::collections::BTreeMap;
 
-use crate::command::{Axis, Direction, DropEdge, LayerTarget, Rect, SplitOp, TreeNodeSpec};
+use crate::command::{Axis, Direction, LayerTarget, Rect, SplitOp, TreeNodeSpec};
 use crate::model::tree::{NodeId, SplitTree, WindowId};
 use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable, pick_directional_rect};
-use crate::model::{DesktopState, Placement};
+use crate::model::{DesktopState, OutputState, Placement};
+
+/// A center drop swaps leaves on one workspace; an edge inserts before or after the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TileDrop {
+    pub node: NodeId,
+    pub side: Option<(Axis, bool)>,
+}
 
 const FLOAT_MOVE_STEP: i32 = 40;
 
 impl DesktopState {
     pub fn focus_window_direct(&mut self, wid: &str) {
-        let Some(rec) = self.windows.get(wid) else {
+        let Some(ws_num) = self.windows.get(wid).and_then(|w| w.workspace()) else {
             return;
         };
-        let Some(ws_num) = rec.workspace() else {
-            return;
-        };
-        if let Some(oid) = self
-            .workspaces
-            .get(&ws_num)
-            .and_then(|ws| ws.assigned_output)
-        {
+        let ws = self.workspaces.get_mut(&ws_num).expect("placed workspace");
+        if let Some(oid) = ws.assigned_output {
             self.focused_output = Some(oid);
-            if let Some(out) = self.outputs.get_mut(&oid) {
-                out.visible_workspace = ws_num;
-            }
+            self.outputs.get_mut(&oid).unwrap().visible_workspace = ws_num;
         }
         self.focused_window = Some(wid.to_owned());
-        if let Some(ws) = self.workspaces.get_mut(&ws_num) {
-            ws.focus_history.retain(|w| w != wid);
-            ws.focus_history.push(wid.to_owned());
-        }
+        ws.focus_history.retain(|w| w != wid);
+        ws.focus_history.push(wid.to_owned());
         self.touch_workspace_mru(ws_num);
     }
 
@@ -47,33 +44,33 @@ impl DesktopState {
             self.is_window_eligible_for_focus(w)
                 && floating_filter.is_none_or(|f| self.windows[w].is_floating() == f)
         };
-        ws.focus_history
-            .iter()
-            .rev()
-            .chain(ws.floats.iter().rev())
-            .find(|w| eligible(w))
-            .cloned()
-            .or_else(|| ws.tree.leaves().into_iter().map(|(_, w)| w).find(eligible))
+        ws.preferred_window(ws.floats.iter().rev(), eligible)
+    }
+
+    fn focus_candidate(&mut self, candidate: Option<WindowId>) -> bool {
+        candidate.is_some_and(|wid| {
+            self.focus_window_direct(&wid);
+            true
+        })
     }
 
     pub(crate) fn focus_workspace_mru(&mut self, ws_num: u32) {
-        if let Some(wid) = self.pick_workspace_mru(ws_num, None) {
-            self.focus_window_direct(&wid);
-        } else {
+        if !self.focus_candidate(self.pick_workspace_mru(ws_num, None)) {
             self.focused_window = None;
         }
     }
 
     pub(crate) fn repair_focus_after_change(&mut self) {
-        if let Some(fwin) = self.focused_window.clone()
-            && self.is_window_eligible_for_focus(&fwin)
+        if self
+            .focused_window
+            .as_deref()
+            .is_some_and(|w| self.is_window_eligible_for_focus(w))
         {
             return;
         }
+        self.focused_window = None;
         if let Some(ws) = self.focused_workspace_num() {
             self.focus_workspace_mru(ws);
-        } else {
-            self.focused_window = None;
         }
     }
 
@@ -93,187 +90,149 @@ impl DesktopState {
         if want_float == cur_is_float && self.focused_window.is_some() {
             return false;
         }
-        let Some(wid) = self.pick_workspace_mru(ws_num, Some(want_float)) else {
-            return false;
-        };
-        self.focus_window_direct(&wid);
-        true
+        self.focus_candidate(self.pick_workspace_mru(ws_num, Some(want_float)))
     }
 
-    fn layer_rects_on_workspace(&self, ws_num: u32, floating: bool) -> Vec<(&str, Rect)> {
-        let Some(out) = self
-            .outputs
-            .values()
-            .find(|o| o.visible_workspace == ws_num)
-        else {
-            return Vec::new();
-        };
-        let ws = &self.workspaces[&ws_num];
-        let full = self.active_fullscreen_on_workspace(ws_num);
-        let eligible = |w: &str| self.in_focus_group(w, full.as_deref());
-        if floating {
-            ws.floats
-                .iter()
-                .filter(|w| eligible(w))
-                .map(|w| {
-                    let rect = self.windows[w]
+    /// Tiled and floating candidates use their ordinary geometry even in a fullscreen group.
+    fn focusable_layer<'a>(
+        &'a self,
+        out: &OutputState,
+        floating: bool,
+    ) -> impl Iterator<Item = (&'a str, Rect)> {
+        let ws = &self.workspaces[&out.visible_workspace];
+        let usable = out.usable_rect;
+        let rects: Box<dyn Iterator<Item = (&str, Rect)>> = if floating {
+            Box::new(ws.floats.iter().map(move |w| {
+                (
+                    w.as_str(),
+                    self.windows[w]
                         .float_rect
-                        .unwrap_or_else(|| centered_float_rect(out.usable_rect));
-                    (w.as_str(), rect)
-                })
-                .collect()
+                        .unwrap_or_else(|| centered_float_rect(usable)),
+                )
+            }))
         } else {
-            ws.tree
-                .leaf_rects(out.usable_rect)
-                .filter(|(_, w, r)| !r.is_empty() && eligible(w))
-                .map(|(_, w, r)| (w, r))
-                .collect()
-        }
-    }
-
-    fn in_focus_group(&self, wid: &str, full: Option<&str>) -> bool {
-        full.is_none_or(|root| root == wid || self.is_descendant_of(wid, root))
+            Box::new(ws.tree.leaf_rects(usable).map(|(_, w, r)| (w, r)))
+        };
+        let full = self.active_fullscreen_on_workspace(ws.number);
+        rects.filter(move |(w, r)| {
+            (floating || !r.is_empty())
+                && full
+                    .as_deref()
+                    .is_none_or(|root| root == *w || self.is_descendant_of(w, root))
+        })
     }
 
     pub fn is_window_eligible_for_focus(&self, wid: &str) -> bool {
-        let Some(ws) = self.windows.get(wid).and_then(|r| r.workspace()) else {
+        let Some(rec) = self.windows.get(wid) else {
             return false;
         };
-        let Some(out) = self
-            .outputs
+        self.outputs
             .values()
-            .find(|out| out.visible_workspace == ws)
-        else {
-            return false;
-        };
-        if !self.in_focus_group(wid, self.active_fullscreen_on_workspace(ws).as_deref()) {
-            return false;
-        }
-        self.windows[wid].is_floating()
-            || self.workspaces[&ws]
-                .tree
-                .leaf_rects(out.usable_rect)
-                .find(|(_, w, _)| *w == wid)
-                .is_none_or(|(_, _, r)| !r.is_empty())
+            .find(|o| Some(o.visible_workspace) == rec.workspace())
+            .is_some_and(|out| {
+                self.focusable_layer(out, rec.is_floating())
+                    .any(|(w, _)| w == wid)
+            })
     }
 
     pub(crate) fn focus_direction(&mut self, dir: Direction) -> bool {
         let Some(fout) = self.focused_output else {
             return false;
         };
-        let ws_num = self.outputs[&fout].visible_workspace;
-        let Some(fwin) = self.focused_window.clone() else {
-            if let Some(noid) = self.neighbor_output_in_direction(fout, dir) {
-                let nws = self.outputs[&noid].visible_workspace;
-                self.focused_output = Some(noid);
-                self.focus_workspace_mru(nws);
-                return self.focused_window.is_some() || self.focused_output == Some(noid);
-            }
-            return false;
+        let out = &self.outputs[&fout];
+        let Some(fwin) = self.focused_window.as_deref() else {
+            let Some(next) = self.neighbor_output_in_direction(fout, dir) else {
+                return false;
+            };
+            self.focused_output = Some(next);
+            self.focus_workspace_mru(self.outputs[&next].visible_workspace);
+            return true;
         };
 
-        let floating = self.windows[&fwin].is_floating();
-        let mut local = self.layer_rects_on_workspace(ws_num, floating);
-        let Some(src_rect) = local.iter().find(|(w, _)| *w == fwin).map(|(_, r)| *r) else {
+        let floating = self.windows[fwin].is_floating();
+        let mut local: Vec<_> = self.focusable_layer(out, floating).collect();
+        let Some(index) = local.iter().position(|(w, _)| *w == fwin) else {
             return false;
         };
-
-        local.retain(|(w, _)| *w != fwin);
-        fn pick(from: Rect, dir: Direction, rects: &[(&str, Rect)]) -> Option<WindowId> {
-            pick_directional_rect(from, dir, rects.iter().copied(), |id| *id).map(str::to_owned)
-        }
-        let target = pick(src_rect, dir, &local)
+        let (_, src) = local.swap_remove(index);
+        let pick = |origin| pick_directional_rect(origin, dir, local.iter().copied(), |w| *w);
+        let target = pick(src)
             .or_else(|| {
                 let next = self.neighbor_output_in_direction(fout, dir)?;
-                let remote =
-                    self.layer_rects_on_workspace(self.outputs[&next].visible_workspace, floating);
-                pick(src_rect, dir, &remote)
+                pick_directional_rect(
+                    src,
+                    dir,
+                    self.focusable_layer(&self.outputs[&next], floating),
+                    |w| *w,
+                )
             })
             .or_else(|| {
-                let usable = self.workspace_usable_rect(ws_num);
-                let mut wrapped = src_rect;
-                match dir {
-                    Direction::Left => wrapped.x = usable.right() + 1,
-                    Direction::Right => wrapped.x = usable.x - wrapped.width - 1,
-                    Direction::Up => wrapped.y = usable.bottom() + 1,
-                    Direction::Down => wrapped.y = usable.y - wrapped.height - 1,
-                }
-                pick(wrapped, dir, &local)
-            });
-        if let Some(wid) = target {
-            self.focus_window_direct(&wid);
-            return true;
-        }
-        false
+                let axis = dir.axis();
+                let bounds = axis.orient(out.usable_rect);
+                let mut wrapped = axis.orient(src);
+                wrapped.x = if dir.is_positive() {
+                    bounds.x - wrapped.width - 1
+                } else {
+                    bounds.right() + 1
+                };
+                pick(axis.orient(wrapped))
+            })
+            .map(str::to_owned);
+        self.focus_candidate(target)
     }
 
     pub(crate) fn move_direction(&mut self, dir: Direction) -> Result<bool, String> {
         let Some(fwin) = self.focused_window.clone() else {
             return Ok(false);
         };
-        let ws_num = self.windows[&fwin].workspace().ok_or("window stashed")?;
-
-        if self.windows[&fwin].is_floating() {
-            let usable = self.workspace_usable_rect(ws_num);
-            let cur = self.windows[&fwin]
+        let (rec, ws_num) = self.placed_window(&fwin)?;
+        let usable = self.workspace_usable_rect(ws_num);
+        let Placement::Tiled(_, leaf) = rec.placement else {
+            let cur = rec
                 .float_rect
                 .unwrap_or_else(|| centered_float_rect(usable));
-            let mut moved = cur;
-            match dir {
-                Direction::Left => moved.x -= FLOAT_MOVE_STEP,
-                Direction::Right => moved.x += FLOAT_MOVE_STEP,
-                Direction::Up => moved.y -= FLOAT_MOVE_STEP,
-                Direction::Down => moved.y += FLOAT_MOVE_STEP,
+            let axis = dir.axis();
+            let mut moved = axis.orient(cur);
+            moved.x += if dir.is_positive() {
+                FLOAT_MOVE_STEP
+            } else {
+                -FLOAT_MOVE_STEP
+            };
+            let clamped = clamp_rect_to_usable(axis.orient(moved), usable);
+            if cur != clamped {
+                self.windows.get_mut(&fwin).unwrap().float_rect = Some(clamped);
             }
-            let clamped = clamp_rect_to_usable(moved, usable);
-            if clamped == cur {
-                return Ok(false);
-            }
-            self.windows.get_mut(&fwin).unwrap().float_rect = Some(clamped);
-            return Ok(true);
-        }
-
-        let Placement::Tiled { node: leaf, .. } = self.windows[&fwin].placement else {
-            unreachable!()
+            return Ok(cur != clamped);
         };
 
-        if self
-            .workspaces
-            .get_mut(&ws_num)
-            .unwrap()
-            .tree
-            .move_sibling(leaf, dir)
-        {
+        let ws = self.workspaces.get_mut(&ws_num).unwrap();
+        if ws.tree.move_sibling(leaf, dir) {
             return Ok(true);
         }
-
-        let usable = self.workspace_usable_rect(ws_num);
-        let cells: Vec<_> = self.workspaces[&ws_num].tree.leaf_rects(usable).collect();
+        let cells: Vec<_> = ws.tree.leaf_rects(usable).collect();
         let Some(&(_, _, src_rect)) = cells.iter().find(|(n, _, _)| *n == leaf) else {
             return Ok(false);
         };
-        let eligible = cells
-            .into_iter()
-            .filter(|(n, _, _)| *n != leaf)
-            .map(|(n, w, r)| ((n, w), r));
-
-        let near_edge = match dir {
-            Direction::Left => DropEdge::Right,
-            Direction::Right => DropEdge::Left,
-            Direction::Up => DropEdge::Bottom,
-            Direction::Down => DropEdge::Top,
-        };
+        let eligible = cells.into_iter().map(|(n, w, r)| ((n, w), r));
 
         if let Some((target_node, _)) =
             pick_directional_rect(src_rect, dir, eligible, |(_, wid)| *wid)
         {
-            return self.move_tile(ws_num, leaf, ws_num, Some((target_node, near_edge)));
+            return self.move_tile(
+                ws_num,
+                leaf,
+                ws_num,
+                Some(TileDrop {
+                    node: target_node,
+                    side: Some((dir.axis(), !dir.is_positive())),
+                }),
+            );
         }
 
-        let Some(src_oid) = self.workspaces[&ws_num].assigned_output else {
-            return Ok(false);
-        };
-        let Some(dest_oid) = self.neighbor_output_in_direction(src_oid, dir) else {
+        let Some(dest_oid) = ws
+            .assigned_output
+            .and_then(|o| self.neighbor_output_in_direction(o, dir))
+        else {
             return Ok(false);
         };
         let dest_ws = self.outputs[&dest_oid].visible_workspace;
@@ -289,35 +248,28 @@ impl DesktopState {
         src: u32,
         node: NodeId,
         dst: u32,
-        drop: Option<(NodeId, DropEdge)>,
+        drop: Option<TileDrop>,
     ) -> Result<bool, String> {
-        if src == dst && drop.is_none_or(|(target, _)| node == target) {
+        if src == dst && drop.is_none_or(|target| node == target.node) {
             return Ok(false);
         }
         let ws = self
             .workspaces
-            .get(&dst)
+            .get_mut(&dst)
             .ok_or_else(|| format!("workspace {dst} not found"))?;
-        let anchor = match drop {
-            Some((target, edge)) => {
-                if ws.tree.node(target).and_then(|n| n.window()).is_none() {
-                    return Err(format!("node {} is not a leaf", target.0));
-                }
-                if src == dst && edge == DropEdge::Center {
-                    self.workspaces
-                        .get_mut(&src)
-                        .unwrap()
-                        .tree
-                        .swap_nodes(node, target)?;
-                    return Ok(true);
-                }
-                let axis = match edge {
-                    DropEdge::Top | DropEdge::Bottom => Axis::Vertical,
-                    _ => Axis::Horizontal,
-                };
-                Some((target, axis))
+        let (axis, after) = drop
+            .and_then(|d| d.side)
+            .unwrap_or((Axis::Horizontal, true));
+        let anchor = if let Some(target) = drop {
+            if ws.tree.node(target.node).and_then(|n| n.window()).is_none() {
+                return Err(format!("node {} is not a leaf", target.node.0));
             }
-            None => ws.tree.first_leaf().map(|n| (n, Axis::Horizontal)),
+            if src == dst && target.side.is_none() {
+                return Ok(ws.tree.swap_leaves(node, target.node).is_some());
+            }
+            Some(target.node)
+        } else {
+            ws.tree.first_leaf()
         };
         let source = self
             .workspaces
@@ -327,13 +279,15 @@ impl DesktopState {
         if src != dst {
             source.focus_history.retain(|w| w != &wid);
         }
-        let after = !matches!(drop, Some((_, DropEdge::Top | DropEdge::Left)));
-        self.insert_tile(dst, (node, wid.clone()), anchor, after, false)?;
+        self.insert_tile(
+            dst,
+            (node, wid.clone()),
+            anchor.map(|n| (n, axis)),
+            after,
+            false,
+        )?;
         if src != dst {
-            self.windows.get_mut(&wid).unwrap().placement = Placement::Tiled {
-                workspace: dst,
-                node,
-            };
+            self.windows.get_mut(&wid).unwrap().placement = Placement::Tiled(dst, node);
             self.workspaces
                 .get_mut(&dst)
                 .unwrap()
@@ -347,7 +301,7 @@ impl DesktopState {
         let Some(fwin) = &self.focused_window else {
             return false;
         };
-        let Placement::Tiled { workspace, node } = self.windows[fwin].placement else {
+        let Placement::Tiled(workspace, node) = self.windows[fwin].placement else {
             return false;
         };
         let tree = &mut self.workspaces.get_mut(&workspace).unwrap().tree;

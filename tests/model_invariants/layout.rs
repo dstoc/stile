@@ -36,7 +36,6 @@ fn leaf_move_to_workspace_and_adjacent_split_swap() {
             false,
         )
         .unwrap()
-        .changed
     );
     let rects: std::collections::BTreeMap<_, _> = s.workspaces[&1]
         .tree
@@ -111,7 +110,6 @@ fn tree_set_reorganizes_rebalances_and_roundtrips() {
             false,
         )
         .unwrap()
-        .changed
     );
 
     // Reorganize into H[V[c(1), a(2)] (default weight 1.0), b(3.0)] => 25% / 75% horizontally.
@@ -149,7 +147,6 @@ fn tree_set_reorganizes_rebalances_and_roundtrips() {
             false,
         )
         .unwrap()
-        .changed
     );
     common::check_invariants(&s).unwrap();
 

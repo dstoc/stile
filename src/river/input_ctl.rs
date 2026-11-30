@@ -6,7 +6,7 @@ use crate::protocol::river_window_management_v1::river_seat_v1::RiverSeatV1;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use wayland_client::{Proxy, QueueHandle, WEnum};
 
-use crate::config::{ClickMethod as CfgClickMethod, TapButtonMap as CfgButtonMap, ValidatedConfig};
+use crate::config::ValidatedConfig;
 use crate::protocol::river_input_management_v1::{
     river_input_device_v1::{self, RiverInputDeviceV1, Type as InputDeviceType},
     river_input_manager_v1::{self, RiverInputManagerV1},
@@ -23,8 +23,7 @@ use crate::protocol::river_xkb_config_v1::{
 };
 use crate::river::{RiverApp, SeatProxyEntry};
 
-const DEFAULT_REPEAT_RATE: i32 = 25;
-const DEFAULT_REPEAT_DELAY: i32 = 600;
+const DEFAULT_REPEAT: (i32, i32) = (25, 600);
 
 #[derive(Debug, Default)]
 struct Override {
@@ -42,30 +41,11 @@ impl Override {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct InputDeviceEntry {
-    pub dev_type: Option<InputDeviceType>,
+    pub keyboard: bool,
     pub done: bool,
     pub applied_repeat: Option<(i32, i32)>,
-}
-
-#[derive(Debug, Default)]
-pub struct LibinputDeviceEntry {
-    pub done: bool,
-    pub tap_finger_count: i32,
-    pub natural_scroll_supported: bool,
-    pub click_methods_supported: u32,
-    tap: Override,
-    tap_map: Override,
-    scroll: Override,
-    click: Override,
-    click_map: Override,
-}
-
-impl LibinputDeviceEntry {
-    fn is_touchpad(&self) -> bool {
-        self.tap_finger_count > 0 || (self.click_methods_supported & 0b11) != 0
-    }
 }
 
 #[derive(Default)]
@@ -88,9 +68,8 @@ impl InputController {
         qh: &QueueHandle<RiverApp>,
     ) {
         self.sync_keymap(cfg, qh);
-        let repeat = desired_repeat(cfg);
         for (proxy, dev) in &mut self.devices {
-            apply_device_repeat(proxy, dev, repeat);
+            dev.apply_repeat(proxy, cfg);
         }
         for (proxy, dev) in &mut self.libinput_devices {
             dev.apply_touchpad(proxy, cfg, qh);
@@ -111,75 +90,69 @@ impl InputController {
         if current.and_then(|(_, tag)| tag.as_ref()) == want {
             return;
         }
-        let default_text;
-        let text = if let Some(text) = want {
-            text
-        } else {
-            match cfg.raw.keyboard.compile_keymap() {
-                Ok(text) => default_text = text,
-                Err(e) => {
-                    tracing::warn!("failed to compile default XKB keymap on reload: {e}");
-                    return;
-                }
-            }
-            &default_text
-        };
-        match create_sealed_keymap_fd(text) {
+        match keymap_file(cfg) {
             Ok(fd) => {
                 let km = xkb_cfg.create_keymap(fd.as_fd(), KeymapFormat::TextV1, qh, ());
                 if let Some((old, _)) = self.pending_keymap.replace((km, want.cloned())) {
                     old.destroy();
                 }
             }
-            Err(e) => tracing::warn!("failed to create keymap memfd: {e}"),
+            Err(e) => tracing::warn!("failed to prepare XKB keymap: {e}"),
         }
     }
 }
 
-impl LibinputDeviceEntry {
-    fn apply_touchpad(
-        &mut self,
-        proxy: &RiverLibinputDeviceV1,
-        cfg: &ValidatedConfig,
-        qh: &QueueHandle<RiverApp>,
-    ) {
-        if !self.done || !self.is_touchpad() {
-            return;
+// Each row pairs the configured option with River's capability, default event, and setter.
+macro_rules! touchpad_options {
+    ($dev:ident; $( $field:ident, $supported:expr => $event:ident($arg:ident), $set:ident; )*) => {
+        #[derive(Default)]
+        pub struct LibinputDeviceEntry {
+            done: bool,
+            tap_supported: bool,
+            scroll_supported: bool,
+            click_methods: u32,
+            $( $field: Override, )*
         }
-        let tp = &cfg.raw.touchpad;
-        let bmap = |m| match m {
-            CfgButtonMap::Lrm => 0,
-            CfgButtonMap::Lmr => 1,
-        };
-        let cmethod = |m| match m {
-            CfgClickMethod::None => 0,
-            CfgClickMethod::ButtonAreas => 1,
-            CfgClickMethod::Clickfinger => 2,
-        };
-        if self.tap_finger_count > 0 {
-            if let Some(v) = self.tap.change(tp.tap.map(u32::from)) {
-                proxy.set_tap(v, qh, "set_tap");
+
+        impl LibinputDeviceEntry {
+            fn apply_touchpad(&mut self, proxy: &RiverLibinputDeviceV1, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
+                let $dev = self;
+                if !$dev.done || (!$dev.tap_supported && $dev.click_methods & 0b11 == 0) {
+                    return;
+                }
+                let desired = &cfg.raw.touchpad;
+                $(
+                    if $supported && let Some(v) = $dev.$field.change(desired.$field.map(|value| value as u32)) {
+                        proxy.$set(v, qh, stringify!($set));
+                    }
+                )*
             }
-            if let Some(v) = self.tap_map.change(tp.tap_button_map.map(bmap)) {
-                proxy.set_tap_button_map(v, qh, "set_tap_button_map");
+
+            fn update(&mut self, event: river_libinput_device_v1::Event, proxy: &RiverLibinputDeviceV1, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
+                use river_libinput_device_v1::Event as E;
+                match event {
+                    $( E::$event { $arg: WEnum::Value(v) } => self.$field.default = Some(v as u32), )*
+                    E::TapSupport { finger_count } => self.tap_supported = finger_count > 0,
+                    E::NaturalScrollSupport { supported } => self.scroll_supported = supported != 0,
+                    E::ClickMethodSupport { methods: WEnum::Value(m) } => self.click_methods = m.bits(),
+                    E::Done if !self.done => {
+                        self.done = true;
+                        self.apply_touchpad(proxy, cfg, qh);
+                    }
+                    _ => {}
+                }
             }
         }
-        if self.natural_scroll_supported
-            && let Some(v) = self.scroll.change(tp.natural_scroll.map(u32::from))
-        {
-            proxy.set_natural_scroll(v, qh, "set_natural_scroll");
-        }
-        if self.click_methods_supported != 0
-            && let Some(v) = self.click.change(tp.click_method.map(cmethod))
-        {
-            proxy.set_click_method(v, qh, "set_click_method");
-        }
-        if self.click_methods_supported & ClickMethods::Clickfinger.bits() != 0
-            && let Some(v) = self.click_map.change(tp.clickfinger_button_map.map(bmap))
-        {
-            proxy.set_clickfinger_button_map(v, qh, "set_clickfinger_button_map");
-        }
-    }
+    };
+}
+
+touchpad_options! { dev;
+    tap, dev.tap_supported => TapDefault(state), set_tap;
+    tap_button_map, dev.tap_supported => TapButtonMapDefault(button_map), set_tap_button_map;
+    natural_scroll, dev.scroll_supported => NaturalScrollDefault(state), set_natural_scroll;
+    click_method, dev.click_methods != 0 => ClickMethodDefault(method), set_click_method;
+    clickfinger_button_map, dev.click_methods & ClickMethods::Clickfinger.bits() != 0 =>
+        ClickfingerButtonMapDefault(button_map), set_clickfinger_button_map;
 }
 
 impl SeatProxyEntry {
@@ -202,38 +175,45 @@ impl SeatProxyEntry {
     }
 }
 
-fn desired_repeat(cfg: &ValidatedConfig) -> Option<(i32, i32)> {
-    let kb = &cfg.raw.keyboard;
-    (kb.repeat_rate.is_some() || kb.repeat_delay.is_some()).then(|| {
-        (
-            kb.repeat_rate.unwrap_or(DEFAULT_REPEAT_RATE),
-            kb.repeat_delay.unwrap_or(DEFAULT_REPEAT_DELAY),
-        )
-    })
-}
-
-fn apply_device_repeat(
-    proxy: &RiverInputDeviceV1,
-    dev: &mut InputDeviceEntry,
-    target: Option<(i32, i32)>,
-) {
-    if !dev.done || dev.dev_type != Some(InputDeviceType::Keyboard) {
-        return;
-    }
-    if dev.applied_repeat != target {
-        let (rate, delay) = target.unwrap_or((DEFAULT_REPEAT_RATE, DEFAULT_REPEAT_DELAY));
-        proxy.set_repeat_info(rate, delay);
-        dev.applied_repeat = target;
+impl InputDeviceEntry {
+    fn apply_repeat(&mut self, proxy: &RiverInputDeviceV1, cfg: &ValidatedConfig) {
+        if !self.done || !self.keyboard {
+            return;
+        }
+        let kb = &cfg.raw.keyboard;
+        let target = (kb.repeat_rate.is_some() || kb.repeat_delay.is_some()).then(|| {
+            (
+                kb.repeat_rate.unwrap_or(DEFAULT_REPEAT.0),
+                kb.repeat_delay.unwrap_or(DEFAULT_REPEAT.1),
+            )
+        });
+        if self.applied_repeat != target {
+            let (rate, delay) = target.unwrap_or(DEFAULT_REPEAT);
+            proxy.set_repeat_info(rate, delay);
+            self.applied_repeat = target;
+        }
     }
 }
 
-fn create_sealed_keymap_fd(keymap_text: &str) -> std::io::Result<std::fs::File> {
+fn keymap_file(cfg: &ValidatedConfig) -> std::io::Result<std::fs::File> {
+    let fallback;
+    let text = match &cfg.compiled_keymap {
+        Some(text) => text,
+        None => {
+            fallback = cfg
+                .raw
+                .keyboard
+                .compile_keymap()
+                .map_err(std::io::Error::other)?;
+            &fallback
+        }
+    };
     let fd = memfd_create(
         c"stile-xkb-keymap",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?;
     let mut file = std::fs::File::from(fd);
-    file.write_all(keymap_text.as_bytes())?;
+    file.write_all(text.as_bytes())?;
     file.write_all(&[0])?;
     file.rewind()?;
     fcntl_add_seals(
@@ -246,7 +226,7 @@ fn create_sealed_keymap_fd(keymap_text: &str) -> std::io::Result<std::fs::File> 
 river_dispatch!(RiverInputManagerV1, (), |state, _p, event, _d, _qh| {
     if let river_input_manager_v1::Event::InputDevice { id } = event {
         let done = id.version() < 2;
-        state.input_ctl.devices.insert(id, InputDeviceEntry { done, dev_type: None, applied_repeat: None });
+        state.input_ctl.devices.insert(id, InputDeviceEntry { done, ..Default::default() });
     }
 }, children: [
     river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ()),
@@ -265,11 +245,11 @@ river_dispatch!(RiverInputDeviceV1, (), |state, proxy, event, _d, _qh| {
     match event {
         E::Type {
             _type: WEnum::Value(t),
-        } => dev.dev_type = Some(t),
+        } => dev.keyboard = t == InputDeviceType::Keyboard,
         E::Done => dev.done = true,
         _ => return,
     }
-    apply_device_repeat(proxy, dev, desired_repeat(&state.state.config));
+    dev.apply_repeat(proxy, &state.state.config);
 });
 
 river_dispatch!(RiverXkbConfigV1, (), |state, _p, event, _d, _qh| {
@@ -331,33 +311,7 @@ river_dispatch!(RiverLibinputDeviceV1, (), |state, proxy, event, _d, qh| {
     let Some(dev) = state.input_ctl.libinput_devices.get_mut(proxy) else {
         return;
     };
-    match event {
-        E::TapSupport { finger_count } => dev.tap_finger_count = finger_count,
-        E::TapDefault {
-            state: WEnum::Value(s),
-        } => dev.tap.default = Some(s as u32),
-        E::TapButtonMapDefault {
-            button_map: WEnum::Value(m),
-        } => dev.tap_map.default = Some(m as u32),
-        E::NaturalScrollSupport { supported } => dev.natural_scroll_supported = supported != 0,
-        E::NaturalScrollDefault {
-            state: WEnum::Value(s),
-        } => dev.scroll.default = Some(s as u32),
-        E::ClickMethodSupport {
-            methods: WEnum::Value(m),
-        } => dev.click_methods_supported = m.bits(),
-        E::ClickMethodDefault {
-            method: WEnum::Value(m),
-        } => dev.click.default = Some(m as u32),
-        E::ClickfingerButtonMapDefault {
-            button_map: WEnum::Value(m),
-        } => dev.click_map.default = Some(m as u32),
-        E::Done if !dev.done => {
-            dev.done = true;
-            dev.apply_touchpad(proxy, &state.state.config, qh);
-        }
-        _ => {}
-    }
+    dev.update(event, proxy, &state.state.config, qh);
 });
 
 river_dispatch!(

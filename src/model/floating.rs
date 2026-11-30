@@ -4,31 +4,40 @@ use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable};
 use crate::model::{DesktopState, Placement, TilingAnchor};
 
 impl DesktopState {
-    pub(crate) fn move_floating_family_to_workspace(
-        &mut self,
-        root_wid: &str,
-        src_ws: u32,
-        dest_ws: u32,
-    ) {
-        let usable = self.workspace_usable_rect(dest_ws);
-        for wid in self.collect_floating_family(src_ws, root_wid) {
-            let rec = &self.windows[&wid];
+    /// Move a window between workspaces or into the stash, preserving transient stack order.
+    fn relocate_float(&mut self, wid: WindowId, destination: Option<u32>) {
+        let usable = destination.map(|ws| self.workspace_usable_rect(ws));
+        let rec = self.windows.get_mut(&wid).unwrap();
+        if let Some(source) = rec.workspace() {
             self.workspaces
-                .get_mut(&src_ws)
+                .get_mut(&source)
                 .unwrap()
                 .remove_member(&wid, &rec.placement);
-            let rect = rec.float_rect.map(|r| clamp_rect_to_usable(r, usable));
-            self.attach_float(dest_ws, wid, rect);
+        }
+        if let Some((number, usable)) = destination.zip(usable) {
+            rec.float_rect = if rec.is_stashed() {
+                Some(restored_float_rect(rec.float_rect, usable, true))
+            } else {
+                rec.float_rect.map(|r| clamp_rect_to_usable(r, usable))
+            };
+            rec.placement = Placement::Floating(number);
+            let ws = self.workspaces.get_mut(&number).unwrap();
+            ws.focus_history.push(wid.clone());
+            ws.floats.push(wid);
+        } else {
+            rec.placement = Placement::Stashed;
+            rec.desired_fullscreen = false;
+            if self.focused_window.as_ref() == Some(&wid) {
+                self.focused_window = None;
+            }
+            self.stash.push(wid);
         }
     }
 
-    fn attach_float(&mut self, workspace: u32, wid: WindowId, rect: Option<Rect>) {
-        let rec = self.windows.get_mut(&wid).unwrap();
-        rec.placement = Placement::Floating { workspace };
-        rec.float_rect = rect;
-        let ws = self.workspaces.get_mut(&workspace).unwrap();
-        ws.focus_history.push(wid.clone());
-        ws.floats.push(wid);
+    pub(super) fn move_floating_family(&mut self, root: &str, source: u32, destination: u32) {
+        for wid in self.collect_floating_family(source, root) {
+            self.relocate_float(wid, Some(destination));
+        }
     }
 
     fn collect_floating_family(&self, ws_num: u32, root_wid: &str) -> Vec<WindowId> {
@@ -45,72 +54,37 @@ impl DesktopState {
         wid: &str,
         mode: ToggleMode,
     ) -> Result<bool, String> {
-        let (rec, ws_num) = self.placed_window(wid)?;
-        let want_float = mode.resolve(rec.is_floating());
-        if want_float == rec.is_floating() {
+        let (rec, number) = self.placed_window(wid)?;
+        if mode.resolve(rec.is_floating()) == rec.is_floating() {
             return Ok(false);
         }
-        let rec = rec.clone();
-        if want_float {
-            let Placement::Tiled { node, .. } = rec.placement else {
-                unreachable!()
-            };
-            let tree = &mut self.workspaces.get_mut(&ws_num).unwrap().tree;
-            let parent_axis = tree.parent_axis(node);
-            let (_, fallback) = tree.remove_leaf(node)?;
-            let sibling_window = fallback
-                .and_then(|id| tree.first_leaf_under(id))
-                .and_then(|id| tree.node(id)?.window())
-                .map(str::to_owned);
-
-            let usable = self.workspace_usable_rect(ws_num);
-            let float_rect = restored_float_rect(rec.float_rect, usable, true);
-
-            self.workspaces
-                .get_mut(&ws_num)
-                .unwrap()
-                .floats
-                .push(wid.to_owned());
-            let wrec = self.windows.get_mut(wid).unwrap();
-            wrec.placement = Placement::Floating { workspace: ws_num };
-            wrec.float_rect = Some(float_rect);
-            wrec.tiling_anchor = Some(TilingAnchor {
-                workspace: ws_num,
+        if let Placement::Tiled(_, node) = rec.placement {
+            let rect =
+                restored_float_rect(rec.float_rect, self.workspace_usable_rect(number), true);
+            let ws = self.workspaces.get_mut(&number).unwrap();
+            let axis = ws.tree.parent_axis(node);
+            let (_, sibling_window) = ws.tree.remove_leaf(node)?;
+            ws.floats.push(wid.to_owned());
+            let rec = self.windows.get_mut(wid).unwrap();
+            rec.placement = Placement::Floating(number);
+            rec.float_rect = Some(rect);
+            rec.tiling_anchor = Some(TilingAnchor {
+                workspace: number,
                 sibling_window,
-                axis: parent_axis,
+                axis,
             });
         } else {
-            self.workspaces
-                .get_mut(&ws_num)
-                .unwrap()
-                .floats
-                .retain(|w| w != wid);
-
-            let anchor_target = rec
-                .tiling_anchor
-                .as_ref()
-                .filter(|a| a.workspace == ws_num)
-                .and_then(|a| {
-                    let node = self
-                        .windows
-                        .get(a.sibling_window.as_ref()?)?
-                        .tiled_node_on(ws_num)?;
-                    Some((node, a.axis.unwrap_or(Axis::Horizontal)))
-                });
-            let target = anchor_target.or_else(|| {
-                self.workspaces[&ws_num]
-                    .tree
-                    .first_leaf()
-                    .map(|l| (l, Axis::Horizontal))
+            let anchor = rec.tiling_anchor.as_ref().and_then(|a| {
+                let sibling = self.windows.get(a.sibling_window.as_ref()?)?;
+                let node = sibling.tiled_node_on(number)?;
+                (a.workspace == number).then_some((node, a.axis.unwrap_or(Axis::Horizontal)))
             });
-            let nid = self.alloc_node_id();
-            self.insert_tile(ws_num, (nid, wid.to_owned()), target, true, false)?;
-
-            let wrec = self.windows.get_mut(wid).unwrap();
-            wrec.placement = Placement::Tiled {
-                workspace: ws_num,
-                node: nid,
-            };
+            let ws = self.workspaces.get_mut(&number).unwrap();
+            ws.floats.retain(|w| w != wid);
+            let target = anchor.or_else(|| ws.tree.first_leaf().map(|n| (n, Axis::Horizontal)));
+            let node = self.alloc_node_id();
+            self.insert_tile(number, (node, wid.to_owned()), target, true, false)?;
+            self.windows.get_mut(wid).unwrap().placement = Placement::Tiled(number, node);
         }
         Ok(true)
     }
@@ -170,12 +144,10 @@ impl DesktopState {
             if self.stash.is_empty() {
                 return false;
             }
-            let usable = self.workspace_usable_rect(ws_num);
             let restored = std::mem::take(&mut self.stash);
             let last = restored.last().unwrap().clone();
             for wid in restored {
-                let rect = restored_float_rect(self.windows[&wid].float_rect, usable, true);
-                self.attach_float(ws_num, wid, Some(rect));
+                self.relocate_float(wid, Some(ws_num));
             }
             self.focus_window_direct(&last);
             self.prune_empty_workspaces();
@@ -188,17 +160,9 @@ impl DesktopState {
             return;
         };
         let family = self.collect_floating_family(ws_num, wid);
-        let ws = self.workspaces.get_mut(&ws_num).unwrap();
-        for target in std::iter::once(wid.to_owned()).chain(family.into_iter().filter(|w| w != wid))
-        {
-            let mrec = self.windows.get_mut(&target).unwrap();
-            ws.remove_member(&target, &mrec.placement);
-            mrec.placement = Placement::Stashed;
-            mrec.desired_fullscreen = false;
-            if self.focused_window.as_deref() == Some(target.as_str()) {
-                self.focused_window = None;
-            }
-            self.stash.push(target);
+        self.relocate_float(wid.to_owned(), None);
+        for child in family.into_iter().filter(|w| w != wid) {
+            self.relocate_float(child, None);
         }
     }
 }

@@ -56,10 +56,7 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
                 .get(&wid)
                 .ok_or_else(|| format!("tree window '{wid}' missing from windows map"))?;
             match rec.placement {
-                Placement::Tiled {
-                    workspace,
-                    node: nid,
-                } if workspace == ws_num => {
+                Placement::Tiled(workspace, nid) if workspace == ws_num => {
                     if ws.tree.node(nid).and_then(Node::window) != Some(&wid) {
                         return Err(format!("tiled window '{wid}' node missing in tree"));
                     }
@@ -78,7 +75,7 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
                 .windows
                 .get(wid)
                 .ok_or_else(|| format!("float '{wid}' missing from windows map"))?;
-            if rec.placement != (Placement::Floating { workspace: ws_num }) {
+            if rec.placement != (Placement::Floating(ws_num)) {
                 return Err(format!("placement mismatch for float '{wid}'"));
             }
             *owned_location_count.entry(wid.clone()).or_default() += 1;

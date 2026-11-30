@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::net::UnixStream;
+use std::ops::RangeInclusive;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
 
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
@@ -10,21 +10,20 @@ use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use serde_json::{Value, json};
 use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::cli::SessionMode;
 use crate::command::{
-    Command, Point, QueryKind, Rect, RequestEnvelope, ResponseEnvelope, SubscribeTopic,
+    Command, CommandResult, Point, QueryKind, Rect, RequestEnvelope, Revision, SubscribeTopic,
 };
 use crate::config::{
     KeyChord, PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate,
     resolve_config_path,
 };
 use crate::interaction::{ActiveGrab, GestureKind};
-use crate::ipc::{IpcServer, default_server_socket_path};
+use crate::ipc::{IpcClient, IpcServer, default_server_socket_path};
 use crate::model::checkpoint::{
     DesktopCheckpoint, checkpoint_path, take_checkpoint, write_checkpoint_atomic,
 };
@@ -43,8 +42,6 @@ use crate::protocol::river_window_management_v1::{
     river_window_v1::{self, RiverWindowV1},
 };
 use crate::protocol::river_xkb_bindings_v1::river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1;
-use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
-use crate::protocol::viewporter::wp_viewporter::WpViewporter;
 use crate::session::SessionController;
 use bindings::{BindingSlot, BindingsController, LayerFocus};
 use input_ctl::InputController;
@@ -79,17 +76,15 @@ pub struct WindowMetadata {
     pub app_id: Option<String>,
     pub title: Option<String>,
     pub parent: Option<RiverWindowV1>,
+    pub size_hint: Option<[(i32, i32); 2]>,
 }
 
 #[derive(Debug, Default)]
 pub struct WindowProxyEntry {
     pub node: Option<RiverNodeV1>,
-    pub identifier: Option<String>,
-    pub model_id: Option<String>,
+    pub id: String,
     pub closed: bool,
-    pub pending: WindowMetadata,
-    pub min_size: (i32, i32),
-    pub max_size: (i32, i32),
+    pub pending: Option<WindowMetadata>,
     pub observed_dimensions: Option<(i32, i32)>,
     pub hidden: bool,
     pub last_proposed: Option<(i32, i32)>,
@@ -142,13 +137,20 @@ pub enum PendingManageAction {
     KeyRepeat(ResolvedKeyBinding),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ReplyTo {
-    client: u64,
+    client: Rc<IpcClient>,
     id: u64,
 }
 
-type CommandResult = Result<Value, (&'static str, String)>;
+impl DesktopState {
+    fn ipc_revision(&self) -> Revision<'_> {
+        Revision {
+            instance: &self.instance_id,
+            number: self.revision,
+        }
+    }
+}
 
 pub struct RiverApp {
     pub qh: QueueHandle<Self>,
@@ -165,33 +167,34 @@ pub struct RiverApp {
     pub default_layer_output: Option<RiverOutputV1>,
     pub bindings: BindingsController,
     pub config_gen: u64,
-    pub wl_outputs: HashMap<u32, (WlOutput, Option<String>)>,
     pub outputs: HashMap<RiverOutputV1, OutputProxyEntry>,
     pub seats: HashMap<RiverSeatV1, SeatProxyEntry>,
     pub windows: HashMap<RiverWindowV1, WindowProxyEntry>,
     window_proxies: HashMap<String, RiverWindowV1>,
-    render_order: Vec<(RiverWindowV1, DesiredWindowPresentation)>,
+
     pub preview: DropPreview,
+    txn: Transaction,
     pub active_grab: Option<(RiverSeatV1, ActiveGrab)>,
-    pub pending_actions: Vec<PendingManageAction>,
-    pub pending_pointer_press: Option<(RiverSeatV1, GestureKind)>,
-    pub pending_lock_change: Option<bool>,
-    pub(crate) pending_responses: Vec<(ReplyTo, CommandResult)>,
-    pub(crate) warp_ready_for_manage: bool,
     pub(crate) next_output_id: OutputId,
     pub(crate) next_temp_wid: u64,
     pub fatal_error: Option<String>,
     pub stopped: bool,
     pub exec_path: Option<PathBuf>,
     pub restart_binary: Option<PathBuf>,
-    pub(crate) pending_checkpoint: Option<DesktopCheckpoint>,
+    pub(crate) pending_checkpoint: Option<DesktopCheckpoint<'static>>,
     pub(crate) initial_adopted: bool,
-    prev_focused_win: Option<String>,
-    prev_focused_ws: Option<u32>,
-    prev_locked: bool,
-    prev_passthrough: bool,
-    prev_active_modifiers: u32,
-    prev_config_gen: u64,
+    published: Published,
+}
+
+// Protocol state carried between manage and render transactions.
+#[derive(Default)]
+struct Transaction {
+    actions: Vec<PendingManageAction>,
+    pointer_press: Option<(RiverSeatV1, GestureKind)>,
+    lock_change: Option<bool>,
+    responses: Vec<(ReplyTo, CommandResult)>,
+    warp_ready: bool,
+    render_order: Vec<(RiverWindowV1, DesiredWindowPresentation)>,
 }
 
 struct Protocols<'a> {
@@ -201,6 +204,15 @@ struct Protocols<'a> {
 }
 
 impl Protocols<'_> {
+    fn required<P: Proxy + 'static>(&self, range: RangeInclusive<u32>) -> Result<P, String>
+    where
+        RiverApp: Dispatch<P, ()>,
+    {
+        self.globals
+            .bind(self.qh, range, ())
+            .map_err(|e| format!("missing {}: {e}", P::interface().name))
+    }
+
     fn optional<P: Proxy + 'static>(&mut self, max: u32) -> Option<P>
     where
         RiverApp: Dispatch<P, ()>,
@@ -238,24 +250,16 @@ impl RiverApp {
             registry_queue_init::<Self>(&conn).map_err(|e| format!("registry error: {e}"))?;
         let qh = queue.handle();
 
-        let wm: RiverWindowManagerV1 = globals
-            .bind(&qh, 4..=6, ())
-            .map_err(|e| format!("missing river_window_manager_v1 (need v4..=6): {e}"))?;
-        let compositor: WlCompositor = globals
-            .bind(&qh, 4..=6, ())
-            .map_err(|e| format!("missing wl_compositor: {e}"))?;
-        let spbm: WpSinglePixelBufferManagerV1 = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|e| format!("missing wp_single_pixel_buffer_manager_v1: {e}"))?;
-        let viewporter: WpViewporter = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|e| format!("missing wp_viewporter: {e}"))?;
-
         let mut protocols = Protocols {
             globals: &globals,
             qh: &qh,
-            versions: BTreeMap::from([(RiverWindowManagerV1::interface().name, wm.version())]),
+            versions: BTreeMap::new(),
         };
+        let wm: RiverWindowManagerV1 = protocols.required(4..=6)?;
+        protocols
+            .versions
+            .insert(RiverWindowManagerV1::interface().name, wm.version());
+        let preview = DropPreview::new(&protocols, &wm)?;
         let mut output_ctl = OutputController {
             manager: protocols.optional(4),
             power_manager: protocols.optional(1),
@@ -295,7 +299,6 @@ impl RiverApp {
         };
         let instance_id = format!("stile-{}", std::process::id());
         let state = DesktopState::new(instance_id, cfg);
-        let preview = DropPreview::new(&qh, &compositor, &spbm, &viewporter, &wm);
 
         let mut event_loop: EventLoop<'static, Self> =
             EventLoop::try_new().map_err(|e| format!("event loop init error: {e}"))?;
@@ -314,13 +317,13 @@ impl RiverApp {
             )
             .map_err(|e| format!("failed to register signal source: {e}"))?;
 
-        let listener_arc = Arc::clone(&ipc.listener);
+        let listener = ipc.listener.clone();
         loop_handle
             .insert_source(
-                Generic::new(listener_arc, Interest::READ, Mode::Level),
-                |_, _, app| {
-                    for (id, stream) in app.ipc.accept_pending() {
-                        app.register_ipc_client(id, stream);
+                Generic::new(listener, Interest::READ, Mode::Level),
+                |_, listener, app| {
+                    for client in IpcClient::accept(listener) {
+                        app.register_ipc_client(client);
                     }
                     Ok(PostAction::Continue)
                 },
@@ -342,19 +345,13 @@ impl RiverApp {
             default_layer_output: None,
             bindings,
             config_gen: 1,
-            wl_outputs: HashMap::new(),
             outputs: HashMap::new(),
             seats: HashMap::new(),
             windows: HashMap::new(),
             window_proxies: HashMap::new(),
-            render_order: Vec::new(),
             preview,
+            txn: Transaction::default(),
             active_grab: None,
-            pending_actions: Vec::new(),
-            pending_pointer_press: None,
-            pending_lock_change: None,
-            pending_responses: Vec::new(),
-            warp_ready_for_manage: false,
             next_output_id: 1,
             next_temp_wid: 1,
             fatal_error: None,
@@ -363,12 +360,7 @@ impl RiverApp {
             restart_binary: None,
             pending_checkpoint,
             initial_adopted: false,
-            prev_focused_win: None,
-            prev_focused_ws: None,
-            prev_locked: false,
-            prev_passthrough: false,
-            prev_active_modifiers: 0,
-            prev_config_gen: 1,
+            published: Published::initial(),
         };
 
         globals.contents().with_list(|list| {
@@ -456,54 +448,57 @@ impl RiverApp {
     }
 
     fn bind_wl_output(&mut self, registry: &WlRegistry, name: u32, version: u32) {
-        self.wl_outputs.entry(name).or_insert_with(|| {
-            let output = registry.bind(name, version.min(4), &self.qh, name);
-            self.output_ctl
-                .bind_power_for_wl_output(name, &output, &self.qh);
-            (output, None)
+        self.output_ctl.globals.entry(name).or_insert_with(|| {
+            let wl: WlOutput = registry.bind(name, version.min(4), &self.qh, name);
+            let power = self
+                .output_ctl
+                .power_manager
+                .as_ref()
+                .map(|mgr| mgr.get_output_power(&wl, &self.qh, name));
+            output_ctl::WlOutputInfo {
+                name: None,
+                power,
+                on: true,
+            }
         });
     }
 
     fn query(&self, kind: QueryKind) -> Value {
-        let outputs = self
-            .output_ctl
-            .effective_outputs(&self.wl_outputs, &self.state.outputs);
-        query_state_json(&self.state, kind, &self.caps, &outputs)
+        query_state_json(&self.state, kind, &self.caps, || {
+            self.output_ctl
+                .output_rows(&self.state, output_ctl::OutputReport::Query)
+        })
     }
 
-    fn register_ipc_client(&mut self, id: u64, stream: Arc<UnixStream>) {
+    fn register_ipc_client(&mut self, client: Rc<IpcClient>) {
+        let mut partial = Vec::new();
         if let Err(err) = self.loop_handle.insert_source(
-            Generic::new(stream, Interest::BOTH, Mode::Edge),
-            move |_, _, app| {
-                let (requests, action) =
-                    app.ipc
-                        .service_client(id, &app.state.instance_id, app.state.revision);
-                app.handle_ipc_requests(id, requests);
+            Generic::new(client, Interest::BOTH, Mode::Edge),
+            move |_, peer, app| {
+                let (requests, action) = peer.receive(&mut partial, app.state.ipc_revision());
+                app.handle_ipc_requests(peer, requests);
                 Ok(action)
             },
         ) {
-            self.ipc.clients.remove(&id);
             tracing::warn!("failed to register IPC client: {err}");
         }
     }
 
-    fn handle_ipc_requests(&mut self, client: u64, requests: Vec<RequestEnvelope>) {
+    fn handle_ipc_requests(&mut self, client: &Rc<IpcClient>, requests: Vec<RequestEnvelope>) {
         let mut need_manage = false;
         for req in requests {
-            let to = ReplyTo { client, id: req.id };
+            let to = ReplyTo {
+                client: client.clone(),
+                id: req.id,
+            };
             match req.command {
                 Command::Get { what } => {
                     self.reply(to, Ok(self.query(what)));
                 }
                 Command::Subscribe { topics } => {
                     let snap = self.query(QueryKind::State);
-                    self.ipc.register_subscription(
-                        client,
-                        topics,
-                        &self.state.instance_id,
-                        self.state.revision,
-                        snap,
-                    );
+                    self.ipc
+                        .register_subscription(client, topics, self.state.ipc_revision(), snap);
                 }
                 Command::OutputConfigure { output } => {
                     self.handle_ipc_outputs(to, vec![output]);
@@ -512,7 +507,8 @@ impl RiverApp {
                     self.handle_ipc_outputs(to, outputs);
                 }
                 command => {
-                    self.pending_actions
+                    self.txn
+                        .actions
                         .push(PendingManageAction::Ipc(to, command, req.warp));
                     need_manage = true;
                 }
@@ -536,88 +532,61 @@ impl RiverApp {
     }
 
     fn reply(&mut self, to: ReplyTo, outcome: CommandResult) {
-        let inst = &self.state.instance_id;
-        let rev = self.state.revision;
-        let response = match outcome {
-            Ok(value) => ResponseEnvelope::ok(to.id, inst, rev, value),
-            Err((code, msg)) => ResponseEnvelope::err(to.id, inst, rev, code, msg),
-        };
-        self.ipc.send_response(to.client, &response);
+        to.client
+            .send_json(&self.state.ipc_revision().reply(to.id, outcome));
     }
 
     fn handle_ipc_outputs(&mut self, to: ReplyTo, patches: Vec<crate::command::OutputConfigPatch>) {
         if self.state.locked {
             self.reply(to, Err(("locked", "session is locked".into())));
-        } else if let Err(msg) = self.output_ctl.start_configure(
-            patches,
-            Some(to),
-            true,
-            self.caps.xwayland_enabled,
-            &self.qh,
-        ) {
+        } else if let Err(msg) = self.start_configure(patches, Some(to.clone())) {
             self.reply(to, Err(("invalid_output_config", msg)));
-        }
-    }
-
-    pub(crate) fn publish_changes(&mut self) {
-        use SubscribeTopic::*;
-        let mut emit = |topic, name, data| {
-            self.ipc.publish_event(
-                topic,
-                name,
-                &self.state.instance_id,
-                self.state.revision,
-                data,
-            )
-        };
-        // Each row defines the typed state to compare and its wire representation.
-        macro_rules! events {
-            ($( $old:ident: $new:expr => $topic:ident, $name:literal, $key:literal; )*) => {$(
-                if self.$old != $new {
-                    self.$old.clone_from(&$new);
-                    emit($topic, $name, json!({$key: self.$old}));
-                }
-            )*};
-        }
-        let ws = self.state.focused_workspace_num();
-        events! {
-            prev_focused_win: self.state.focused_window => Focus, "focus", "focused_window";
-            prev_focused_ws: ws => Workspace, "workspace", "focused_workspace";
-            prev_locked: self.state.locked => Lock, "lock", "locked";
-            prev_passthrough: self.state.passthrough => Passthrough, "passthrough", "passthrough";
-            prev_config_gen: self.config_gen => Config, "config", "config_generation";
-        }
-        if self.prev_active_modifiers != self.state.active_modifiers {
-            self.prev_active_modifiers = self.state.active_modifiers;
-            emit(
-                Modifiers,
-                "modifiers",
-                json!({"active_modifiers": self.prev_active_modifiers, "mod_mask": self.state.config.mod_mask}),
-            );
         }
     }
 }
 
-fn resolve_launch_binary() -> Option<PathBuf> {
-    if let Some(arg0) = std::env::args_os().next() {
-        let p = PathBuf::from(&arg0);
-        if p.components().count() > 1 {
-            if let Ok(abs) =
-                std::env::current_dir().map(|cwd| if p.is_absolute() { p } else { cwd.join(p) })
-                && validate_executable(&abs).is_ok()
-            {
-                return Some(abs);
-            }
-        } else if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let cand = dir.join(&p);
-                if validate_executable(&cand).is_ok() {
-                    return Some(cand);
-                }
+// Each topic specifies its initial wire value and the state projected at render_finish.
+macro_rules! published_fields {
+    ($($name:ident: $ty:ty = $initial:expr, $topic:ident, $key:literal, |$app:ident| $value:expr $(, $extra:literal => $other:expr)?;)*) => {
+        struct Published { $($name: $ty,)* }
+        impl Published {
+            fn initial() -> Self { Self { $($name: $initial,)* } }
+        }
+        impl RiverApp {
+            fn publish_changes(&mut self) {
+                $(let $app = &mut *self;
+                let value = &$value;
+                if &$app.published.$name != value {
+                    $app.published.$name.clone_from(value);
+                    let data = json!({$key: value $(, $extra: $other)?});
+                    $app.ipc.publish_event(SubscribeTopic::$topic, stringify!($name), $app.state.ipc_revision(), data);
+                })*
             }
         }
-    }
-    std::env::current_exe().ok()
+    };
+}
+published_fields! {
+    focus: Option<String> = None, Focus, "focused_window", |app| app.state.focused_window;
+    workspace: Option<u32> = None, Workspace, "focused_workspace", |app| app.state.focused_workspace_num();
+    lock: bool = false, Lock, "locked", |app| app.state.locked;
+    passthrough: bool = false, Passthrough, "passthrough", |app| app.state.passthrough;
+    config: u64 = 1, Config, "config_generation", |app| app.config_gen;
+    modifiers: u32 = 0, Modifiers, "active_modifiers", |app| app.state.active_modifiers, "mod_mask" => app.state.config.mod_mask;
+}
+
+fn resolve_launch_binary() -> Option<PathBuf> {
+    let executable = std::env::args_os().next().and_then(|arg| {
+        let path = PathBuf::from(arg);
+        if path.components().count() > 1 {
+            let absolute = std::path::absolute(path).ok()?;
+            validate_executable(&absolute).ok().map(|_| absolute)
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(&path))
+                .find(|p| validate_executable(p).is_ok())
+        }
+    });
+    executable.or_else(|| std::env::current_exe().ok())
 }
 
 fn validate_executable(path: &Path) -> Result<(), String> {

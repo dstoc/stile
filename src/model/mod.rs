@@ -26,52 +26,54 @@ pub struct TilingAnchor {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Placement {
-    Tiled {
-        workspace: u32,
-        node: NodeId,
-    },
-    Floating {
-        workspace: u32,
-    },
+    Tiled(u32, NodeId),
+    Floating(u32),
     #[default]
     Stashed,
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowRecord {
     pub id: WindowId,
+    #[serde(skip)]
     pub app_id: Option<String>,
+    #[serde(skip)]
     pub title: Option<String>,
+    #[serde(skip)]
     pub parent: Option<WindowId>,
+    #[serde(skip)]
     pub placement: Placement,
     pub float_rect: Option<Rect>,
     pub tiling_anchor: Option<TilingAnchor>,
     pub desired_fullscreen: bool,
+    #[serde(skip)]
     pub observed_dimensions: Option<(i32, i32)>,
+    #[serde(skip)]
     pub min_size: (i32, i32),
+    #[serde(skip)]
     pub max_size: (i32, i32),
+    #[serde(skip)]
     pub rules_applied: bool,
 }
 
 impl WindowRecord {
     pub fn workspace(&self) -> Option<u32> {
         match self.placement {
-            Placement::Tiled { workspace, .. } | Placement::Floating { workspace } => {
-                Some(workspace)
-            }
+            Placement::Tiled(workspace, _) | Placement::Floating(workspace) => Some(workspace),
             Placement::Stashed => None,
         }
     }
 
     pub(crate) fn tiled_node_on(&self, ws: u32) -> Option<NodeId> {
         match self.placement {
-            Placement::Tiled { workspace, node } if ws == workspace => Some(node),
+            Placement::Tiled(workspace, node) if ws == workspace => Some(node),
             _ => None,
         }
     }
 
     pub fn is_floating(&self) -> bool {
-        matches!(self.placement, Placement::Floating { .. })
+        matches!(self.placement, Placement::Floating(..))
     }
 
     pub fn is_stashed(&self) -> bool {
@@ -79,13 +81,15 @@ impl WindowRecord {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct WorkspaceState {
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceState<Output = OutputId, Tree = SplitTree> {
     pub number: u32,
-    pub assigned_output: Option<OutputId>,
+    pub assigned_output: Option<Output>,
     pub evacuated_from: Option<String>,
     pub was_visible_when_parked: bool,
-    pub tree: SplitTree,
+    #[serde(rename = "root")]
+    pub tree: Tree,
     /// Bottom-to-top stacking order of floating windows on this workspace.
     pub floats: Vec<WindowId>,
     /// Most-recent-first focus history of windows on this workspace.
@@ -104,12 +108,27 @@ impl WorkspaceState {
     fn remove_member(&mut self, wid: &str, placement: &Placement) {
         self.focus_history.retain(|w| w != wid);
         match placement {
-            Placement::Tiled { node, .. } => {
+            Placement::Tiled(_, node) => {
                 let _ = self.tree.remove_leaf(*node);
             }
-            Placement::Floating { .. } => self.floats.retain(|w| w != wid),
+            Placement::Floating(..) => self.floats.retain(|w| w != wid),
             Placement::Stashed => {}
         }
+    }
+
+    /// Try recent focus first, then floats in the caller's stack order, then tree order.
+    fn preferred_window<'a>(
+        &'a self,
+        floats: impl Iterator<Item = &'a WindowId>,
+        matches: impl Fn(&WindowId) -> bool,
+    ) -> Option<WindowId> {
+        self.focus_history
+            .iter()
+            .rev()
+            .chain(floats)
+            .find(|wid| matches(wid))
+            .cloned()
+            .or_else(|| self.tree.leaves().into_iter().map(|(_, w)| w).find(matches))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -117,11 +136,15 @@ impl WorkspaceState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputState {
+    #[serde(skip)]
     pub id: OutputId,
     pub name: String,
+    #[serde(skip)]
     pub full_rect: Rect,
+    #[serde(skip)]
     pub usable_rect: Rect,
     pub visible_workspace: u32,
 }

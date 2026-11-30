@@ -5,27 +5,18 @@ use calloop::timer::{TimeoutAction, Timer};
 use wayland_client::{Proxy, WEnum};
 use xkbcommon::xkb;
 
-use crate::command::Rect;
-use crate::config::{
-    KeyChord, MOD_CTRL, MOD_MOD1, MOD_MOD3, MOD_MOD4, MOD_MOD5, MOD_SHIFT, ResolvedKeyBinding,
-};
+use super::*;
+use crate::config::{MOD_CTRL, MOD_MOD1, MOD_MOD3, MOD_MOD4, MOD_MOD5, MOD_SHIFT};
 use crate::protocol::river_layer_shell_v1::{
-    river_layer_shell_output_v1::{self, RiverLayerShellOutputV1},
-    river_layer_shell_seat_v1::{self, RiverLayerShellSeatV1},
-    river_layer_shell_v1::RiverLayerShellV1,
+    river_layer_shell_output_v1 as layer_output, river_layer_shell_seat_v1 as layer_seat,
 };
-use crate::protocol::river_window_management_v1::river_output_v1::RiverOutputV1;
-use crate::protocol::river_window_management_v1::river_seat_v1::{Modifiers, RiverSeatV1};
+use crate::protocol::river_window_management_v1::river_seat_v1::Modifiers;
 use crate::protocol::river_xkb_bindings_v1::{
-    river_xkb_binding_v1::{self, RiverXkbBindingV1},
-    river_xkb_bindings_seat_v1::{self, RiverXkbBindingsSeatV1},
+    river_xkb_binding_v1::{Event as KeyEvent, RiverXkbBindingV1},
+    river_xkb_bindings_seat_v1 as xkb_seat,
     river_xkb_bindings_v1::RiverXkbBindingsV1,
 };
-use crate::river::{PendingManageAction, RiverApp, SeatProxyEntry};
-
 const WATCHED_MOD_BITS: u32 = MOD_SHIFT | MOD_CTRL | MOD_MOD1 | MOD_MOD3 | MOD_MOD4 | MOD_MOD5;
-const DEFAULT_REPEAT_DELAY_MS: u64 = 600;
-const DEFAULT_REPEAT_INTERVAL_MS: u64 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayerFocus {
@@ -45,16 +36,11 @@ pub struct BindingSlot {
 
 pub type BindingId = (RiverSeatV1, KeyChord);
 
-#[derive(Debug)]
-pub enum PendingKeyEvent {
-    Binding(BindingId, river_xkb_binding_v1::Event),
-    ModifiersUpdate(u32),
-}
-
 #[derive(Default)]
 pub struct BindingsController {
     pub global: Option<RiverXkbBindingsV1>,
-    pub pending_events: Vec<PendingKeyEvent>,
+    pub pending_events: Vec<(BindingId, KeyEvent)>,
+    pub modifiers: Option<u32>,
     pub active_repeat: Option<(BindingId, RegistrationToken)>,
 }
 
@@ -125,25 +111,20 @@ impl RiverApp {
     pub(super) fn start_repeat(&mut self, key: BindingId, binding: ResolvedKeyBinding) {
         self.cancel_repeat();
         let keyboard = &self.state.config.raw.keyboard;
-        let rate = keyboard.repeat_rate;
-        if rate == Some(0) {
+        let rate = keyboard.repeat_rate.unwrap_or(25);
+        if rate == 0 {
             return;
         }
-        let delay = Duration::from_millis(
-            keyboard
-                .repeat_delay
-                .map_or(DEFAULT_REPEAT_DELAY_MS, |d| d.max(0) as u64),
-        );
-        let interval = Duration::from_millis(rate.map_or(DEFAULT_REPEAT_INTERVAL_MS, |r| {
-            (1000 / r.max(1) as u64).max(1)
-        }));
+        let delay = Duration::from_millis(keyboard.repeat_delay.unwrap_or(600).max(0) as u64);
+        let interval = Duration::from_millis((1000 / rate.max(1) as u64).max(1));
         if let Ok(token) =
             self.loop_handle
                 .insert_source(Timer::from_duration(delay), move |_, _, app| {
                     if app.state.locked || app.state.passthrough {
                         return TimeoutAction::Drop;
                     }
-                    app.pending_actions
+                    app.txn
+                        .actions
                         .push(PendingManageAction::KeyRepeat(binding.clone()));
                     app.wm.manage_dirty();
                     TimeoutAction::ToDuration(interval)
@@ -215,7 +196,7 @@ river_dispatch!(
     RiverLayerShellOutputV1,
     RiverOutputV1,
     |state, _p, event, oid, _qh| {
-        if let river_layer_shell_output_v1::Event::NonExclusiveArea {
+        if let layer_output::Event::NonExclusiveArea {
             x,
             y,
             width,
@@ -232,7 +213,7 @@ river_dispatch!(
     RiverLayerShellSeatV1,
     RiverSeatV1,
     |state, _p, event, sid, _qh| {
-        use river_layer_shell_seat_v1::Event as E;
+        use layer_seat::Event as E;
         let Some(entry) = state.seats.get_mut(sid) else {
             return;
         };
@@ -249,27 +230,21 @@ river_dispatch!(
     RiverXkbBindingsSeatV1,
     RiverSeatV1,
     |state, _p, event, _sid, _qh| {
-        if let river_xkb_bindings_seat_v1::Event::ModifiersUpdate {
+        if let xkb_seat::Event::ModifiersUpdate {
             new: WEnum::Value(new_mods),
             ..
         } = event
         {
-            state
-                .bindings
-                .pending_events
-                .push(PendingKeyEvent::ModifiersUpdate(new_mods.bits()));
+            state.bindings.modifiers = Some(new_mods.bits());
         }
     }
 );
 
 river_dispatch!(
     RiverXkbBindingV1,
-    (RiverSeatV1, KeyChord),
+    BindingId,
     |state, _p, event, data, _qh| {
-        state
-            .bindings
-            .pending_events
-            .push(PendingKeyEvent::Binding(data.clone(), event));
+        state.bindings.pending_events.push((data.clone(), event));
     }
 );
 

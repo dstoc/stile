@@ -48,100 +48,78 @@ fn default_mod() -> String {
     "Super".to_owned()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KeyboardConfig {
-    pub warp: bool,
-    pub xkb_rules: Option<String>,
-    pub xkb_model: Option<String>,
-    pub xkb_layout: Option<String>,
-    pub xkb_variant: Option<String>,
-    pub xkb_options: Option<String>,
-    pub repeat_rate: Option<i32>,
-    pub repeat_delay: Option<i32>,
+// Each table uses these defaults for omitted TOML fields and for Rust callers.
+macro_rules! config_table {
+    ($($name:ident { $($field:ident: $ty:ty $(= $value:expr)?),* $(,)? })+) => { $(
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name {
+            $(pub $field: $ty),*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $($field: config_table!(@default $($value)?)),* }
+            }
+        }
+    )+ };
+    (@default $value:expr) => { $value };
+    (@default) => { Default::default() };
 }
 
-impl Default for KeyboardConfig {
-    fn default() -> Self {
-        Self {
-            warp: true,
-            xkb_rules: None,
-            xkb_model: None,
-            xkb_layout: None,
-            xkb_variant: None,
-            xkb_options: None,
-            repeat_rate: None,
-            repeat_delay: None,
-        }
+config_table! {
+    KeyboardConfig {
+        warp: bool = true,
+        xkb_rules: Option<String>,
+        xkb_model: Option<String>,
+        xkb_layout: Option<String>,
+        xkb_variant: Option<String>,
+        xkb_options: Option<String>,
+        repeat_rate: Option<i32>,
+        repeat_delay: Option<i32>,
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MouseConfig {
-    pub focus_follows_mouse: bool,
-    pub r#move: String,
-    pub resize: String,
-}
-
-impl Default for MouseConfig {
-    fn default() -> Self {
-        Self {
-            focus_follows_mouse: true,
-            r#move: "Mod+LeftButton".to_owned(),
-            resize: "Mod+RightButton".to_owned(),
-        }
+    MouseConfig {
+        focus_follows_mouse: bool = true,
+        r#move: String = "Mod+LeftButton".into(),
+        resize: String = "Mod+RightButton".into(),
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CursorConfig {
-    pub theme: Option<String>,
-    pub size: u32,
-    pub warp_on_new_window: bool,
-}
+    CursorConfig {
+        theme: Option<String>,
+        size: u32 = 24,
+        warp_on_new_window: bool,
+    }
 
-impl Default for CursorConfig {
-    fn default() -> Self {
-        Self {
-            theme: None,
-            size: 24,
-            warp_on_new_window: false,
-        }
+    TouchpadConfig {
+        tap: Option<bool>,
+        natural_scroll: Option<bool>,
+        tap_button_map: Option<TapButtonMap>,
+        click_method: Option<ClickMethod>,
+        clickfinger_button_map: Option<TapButtonMap>,
+    }
+
+    SessionConfig {
+        exec: Vec<Vec<String>>,
+        exec_always: Vec<Vec<String>>,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
 pub enum TapButtonMap {
-    Lrm,
-    Lmr,
+    Lrm = 0,
+    Lmr = 1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
 pub enum ClickMethod {
-    None,
-    ButtonAreas,
-    Clickfinger,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TouchpadConfig {
-    pub tap: Option<bool>,
-    pub natural_scroll: Option<bool>,
-    pub tap_button_map: Option<TapButtonMap>,
-    pub click_method: Option<ClickMethod>,
-    pub clickfinger_button_map: Option<TapButtonMap>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SessionConfig {
-    pub exec: Vec<Vec<String>>,
-    pub exec_always: Vec<Vec<String>>,
+    None = 0,
+    ButtonAreas = 1,
+    Clickfinger = 2,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

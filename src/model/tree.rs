@@ -10,12 +10,11 @@ pub struct DividerSnapshot {
     // A resize usually updates the same split for every pointer event.
     path: Vec<usize>,
     child_index: usize,
-    pub parent: NodeId,
-    pub after_child: NodeId,
-    pub initial_w1: f64,
-    pub initial_w2: f64,
-    pub initial_sum_w: f64,
-    pub parent_rect: Rect,
+    parent: NodeId,
+    after_child: NodeId,
+    weights: [f64; 2],
+    total: f64,
+    area: Rect,
 }
 
 pub type WindowId = String;
@@ -64,17 +63,15 @@ impl Node {
     }
 
     /// On the return path, record the child indices that reached this ID.
-    fn find(&self, id: NodeId, path: &mut Vec<usize>) -> bool {
+    fn reverse_path(&self, id: NodeId) -> Option<Vec<usize>> {
         if self.id == id {
-            return true;
+            return Some(Vec::new());
         }
-        for (index, child) in self.children().iter().enumerate() {
-            if child.find(id, path) {
-                path.push(index);
-                return true;
-            }
-        }
-        false
+        self.children().iter().enumerate().find_map(|(i, child)| {
+            let mut path = child.reverse_path(id)?;
+            path.push(i);
+            Some(path)
+        })
     }
 
     fn at(&self, path: &[usize]) -> &Self {
@@ -159,10 +156,7 @@ impl SplitTree {
     }
 
     fn path(&self, id: NodeId) -> Option<Vec<usize>> {
-        let mut path = Vec::new();
-        if !self.root.as_ref()?.find(id, &mut path) {
-            return None;
-        }
+        let mut path = self.root.as_ref()?.reverse_path(id)?;
         path.reverse();
         Some(path)
     }
@@ -180,18 +174,19 @@ impl SplitTree {
         }
     }
 
-    pub(crate) fn parent_axis_mut(&mut self, id: NodeId) -> Option<&mut Axis> {
+    fn parent_slot(&mut self, id: NodeId) -> Option<(&mut Axis, &mut Vec<Node>, usize)> {
         let mut path = self.path(id)?;
-        path.pop()?;
-        Some(self.root.as_mut()?.at_mut(&path).split_mut().0)
+        let i = path.pop()?;
+        let (axis, children) = self.root.as_mut()?.at_mut(&path).split_mut();
+        Some((axis, children, i))
+    }
+
+    pub(crate) fn parent_axis_mut(&mut self, id: NodeId) -> Option<&mut Axis> {
+        self.parent_slot(id).map(|(axis, _, _)| axis)
     }
 
     pub fn first_leaf(&self) -> Option<NodeId> {
         Some(self.root.as_ref()?.first_leaf().id)
-    }
-
-    pub fn first_leaf_under(&self, id: NodeId) -> Option<NodeId> {
-        Some(self.node(id)?.first_leaf().id)
     }
 
     pub fn leaves(&self) -> Vec<(NodeId, WindowId)> {
@@ -270,7 +265,7 @@ impl SplitTree {
         Ok(leaf_id)
     }
 
-    pub fn remove_leaf(&mut self, id: NodeId) -> Result<(WindowId, Option<NodeId>), String> {
+    pub fn remove_leaf(&mut self, id: NodeId) -> Result<(WindowId, Option<WindowId>), String> {
         let mut path = self.path(id).ok_or("node not in tree")?;
         let root = self.root.as_mut().unwrap();
         if root.at(&path).window().is_none() {
@@ -280,13 +275,16 @@ impl SplitTree {
             let parent = root.at_mut(&path);
             let children = parent.split_mut().1;
             let removed = children.remove(i);
-            let neighbor = children[i.min(children.len() - 1)].id;
+            let neighbor = children[i.min(children.len() - 1)]
+                .first_leaf()
+                .window()
+                .map(str::to_owned);
             if children.len() == 1 {
                 let mut survivor = children.pop().unwrap();
                 survivor.weight = parent.weight;
                 *parent = survivor;
             }
-            (removed, Some(neighbor))
+            (removed, neighbor)
         } else {
             (self.root.take().unwrap(), None)
         };
@@ -297,46 +295,34 @@ impl SplitTree {
     }
 
     pub(crate) fn move_sibling(&mut self, id: NodeId, dir: Direction) -> bool {
-        let Some(mut path) = self.path(id) else {
+        let Some((axis, children, i)) = self.parent_slot(id) else {
             return false;
         };
-        let Some(i) = path.pop() else {
+        let step = if dir.is_positive() { 1 } else { -1 };
+        let Some(j) = i.checked_add_signed(step).filter(|&j| j < children.len()) else {
             return false;
         };
-        let (axis, children) = self.root.as_mut().unwrap().at_mut(&path).split_mut();
         if *axis != dir.axis() {
-            return false;
-        }
-        let j = if dir.is_positive() {
-            i + 1
-        } else {
-            i.wrapping_sub(1)
-        };
-        if j >= children.len() {
             return false;
         }
         children.swap(i, j);
         true
     }
 
-    pub fn swap_nodes(&mut self, a: NodeId, b: NodeId) -> Result<(), String> {
-        if a == b {
-            return Ok(());
-        }
-        let pa = self.path(a).ok_or("cannot swap missing node")?;
-        let pb = self.path(b).ok_or("cannot swap missing node")?;
-        let (&ia, parent_a) = pa.split_last().ok_or("root cannot be swapped")?;
-        let (&ib, parent_b) = pb.split_last().ok_or("root cannot be swapped")?;
-        let root = self.root.as_mut().unwrap();
+    /// Exchanging sibling leaves reorders their weights. Across splits, weights stay with the slot.
+    pub(crate) fn swap_leaves(&mut self, a: NodeId, b: NodeId) -> Option<()> {
+        let pa = self.path(a)?;
+        let pb = self.path(b)?;
+        let (ia, parent_a) = pa.split_last()?;
+        let (ib, parent_b) = pb.split_last()?;
+        let root = self.root.as_mut()?;
         if parent_a == parent_b {
-            root.at_mut(parent_a).split_mut().1.swap(ia, ib);
+            root.at_mut(parent_a).split_mut().1.swap(*ia, *ib);
         } else {
-            // Cross-parent leaf exchanges keep each slot's weight.
-            let error = "cross-parent swap requires leaf nodes";
-            let replacement = root.at(&pb).window().ok_or(error)?.to_owned();
+            let replacement = root.at(&pb).window()?.to_owned();
             let left = root.at_mut(&pa);
             let NodeKind::Leaf(window) = &mut left.kind else {
-                return Err(error.into());
+                return None;
             };
             let prior = std::mem::replace(window, replacement);
             left.id = b;
@@ -344,7 +330,7 @@ impl SplitTree {
             right.id = a;
             right.kind = NodeKind::Leaf(prior);
         }
-        Ok(())
+        Some(())
     }
 
     pub fn to_spec(&self) -> Option<TreeNodeSpec> {
@@ -410,88 +396,70 @@ impl SplitTree {
                     child_index: boundary - 1,
                     parent,
                     after_child: first.id,
-                    initial_w1: first.weight,
-                    initial_w2: siblings[boundary].weight,
-                    initial_sum_w: siblings.iter().map(|c| c.weight).sum(),
-                    parent_rect: rect,
+                    weights: [first.weight, siblings[boundary].weight],
+                    total: siblings.iter().map(|c| c.weight).sum(),
+                    area: rect,
                 });
             }
         }
         dividers.iter().any(Option::is_some).then_some(dividers)
     }
 
-    pub fn set_divider_from_snapshot(
+    pub(crate) fn set_divider_from_snapshot(
         &mut self,
         snap: &DividerSnapshot,
-        delta_px: i32,
-    ) -> Result<bool, String> {
-        let root = self.root.as_mut().ok_or("split node missing")?;
+        delta: i32,
+    ) -> Option<()> {
+        let root = self.root.as_mut()?;
         if let Some(node) = root.get_mut(&snap.path)
             && node.id == snap.parent
         {
-            return snap.apply(node, delta_px);
+            return snap.apply(node, delta);
         }
-        // A concurrent edit can shift a surviving split to a different child slot.
-        let path = self.path(snap.parent).ok_or("split node missing")?;
-        snap.apply(self.root.as_mut().unwrap().at_mut(&path), delta_px)
+        // Another edit may have moved the surviving split.
+        let path = self.path(snap.parent)?;
+        snap.apply(self.root.as_mut()?.at_mut(&path), delta)
     }
 }
 
 impl DividerSnapshot {
-    fn apply(&self, node: &mut Node, delta_px: i32) -> Result<bool, String> {
+    fn apply(&self, node: &mut Node, delta: i32) -> Option<()> {
         let NodeKind::Split(axis, children) = &mut node.kind else {
-            return Err("node is not a split".into());
+            return None;
         };
-        let idx = if children
-            .get(self.child_index)
-            .is_some_and(|n| n.id == self.after_child)
-        {
+        let matches = |n: &Node| n.id == self.after_child;
+        let idx = if children.get(self.child_index).is_some_and(matches) {
             self.child_index
         } else {
-            children
-                .iter()
-                .position(|c| c.id == self.after_child)
-                .ok_or("after_child missing")?
+            children.iter().position(matches)?
         };
-        if idx + 1 >= children.len() {
-            return Err("following sibling missing".into());
-        }
-        let span = match axis {
-            Axis::Horizontal => self.parent_rect.width,
-            Axis::Vertical => self.parent_rect.height,
+        let [first, second] = children.get_mut(idx..=idx + 1)? else {
+            unreachable!()
         };
-        if span <= 0 {
-            return Ok(false);
+        let span = axis.orient(self.area).width;
+        if span > 0 {
+            let pair = self.weights[0] + self.weights[1];
+            let min = (pair * 0.02).max(1e-6).min(pair * 0.45);
+            let shift = f64::from(delta) * self.total / f64::from(span);
+            let weight = (self.weights[0] + shift).clamp(min, pair - min);
+            if (weight - first.weight).abs() >= 1e-12 {
+                first.weight = weight;
+                second.weight = pair - weight;
+            }
         }
-        let pair_w = self.initial_w1 + self.initial_w2;
-        let min_w = (pair_w * 0.02).max(1e-6).min(pair_w * 0.45);
-        let delta_w = (delta_px as f64) * self.initial_sum_w / (span as f64);
-        let new_w1 = (self.initial_w1 + delta_w).clamp(min_w, pair_w - min_w);
-        let new_w2 = pair_w - new_w1;
-        if (new_w1 - children[idx].weight).abs() < 1e-12 {
-            return Ok(false);
-        }
-        children[idx].weight = new_w1;
-        children[idx + 1].weight = new_w2;
-        Ok(true)
+        Some(())
     }
 }
 
 fn allocate_children(rect: Rect, axis: Axis, children: &[Node]) -> Vec<(&Node, Rect)> {
-    let (span, cross) = match axis {
-        Axis::Horizontal => (rect.width.max(0), rect.height.max(0)),
-        Axis::Vertical => (rect.height.max(0), rect.width.max(0)),
-    };
+    let bounds = axis.orient(rect);
+    let span = bounds.width.max(0);
     let total_weight: f64 = children.iter().map(|c| c.weight).sum();
     let (mut sizes, mut fractions): (Vec<i32>, Vec<_>) = children
         .iter()
         .enumerate()
         .map(|(index, c)| {
-            let exact = if total_weight > 0.0 {
-                f64::from(span) * (c.weight / total_weight)
-            } else {
-                0.0
-            };
+            let exact = f64::from(span) * (c.weight / total_weight);
             let size = exact.floor() as i32;
             (size, (index, exact - f64::from(size)))
         })
@@ -507,10 +475,12 @@ fn allocate_children(rect: Rect, axis: Axis, children: &[Node]) -> Vec<(&Node, R
         .iter()
         .zip(sizes)
         .map(|(c, size)| {
-            let cell = match axis {
-                Axis::Horizontal => Rect::new(rect.x + offset, rect.y, size, cross),
-                Axis::Vertical => Rect::new(rect.x, rect.y + offset, cross, size),
-            };
+            let cell = axis.orient(Rect::new(
+                bounds.x + offset,
+                bounds.y,
+                size,
+                bounds.height.max(0),
+            ));
             offset += size;
             (c, cell)
         })

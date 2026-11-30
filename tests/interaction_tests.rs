@@ -159,10 +159,7 @@ fn float_move_and_resize_from_chosen_corner() {
         false,
     )
     .unwrap();
-    assert!(matches!(
-        s.windows["f"].placement,
-        Placement::Floating { .. }
-    ));
+    assert!(matches!(s.windows["f"].placement, Placement::Floating(..)));
     let start_rect = s.windows["f"].float_rect.unwrap();
 
     // Move by (50, -30) and cancel -> restores start_rect.
