@@ -347,7 +347,7 @@ impl RiverApp {
             power_manager: globals
                 .bind::<ZwlrOutputPowerManagerV1, _, _>(&qh, 1..=1, ())
                 .ok(),
-            startup_defaults_pending: !cfg.raw.outputs.is_empty(),
+            defaults_pending: !cfg.raw.outputs.is_empty(),
             ..Default::default()
         };
 
@@ -392,7 +392,7 @@ impl RiverApp {
         let ipc = IpcServer::bind(socket_path.clone())?;
         let pending_checkpoint = match take_checkpoint(&checkpoint_path(&socket_path)) {
             Some(Ok(cp)) => {
-                output_ctl.startup_defaults_pending = false;
+                output_ctl.defaults_pending = false;
                 Some(cp)
             }
             Some(Err(e)) => {

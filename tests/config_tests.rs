@@ -1,7 +1,9 @@
 use stile::command::{
     Axis, Command, IPC_PROTOCOL_VERSION, RequestEnvelope, TreeNodeSpec, WorkspaceTarget,
 };
-use stile::config::{BTN_LEFT, BTN_RIGHT, MOD_MOD4, MOD_SHIFT, parse_and_validate};
+use stile::config::{
+    BTN_LEFT, BTN_RIGHT, MOD_MOD4, MOD_SHIFT, parse_and_validate, parse_key_chord,
+};
 
 #[test]
 fn validates_proposal_excerpt_without_custom_hyper() {
@@ -71,26 +73,47 @@ floating = true
     assert_eq!(cfg.resize_binding.button, BTN_RIGHT);
     assert!(cfg.compiled_keymap.is_some());
 
-    let space = cfg
-        .press_bindings
-        .iter()
-        .find(|b| b.raw_chord == "Mod+Shift+Space")
-        .unwrap();
-    assert_eq!(space.chord.modifiers, MOD_MOD4 | MOD_SHIFT);
-    assert!(space.warp);
+    let space_chord = parse_key_chord("Mod+Shift+Space", cfg.mod_mask).unwrap();
+    assert_eq!(space_chord.modifiers, MOD_MOD4 | MOD_SHIFT);
+    assert!(cfg.bindings[&space_chord].press.as_ref().unwrap().warp);
 
-    let ws3 = cfg
-        .press_bindings
-        .iter()
-        .find(|b| b.raw_chord == "Mod+3")
-        .unwrap();
+    let ws3_chord = parse_key_chord("Mod+3", cfg.mod_mask).unwrap();
+    let ws3 = cfg.bindings[&ws3_chord].press.as_ref().unwrap();
     assert_eq!(
         ws3.command,
         Command::Workspace {
             target: WorkspaceTarget::Number(3)
         }
     );
-    assert_eq!(cfg.passthrough_chords.len(), 1);
+    assert_eq!(cfg.bindings.values().filter(|b| b.passthrough).count(), 1);
+}
+
+#[test]
+fn resolves_paired_aliases_and_explicit_or_inferred_passthrough() {
+    let actions = r#"
+[bindings.press]
+"Mod+a" = { command = { op = "bindings_passthrough", mode = "on" } }
+"Mod+b" = { command = { op = "bindings_passthrough", mode = "off" } }
+[bindings.release]
+"Super+a" = { command = { op = "spawn", argv = ["true"] }, cleanup = true }
+"#;
+    for (setting, expected) in [
+        ("", vec!["Mod+a", "Mod+b"]),
+        (r#"passthrough_chord = "Mod+F12""#, vec!["Mod+F12"]),
+    ] {
+        let cfg =
+            parse_and_validate(&format!("version = 1\n[bindings]\n{setting}\n{actions}")).unwrap();
+        let chord = |key| parse_key_chord(key, cfg.mod_mask).unwrap();
+        let a = &cfg.bindings[&chord("Mod+a")];
+        assert!(a.press.is_some() && a.release.as_ref().unwrap().cleanup);
+        let active: Vec<_> = cfg
+            .bindings
+            .iter()
+            .filter(|(_, b)| b.passthrough)
+            .map(|(c, _)| c.clone())
+            .collect();
+        assert_eq!(active, expected.into_iter().map(chord).collect::<Vec<_>>());
+    }
 }
 
 #[test]

@@ -212,7 +212,7 @@ pub struct WindowRule {
     pub floating: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyChord {
     pub modifiers: u32,
     pub keysym: u32,
@@ -226,23 +226,26 @@ pub struct PointerChord {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedKeyBinding {
-    pub raw_chord: String,
-    pub chord: KeyChord,
     pub command: Command,
     pub warp: bool,
     pub repeat: bool,
     pub cleanup: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChordBindings {
+    pub press: Option<ResolvedKeyBinding>,
+    pub release: Option<ResolvedKeyBinding>,
+    pub passthrough: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedConfig {
     pub raw: Config,
     pub mod_mask: u32,
-    pub press_bindings: Vec<ResolvedKeyBinding>,
-    pub release_bindings: Vec<ResolvedKeyBinding>,
+    pub bindings: BTreeMap<KeyChord, ChordBindings>,
     pub move_binding: PointerChord,
     pub resize_binding: PointerChord,
-    pub passthrough_chords: Vec<KeyChord>,
     pub compiled_keymap: Option<String>,
 }
 
@@ -319,106 +322,80 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         return Err("mouse.move and mouse.resize must not share the same chord".into());
     }
 
-    let (press_bindings, press_chords) = validate_binding_table(
-        "press",
-        &raw.bindings.press,
-        mod_mask,
-        raw.keyboard.warp,
-        None,
-    )?;
-    let (release_bindings, _) = validate_binding_table(
-        "release",
-        &raw.bindings.release,
-        mod_mask,
-        raw.keyboard.warp,
-        Some(&press_chords),
-    )?;
-
-    let mut passthrough_chords = Vec::new();
-    if let Some(explicit) = &raw.bindings.passthrough_chord {
-        let chord = parse_key_chord(explicit, mod_mask)
-            .map_err(|e| format!("bindings.passthrough_chord '{explicit}': {e}"))?;
-        passthrough_chords.push(chord);
-    } else {
-        for b in &press_bindings {
-            if matches!(b.command, Command::BindingsPassthrough { .. }) {
-                passthrough_chords.push(b.chord.clone());
-            }
-        }
-        if passthrough_chords.is_empty() {
-            passthrough_chords.push(parse_key_chord("Mod+Shift+Escape", mod_mask)?);
-        }
-    }
-
+    let bindings = resolve_bindings(&raw.bindings, mod_mask, raw.keyboard.warp)?;
     let compiled_keymap = compile_xkb_keymap(&raw.keyboard)?;
 
     Ok(ValidatedConfig {
         raw,
         mod_mask,
-        press_bindings,
-        release_bindings,
+        bindings,
         move_binding,
         resize_binding,
-        passthrough_chords,
         compiled_keymap,
     })
 }
 
-type ChordSet = BTreeSet<(u32, u32)>;
-
-fn validate_binding_table(
-    kind: &str,
-    table: &BTreeMap<String, BindingSpec>,
+fn resolve_bindings(
+    raw: &BindingsConfig,
     mod_mask: u32,
     keyboard_warp: bool,
-    press_chords: Option<&ChordSet>,
-) -> Result<(Vec<ResolvedKeyBinding>, ChordSet), String> {
-    let is_release = press_chords.is_some();
-    let mut resolved = Vec::with_capacity(table.len());
-    let mut chords = BTreeSet::new();
-    for (raw_chord, spec) in table {
-        if !is_release && spec.cleanup {
-            return Err(format!(
-                "bindings.{kind}['{raw_chord}']: cleanup = true is only valid on release bindings"
-            ));
+) -> Result<BTreeMap<KeyChord, ChordBindings>, String> {
+    let mut bindings = BTreeMap::<KeyChord, ChordBindings>::new();
+    for (press, table) in [(true, &raw.press), (false, &raw.release)] {
+        let kind = if press { "press" } else { "release" };
+        for (name, spec) in table {
+            let error = |msg: &str| format!("bindings.{kind}['{name}']: {msg}");
+            if press && spec.cleanup {
+                return Err(error("cleanup = true is only valid on release bindings"));
+            }
+            if !press && spec.repeat {
+                return Err(error("repeat = true is not valid on release bindings"));
+            }
+            spec.command
+                .validates_non_empty_argv()
+                .map_err(|e| error(&e))?;
+            let chord = parse_key_chord(name, mod_mask).map_err(|e| error(&e))?;
+            let binding = bindings.entry(chord).or_default();
+            if spec.cleanup && binding.press.is_none() {
+                return Err(error("cleanup = true requires a paired press binding"));
+            }
+            let slot = if press {
+                &mut binding.press
+            } else {
+                &mut binding.release
+            };
+            if slot.is_some() {
+                return Err(format!(
+                    "duplicate normalized {kind} binding chord '{name}'"
+                ));
+            }
+            *slot = Some(ResolvedKeyBinding {
+                command: spec.command.clone(),
+                warp: spec
+                    .warp
+                    .unwrap_or_else(|| keyboard_warp && spec.command.default_keyboard_warp()),
+                repeat: spec.repeat,
+                cleanup: spec.cleanup,
+            });
+            if press
+                && raw.passthrough_chord.is_none()
+                && matches!(spec.command, Command::BindingsPassthrough { .. })
+            {
+                binding.passthrough = true;
+            }
         }
-        if is_release && spec.repeat {
-            return Err(format!(
-                "bindings.{kind}['{raw_chord}']: repeat = true is not valid on release bindings"
-            ));
-        }
-        spec.command
-            .validates_non_empty_argv()
-            .map_err(|e| format!("bindings.{kind}['{raw_chord}']: {e}"))?;
-        let chord = parse_key_chord(raw_chord, mod_mask)
-            .map_err(|e| format!("bindings.{kind}['{raw_chord}']: {e}"))?;
-        if !chords.insert((chord.modifiers, chord.keysym)) {
-            return Err(format!(
-                "duplicate normalized {kind} binding chord '{raw_chord}'"
-            ));
-        }
-        if let Some(pc) = press_chords
-            && spec.cleanup
-            && !pc.contains(&(chord.modifiers, chord.keysym))
-        {
-            return Err(format!(
-                "bindings.{kind}['{raw_chord}']: cleanup = true requires a paired press binding"
-            ));
-        }
-        let warp = match spec.warp {
-            Some(w) => w,
-            None => keyboard_warp && spec.command.default_keyboard_warp(),
-        };
-        resolved.push(ResolvedKeyBinding {
-            raw_chord: raw_chord.clone(),
-            chord,
-            command: spec.command.clone(),
-            warp,
-            repeat: spec.repeat,
-            cleanup: spec.cleanup,
-        });
     }
-    Ok((resolved, chords))
+    if let Some(name) = raw.passthrough_chord.as_deref() {
+        let chord = parse_key_chord(name, mod_mask)
+            .map_err(|e| format!("bindings.passthrough_chord '{name}': {e}"))?;
+        bindings.entry(chord).or_default().passthrough = true;
+    } else if !bindings.values().any(|b| b.passthrough) {
+        bindings
+            .entry(parse_key_chord("Mod+Shift+Escape", mod_mask)?)
+            .or_default()
+            .passthrough = true;
+    }
+    Ok(bindings)
 }
 
 fn validate_argv_list(field: &str, list: &[Vec<String>]) -> Result<(), String> {

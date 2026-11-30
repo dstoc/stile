@@ -11,10 +11,10 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
   - [manage.rs](file:///home/user/stile/src/river/manage.rs): Manage/render phase sequencing (`manage_finish` / `render_finish`), SSD + clip boxes, fullscreen transient-dialog demotion, live reload, and delayed pointer warp.
   - [bindings.rs](file:///home/user/stile/src/river/bindings.rs): `river_xkb_bindings_v1` physical press/release tracking, held-binding retention across reload, `calloop::timer` repeat, single-fire armed cleanup, modifier watch, and `river_layer_shell_v1` non-exclusive areas and focus deferral.
   - [input_ctl.rs](file:///home/user/stile/src/river/input_ctl.rs): `river_input_manager_v1` repeat rate/delay, `river_xkb_config_v1` NUL-terminated sealed `memfd` keymap upload, `river_libinput_config_v1` touchpad settings, and `set_xcursor_theme`.
-  - [output_ctl.rs](file:///home/user/stile/src/river/output_ctl.rs): `zwlr_output_manager_v1` batch test/apply with nonnegative coordinate normalization and Xwayland checks, plus `zwlr_output_power_manager_v1`.
+  - [output_ctl.rs](file:///home/user/stile/src/river/output_ctl.rs): `zwlr_output_manager_v1` batch test/apply. Both phases resolve requested fields, saved session overrides and advertised state against the latest heads and serial, then validate the enabled layout and normalize its coordinates. Soft power uses `zwlr_output_power_manager_v1`.
   - [preview.rs](file:///home/user/stile/src/river/preview.rs): Compositor-positioned single-pixel drop-preview shell surface.
 - [src/ipc.rs](file:///home/user/stile/src/ipc.rs) — Local Unix stream socket (`0700` dir / `0600` socket), `256 KiB` request cap, ordered revisioned `subscribe` streams with `64`-message bounded outbound queue dropping slow subscribers.
-- [src/config.rs](file:///home/user/stile/src/config.rs), [src/command.rs](file:///home/user/stile/src/command.rs), [src/cli.rs](file:///home/user/stile/src/cli.rs) — Strict `version = 1` TOML parser/validator, typed `Command` model shared by TOML bindings and JSON IPC, and `clap` CLI.
+- [src/config.rs](file:///home/user/stile/src/config.rs), [src/command.rs](file:///home/user/stile/src/command.rs), [src/cli.rs](file:///home/user/stile/src/cli.rs) — Strict `version = 1` TOML parser/validator, press/release actions and passthrough membership indexed by normalized chord, typed `Command` model shared by TOML bindings and JSON IPC, and `clap` CLI.
 - [src/session.rs](file:///home/user/stile/src/session.rs) — Desktop vs. nested startup/reload hooks and activation environment import.
 
 ## Sequencing & Session Boundaries
@@ -30,6 +30,6 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## Code Size
 
-- Production Rust (`src/**/*.rs`): **24 files**, **9,249 code lines** (**9,954 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **897 physical lines**).
+- Production Rust (`src/**/*.rs`): **24 files**, **9,146 code lines** (**9,835 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **896 physical lines**).
 - Non-Rust production helper ([examples/display.sh](file:///home/user/stile/examples/display.sh)): **14 code lines** (**15 physical lines**).
-- Total counted production LOC: **9,263 code lines** (cap: 10,000; max file cap: 1,000).
+- Total counted production LOC: **9,160 code lines** (cap: 10,000; max file cap: 1,000).

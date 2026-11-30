@@ -183,6 +183,46 @@ fn m2_headless_stile_run_outputs_and_exit() {
     assert_eq!(h1["position"], serde_json::json!([0, 0]));
     assert_eq!(h1["transform"], "180");
 
+    // A later patch must use the original, unnormalized position of the other output.
+    sess.cli(&[
+        "output",
+        "configure",
+        "--json",
+        r#"{"name":"HEADLESS-1","scale":1.0}"#,
+    ]);
+    sess.cli(&[
+        "output",
+        "configure",
+        "--json",
+        r#"{"name":"HEADLESS-2","position":[-640,0]}"#,
+    ]);
+    let layout = sess.cli(&["get", "outputs"]);
+    let heads = layout["result"].as_array().unwrap();
+    for (name, x) in [("HEADLESS-1", 0), ("HEADLESS-2", 640)] {
+        let head = heads.iter().find(|h| h["name"] == name).unwrap();
+        assert_eq!(head["position"], serde_json::json!([x, 0]));
+    }
+
+    for (batch, expected) in [
+        (
+            r#"[{"name":"HEADLESS-1","enabled":false},{"name":"HEADLESS-2","enabled":false}]"#,
+            "last enabled output",
+        ),
+        (r#"[{"name":"unplugged","enabled":true}]"#, "unknown output"),
+        (
+            r#"[{"name":"HEADLESS-1","position":[-2147483648,0]},{"name":"HEADLESS-2","position":[0,0]}]"#,
+            "exceeds i32 bounds",
+        ),
+    ] {
+        let (out, err) = sess.cli_raw(&["outputs", "configure", "--json", batch]);
+        assert!(!out.status.success());
+        assert!(
+            err["error"]["message"].as_str().unwrap().contains(expected),
+            "{err}"
+        );
+    }
+    assert_eq!(sess.cli(&["get", "outputs"])["result"], layout["result"]);
+
     // Soft power off and back on.
     let p_off = sess.cli(&["output", "power", "off", "HEADLESS-1"]);
     assert!(p_off["ok"].as_bool().unwrap());

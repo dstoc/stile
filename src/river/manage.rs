@@ -11,10 +11,7 @@ use crate::protocol::river_window_management_v1::{
     river_seat_v1::Modifiers,
     river_window_v1::{Capabilities, Edges},
 };
-use crate::river::bindings::{
-    BindingSlot, LayerFocus, PendingKeyEvent, escape_chord, find_press, find_release,
-    is_passthrough_chord,
-};
+use crate::river::bindings::{BindingSlot, LayerFocus, PendingKeyEvent, escape_chord};
 use crate::river::{PendingManageAction, PendingResponse, PointerBindingKind, RiverApp};
 
 impl RiverApp {
@@ -716,15 +713,20 @@ impl RiverApp {
                         }
                         continue;
                     }
-                    if self.state.passthrough && !is_passthrough_chord(&self.state.config, &chord) {
+                    let binding = self
+                        .state
+                        .config
+                        .bindings
+                        .get(&chord)
+                        .cloned()
+                        .unwrap_or_default();
+                    if self.state.passthrough && !binding.passthrough {
                         continue;
                     }
-                    let press = find_press(&self.state.config, &chord).cloned();
-                    let rel = find_release(&self.state.config, &chord).cloned();
                     let mut armed_rel = None;
-                    if let Some(pb) = press {
+                    if let Some(pb) = binding.press {
                         let ok = self.dispatch_keyboard_binding(&pb);
-                        if let Some(rb) = rel
+                        if let Some(rb) = binding.release
                             && (!rb.cleanup || ok)
                         {
                             armed_rel = Some(rb);
@@ -739,7 +741,7 @@ impl RiverApp {
                                 &self.loop_handle,
                             );
                         }
-                    } else if let Some(rb) = rel
+                    } else if let Some(rb) = binding.release
                         && !rb.cleanup
                     {
                         armed_rel = Some(rb);
@@ -760,7 +762,12 @@ impl RiverApp {
                         && (rb.cleanup
                             || (!self.state.locked
                                 && (!self.state.passthrough
-                                    || is_passthrough_chord(&self.state.config, &chord))))
+                                    || self
+                                        .state
+                                        .config
+                                        .bindings
+                                        .get(&chord)
+                                        .is_some_and(|b| b.passthrough))))
                     {
                         let _ = self.dispatch_keyboard_binding(&rb);
                     }
@@ -786,19 +793,11 @@ impl RiverApp {
         self.state.config = new_cfg;
         self.config_gen += 1;
         self.output_ctl.session_overrides.clear();
-        if !self.state.config.raw.outputs.is_empty()
-            && self.output_ctl.pending_batch.is_none()
-            && self.output_ctl.serial.is_some()
-        {
-            let patches = self.state.config.raw.outputs.clone();
-            let _ = self.output_ctl.start_configure(
-                patches,
-                None,
-                false,
-                self.caps.xwayland_enabled,
-                &self.qh,
-            );
+        if let Some(batch) = &mut self.output_ctl.pending_batch {
+            batch.record_overrides = false;
         }
+        self.output_ctl.defaults_pending = !self.state.config.raw.outputs.is_empty();
+        self.apply_output_defaults();
         self.input_ctl
             .apply_config(&self.state.config, &mut self.seats, &self.qh);
         self.session
