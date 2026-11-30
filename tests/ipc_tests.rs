@@ -6,13 +6,11 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use stile::command::{
-    Command, EventEnvelope, IPC_PROTOCOL_VERSION, ResponseEnvelope, SplitOp, SubscribeTopic,
-};
-use stile::ipc::{IpcServer, MAX_OUTBOUND_MESSAGES, parse_request_line, send_request};
+use stile::command::{Command, IPC_PROTOCOL_VERSION, ResponseEnvelope, SplitOp};
+use stile::ipc::{IpcServer, parse_request_line, send_request};
 
 #[test]
-fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
+fn ipc_permissions_and_request_response_envelopes() {
     let dir = std::env::temp_dir().join(format!("stile-ipc-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let sock_path = dir.join("stile.sock");
@@ -24,56 +22,11 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
     assert_eq!(sock_mode, 0o600);
 
     // Reject bad version and unknown field.
-    assert!(parse_request_line(r#"{"version":2,"id":1,"command":{"op":"reload"}}"#).is_err());
+    assert!(parse_request_line(r#"{"version":2,"id":1,"command":{"op":"exit"}}"#).is_err());
     assert!(
-        parse_request_line(r#"{"version":1,"id":1,"command":{"op":"reload"},"bogus":true}"#)
-            .is_err()
+        parse_request_line(r#"{"version":1,"id":1,"command":{"op":"exit"},"bogus":true}"#).is_err()
     );
 
-    // Spawn a client thread sending an ordinary request, while slow subscriber never reads.
-    let slow_stream = UnixStream::connect(&sock_path).unwrap();
-    slow_stream.set_nonblocking(true).unwrap();
-
-    // Register slow subscriber on server.
-    let handle = std::thread::spawn({
-        let sock_path = sock_path.clone();
-        move || {
-            let mut st = UnixStream::connect(&sock_path).unwrap();
-            st.write_all(b"{\"version\":1,\"id\":9,\"command\":{\"op\":\"subscribe\",\"topics\":[\"focus\"]}}\n")
-                .unwrap();
-            st.flush().unwrap();
-            // Do not drain reads: keep it around briefly.
-            std::thread::sleep(Duration::from_millis(200));
-            drop(st);
-        }
-    });
-
-    // Wait for slow subscriber request.
-    let mut sub_client = None;
-    for _ in 0..50 {
-        let reqs = srv.poll_requests("inst", 1).requests;
-        if let Some(r) = reqs.into_iter().next() {
-            assert!(matches!(r.request.command, Command::Subscribe { .. }));
-            sub_client = Some(r.client_id);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let cid = sub_client.expect("expected subscribe request");
-    srv.register_subscription(
-        cid,
-        vec![SubscribeTopic::Focus],
-        "inst",
-        10,
-        json!({"revision": 10}),
-    );
-
-    // Flood many events: slow subscriber must be evicted rather than blocking or panicking.
-    for i in 11..=(11 + MAX_OUTBOUND_MESSAGES as u64 + 20) {
-        srv.publish_event(SubscribeTopic::Focus, "focus", "inst", i, json!({"seq": i}));
-    }
-
-    // Normal request on another client still responds cleanly.
     let req_thread = std::thread::spawn({
         let sock_path = sock_path.clone();
         move || {
@@ -136,19 +89,6 @@ fn ipc_permissions_envelopes_and_slow_subscriber_eviction() {
     assert!(!err_resp.ok);
     assert_eq!(err_resp.error.unwrap().code, "not_found");
 
-    // Verify EventEnvelope roundtrip.
-    let ev = EventEnvelope {
-        version: IPC_PROTOCOL_VERSION,
-        instance: "inst".into(),
-        revision: 1,
-        event: "snapshot".into(),
-        data: json!({}),
-    };
-    let round: EventEnvelope = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
-    assert_eq!(round.event, "snapshot");
-
-    drop(slow_stream);
-    let _ = handle.join();
     drop(srv);
     let _ = fs::remove_dir_all(&dir);
 }

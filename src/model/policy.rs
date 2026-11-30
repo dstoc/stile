@@ -278,14 +278,8 @@ impl DesktopState {
             }
             Command::Close { .. }
             | Command::Spawn { .. }
-            | Command::Reload {}
-            | Command::Restart { .. }
             | Command::Exit {}
-            | Command::OutputPower { .. }
-            | Command::OutputConfigure { .. }
-            | Command::OutputsConfigure { .. }
-            | Command::Get { .. }
-            | Command::Subscribe { .. } => false,
+            | Command::Get { .. } => false,
         };
 
         if matches!(
