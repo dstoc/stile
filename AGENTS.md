@@ -9,7 +9,7 @@ Read `docs/manifesto.md`, `docs/proposal.md` and `docs/architecture.md` before s
 - Target 6,000 production LOC; hard cap of 10,000, including Stile-specific helpers.
 - No handwritten file may exceed 1,000 physical lines.
 - Pin the Rust toolchain and commit `Cargo.lock`.
-- No CI or GitHub Actions. Verify changes locally.
+- No CI. GitHub Actions are used only for release automation. Verify changes locally.
 
 ## Design
 
