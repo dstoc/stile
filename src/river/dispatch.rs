@@ -6,9 +6,19 @@ protocol_events! {
     WlRegistry [GlobalListContents] |app, registry, _, _| {
         E::Global { name, interface, version } if interface == "wl_output" =>
             app.bind_wl_output(registry, name, version),
+        E::GlobalRemove { name } => {
+            if let Some(output) = app.output_ctl.globals.remove(&name) {
+                if let Some(power) = output.power { power.destroy(); }
+                if output.wl.version() >= 3 { output.wl.release(); }
+                app.output_report_changed();
+            }
+        }
     }
     WlOutput [u32] |app, _, global, _| [let output = app.output_ctl.globals.get_mut(global)] {
-        E::Name { name } => output.name = Some(name),
+        E::Name { name } if output.name.as_ref() != Some(&name) => {
+            output.name = Some(name);
+            app.output_report_changed();
+        }
     }
 
     RiverWindowManagerV1 [()] |state, _, _, qh| {

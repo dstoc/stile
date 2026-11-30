@@ -59,6 +59,7 @@ pub mod input_ctl;
 pub mod manage;
 pub mod output_ctl;
 pub mod preview;
+mod subscriptions;
 
 #[derive(Debug, Default)]
 pub struct WindowMetadata {
@@ -175,7 +176,7 @@ pub struct RiverApp {
     pub restart_binary: Option<PathBuf>,
     // None after the initial adoption, Some(None) on a fresh launch.
     startup: Option<Option<DesktopCheckpoint<'static>>>,
-    published: Published,
+    published: subscriptions::Published,
 }
 
 // Compare a protocol property with its previously applied value.
@@ -186,6 +187,7 @@ fn changed<T: Copy + PartialEq>(last: &mut T, next: T) -> bool {
 // Protocol state carried between manage and render transactions.
 #[derive(Default)]
 struct Transaction {
+    managed: bool,
     actions: Vec<PendingManageAction>,
     closed: Vec<RiverWindowV1>,
     removed_outputs: Vec<RiverOutputV1>,
@@ -314,9 +316,10 @@ impl RiverApp {
             exec_path,
             restart_binary: None,
             startup: Some(checkpoint),
-            published: Published::initial(),
+            published: Default::default(),
         };
 
+        app.publish_changes();
         globals.contents().with_list(|list| {
             for g in list
                 .iter()
@@ -387,6 +390,7 @@ impl RiverApp {
                 .as_ref()
                 .map(|mgr| mgr.get_output_power(&wl, &self.qh, name));
             output_ctl::WlOutputInfo {
+                wl,
                 name: None,
                 power,
                 on: true,
@@ -425,9 +429,7 @@ impl RiverApp {
                     self.reply(to, Ok(self.query(what)));
                 }
                 Command::Subscribe { topics } => {
-                    let snap = self.query(QueryKind::State);
-                    self.ipc
-                        .register_subscription(client, topics, self.state.ipc_revision(), snap);
+                    self.subscribe(client, topics);
                 }
                 Command::OutputConfigure { output } => {
                     self.handle_ipc_outputs(to, vec![output]);
@@ -476,35 +478,6 @@ impl RiverApp {
             self.reply(to, Err(("invalid_output_config", msg)));
         }
     }
-}
-
-// Each topic specifies its initial wire value and the state projected at render_finish.
-macro_rules! published_fields {
-    ($($name:ident: $ty:ty = $initial:expr, $topic:ident, $key:literal, |$app:ident| $value:expr $(, $extra:literal => $other:expr)?;)*) => {
-        struct Published { $($name: $ty,)* }
-        impl Published {
-            fn initial() -> Self { Self { $($name: $initial,)* } }
-        }
-        impl RiverApp {
-            fn publish_changes(&mut self) {
-                $(let $app = &mut *self;
-                let value = &$value;
-                if &$app.published.$name != value {
-                    $app.published.$name.clone_from(value);
-                    let data = json!({$key: value $(, $extra: $other)?});
-                    $app.ipc.publish_event(SubscribeTopic::$topic, stringify!($name), $app.state.ipc_revision(), data);
-                })*
-            }
-        }
-    };
-}
-published_fields! {
-    focus: Option<String> = None, Focus, "focused_window", |app| app.state.focused_window;
-    workspace: Option<u32> = None, Workspace, "focused_workspace", |app| app.state.focused_workspace_num();
-    lock: bool = false, Lock, "locked", |app| app.state.locked;
-    passthrough: bool = false, Passthrough, "passthrough", |app| app.state.passthrough;
-    config: u64 = 1, Config, "config_generation", |app| app.config_gen;
-    modifiers: u32 = 0, Modifiers, "active_modifiers", |app| app.state.active_modifiers, "mod_mask" => app.state.config.mod_mask;
 }
 
 fn resolve_launch_binary() -> Option<PathBuf> {

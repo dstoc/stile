@@ -9,7 +9,7 @@ use crate::command::{OutputConfigPatch, OutputModeSpec, OutputTransform, PowerMo
 use crate::model::DesktopState;
 use crate::river::RiverApp;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct WlrHeadInfo {
     name: Option<String>,
     observed: OutputConfigPatch,
@@ -39,6 +39,7 @@ pub(super) enum OutputReport {
 }
 
 pub struct WlOutputInfo {
+    pub wl: WlOutput,
     pub name: Option<String>,
     pub power: Option<ZwlrOutputPowerV1>,
     pub on: bool,
@@ -48,6 +49,9 @@ pub struct WlOutputInfo {
 pub struct OutputController {
     pub serial: Option<u32>,
     pub heads: HashMap<ZwlrOutputHeadV1, WlrHeadInfo>,
+    // WLR sends head and mode changes in batches terminated by manager.done.
+    pub(super) reported_heads: HashMap<ZwlrOutputHeadV1, WlrHeadInfo>,
+    pub(super) report_dirty: bool,
     pub globals: HashMap<u32, WlOutputInfo>,
     pub session_overrides: BTreeMap<String, OutputConfigPatch>,
     pub pending_batch: Option<PendingOutputBatch>,
@@ -56,8 +60,12 @@ pub struct OutputController {
 
 impl OutputController {
     pub(super) fn output_rows(&self, state: &DesktopState, report: OutputReport) -> Vec<Value> {
-        let mut named: Vec<_> = self
-            .heads
+        let heads = if report == OutputReport::Query {
+            &self.reported_heads
+        } else {
+            &self.heads
+        };
+        let mut named: Vec<_> = heads
             .values()
             .filter_map(|h| Some((h.name.as_ref()?, h)))
             .collect();
@@ -84,7 +92,9 @@ impl OutputController {
                         .find(|o| o.name.as_ref() == Some(name));
                     row["description"] = json!(head.description);
                     row["power_on"] = json!(power.is_none_or(|o| o.on));
-                    row["modes"] = head.modes.values().map(|m| json!(m)).collect();
+                    let mut modes: Vec<_> = head.modes.values().collect();
+                    modes.sort_unstable_by_key(|m| (m.width, m.height, m.refresh_mhz));
+                    row["modes"] = json!(modes);
                 }
                 row
             })
@@ -125,6 +135,7 @@ impl OutputController {
                     WlrPowerMode::Off
                 });
                 out.on = want;
+                self.report_dirty = true;
                 changed = true;
             }
             if !all {
@@ -140,6 +151,11 @@ impl OutputController {
 }
 
 impl RiverApp {
+    pub(super) fn output_report_changed(&mut self) {
+        self.output_ctl.report_dirty = true;
+        self.extensions.wm.manage_dirty();
+    }
+
     pub(super) fn start_configure(
         &mut self,
         mut patches: Vec<OutputConfigPatch>,
@@ -346,7 +362,12 @@ protocol_events! {
             });
         }
         E::Done { serial } => {
-            app.output_ctl.serial = Some(serial);
+            let ctl = &mut app.output_ctl;
+            ctl.serial = Some(serial);
+            if ctl.reported_heads != ctl.heads {
+                ctl.reported_heads.clone_from(&ctl.heads);
+                app.output_report_changed();
+            }
             app.apply_output_defaults();
         }
     } => children [EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),]
@@ -396,6 +417,7 @@ protocol_events! {
         }
     }
     ZwlrOutputPowerV1 [u32] |app, _, global, _| [let out = app.output_ctl.globals.get_mut(global)] {
-        E::Mode { mode: WEnum::Value(m) } => out.on = matches!(m, WlrPowerMode::On),
+        E::Mode { mode: WEnum::Value(m) } if super::changed(&mut out.on, m == WlrPowerMode::On) =>
+            app.output_report_changed(),
     }
 }

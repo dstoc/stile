@@ -31,6 +31,31 @@ impl E2eEnv {
 }
 
 #[test]
+fn modifier_subscriber_observes_primary_mod_reload_press_and_release() {
+    let env = E2eEnv::start("nested", "1", "version = 1");
+    let mut events = env.subscribe(&["modifiers"]);
+    let mut expect = |kind: &str, active: u32, primary: u32| {
+        let event = events.next().unwrap();
+        assert_eq!(event["event"], kind);
+        assert_eq!(event["data"]["active_modifiers"], active);
+        assert_eq!(event["data"]["mod_mask"], primary);
+    };
+
+    expect("snapshot", 0, 64);
+    env.reload("version = 1\nmod = 'Alt'");
+    expect("modifiers", 0, 8);
+    let status = std::process::Command::new("wtype")
+        .args(["-M", "alt", "-s", "100", "-m", "alt", "-s", "100"])
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("WAYLAND_DISPLAY", &env.wayland_display)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    expect("modifiers", 8, 8);
+    expect("modifiers", 0, 8);
+}
+
+#[test]
 fn keymap_upload_replaces_resets_and_skips_identical_reloads() {
     let us = "version = 1\n[keyboard]\nxkb_layout = 'us'\n";
     let de = "version = 1\n[keyboard]\nxkb_layout = 'de'\n";

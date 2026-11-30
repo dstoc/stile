@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use client::WaylandDriver;
 use rustix::net::sockopt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -147,6 +147,18 @@ impl E2eEnv {
         let (ok, val) = self.cli_raw(args);
         assert!(ok, "stile {:?} failed: {val}", args);
         val
+    }
+
+    fn subscribe(&self, topics: &[&str]) -> impl Iterator<Item = Value> + use<> {
+        let mut stream = UnixStream::connect(&self.sock_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let command = json!({"op":"subscribe","topics":topics});
+        writeln!(stream, "{}", json!({"version":1,"id":1,"command":command})).unwrap();
+        BufReader::new(stream)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
     }
 
     fn windows(&self) -> Vec<Value> {
@@ -414,6 +426,143 @@ fn e2e_floating_stash_and_fullscreen_transient_dialog() {
     let parent_after = env.win_by_title("parent");
     assert_eq!(parent_after["fullscreen"], true);
     assert_eq!(parent_after["native_fullscreen"], true);
+}
+
+#[test]
+fn e2e_workspace_and_output_subscriptions_follow_the_desktop() {
+    let mut env = E2eEnv::start("nested", "2", "version = 1\n");
+    let window = env
+        .client
+        .as_mut()
+        .unwrap()
+        .spawn_window("app", "move-me", None, None);
+    env.wait_windows_count(1);
+    env.cli(&["workspace", "1"]);
+
+    let mut events = env.subscribe(&["workspace", "output", "modifiers"]);
+    let initial = events.next().unwrap();
+    let visible = json!([
+        {"number":1,"output":"HEADLESS-1","visible":true},
+        {"number":2,"output":"HEADLESS-2","visible":true},
+    ]);
+    assert_eq!(initial["event"], "snapshot");
+    assert_eq!(initial["data"]["focused_workspace"], 1);
+    assert!(initial["data"]["mod_mask"].is_u64());
+    assert_eq!(initial["data"]["active_modifiers"], 0);
+    assert_eq!(initial["data"]["workspaces"], visible);
+    assert_eq!(
+        initial["data"]["outputs"],
+        env.cli(&["get", "outputs"])["result"]
+    );
+
+    // Sending a window without following it allocates an invisible workspace.
+    let moved = env.cli(&["move-to-workspace", "7"]);
+    let allocated = events.next().unwrap();
+    assert_eq!(allocated["event"], "workspace");
+    assert_eq!(allocated["revision"], moved["revision"]);
+    assert_eq!(allocated["data"]["focused_workspace"], 1);
+    let mut with_hidden = visible.clone();
+    with_hidden
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"number":7,"output":"HEADLESS-1","visible":false}));
+    assert_eq!(allocated["data"]["workspaces"], with_hidden);
+
+    // A reconnect sees the same state, without waiting for another change.
+    let replay = env.subscribe(&[]).next().unwrap();
+    assert_eq!(replay["event"], "snapshot");
+    assert_eq!(replay["data"]["workspaces"], with_hidden);
+    assert_eq!(replay["data"]["outputs"], initial["data"]["outputs"]);
+
+    env.client.as_ref().unwrap().close_window(window);
+    let pruned = events.next().unwrap();
+    assert_eq!(pruned["event"], "workspace");
+    assert_eq!(pruned["data"]["focused_workspace"], 1);
+    assert_eq!(pruned["data"]["workspaces"], visible);
+
+    // Swapping preserves the focused number and changes both output assignments.
+    let swap = env.cli(&["outputs", "swap-workspaces"]);
+    let mut changes = [events.next().unwrap(), events.next().unwrap()];
+    changes.sort_by_key(|e| e["event"].as_str().unwrap().to_owned());
+    let [output, workspace] = changes;
+    assert_eq!(workspace["event"], "workspace");
+    assert_eq!(workspace["revision"], swap["revision"]);
+    assert_eq!(workspace["data"]["focused_workspace"], 1);
+    assert_eq!(
+        workspace["data"]["workspaces"],
+        json!([
+            {"number":1,"output":"HEADLESS-2","visible":true},
+            {"number":2,"output":"HEADLESS-1","visible":true},
+        ])
+    );
+    assert_eq!(output["event"], "output");
+    assert_eq!(output["revision"], swap["revision"]);
+    let outputs = &output["data"]["outputs"];
+    assert_eq!(outputs, &env.cli(&["get", "outputs"])["result"]);
+    assert_eq!(outputs[0]["visible_workspace"], 2);
+    assert_eq!(outputs[1]["visible_workspace"], 1);
+
+    // A 180-degree transform changes physical state while logical rectangles stay put.
+    env.cli(&[
+        "output",
+        "configure",
+        "--json",
+        r#"{"name":"HEADLESS-1","transform":"180"}"#,
+    ]);
+    let configured = events.next().unwrap();
+    assert_eq!(configured["event"], "output");
+    assert_eq!(
+        configured["data"]["outputs"],
+        env.cli(&["get", "outputs"])["result"]
+    );
+    assert_eq!(configured["data"]["outputs"][0]["transform"], "180");
+}
+
+#[test]
+fn e2e_subscriptions_follow_workspace_evacuation_and_return() {
+    let mut env = E2eEnv::start("nested", "2", "version = 1\n");
+    env.cli(&["workspace", "2"]);
+    env.client
+        .as_mut()
+        .unwrap()
+        .spawn_window("app", "returning", None, None);
+    env.wait_windows_count(1);
+    env.cli(&["move-to-workspace", "7"]);
+    env.cli(&["workspace", "1"]);
+
+    let mut workspaces = env.subscribe(&["workspace"]);
+    let mut outputs = env.subscribe(&["output"]);
+    assert_eq!(workspaces.next().unwrap()["event"], "snapshot");
+    assert_eq!(outputs.next().unwrap()["event"], "snapshot");
+
+    for enabled in [false, true] {
+        let patch = json!({"name":"HEADLESS-2","enabled":enabled}).to_string();
+        env.cli(&["output", "configure", "--json", &patch]);
+        let owner = if enabled { "HEADLESS-2" } else { "HEADLESS-1" };
+        let expected = json!([
+            {"number":1,"output":"HEADLESS-1","visible":true},
+            {"number":7,"output":owner,"visible":enabled},
+        ]);
+        let workspace = workspaces
+            .find(|e| {
+                assert_eq!(e["event"], "workspace");
+                e["data"]["workspaces"] == expected
+            })
+            .unwrap();
+        assert_eq!(workspace["data"]["focused_workspace"], 1);
+
+        let visible = if enabled { json!(7) } else { Value::Null };
+        let output = outputs
+            .find(|e| {
+                assert_eq!(e["event"], "output");
+                let head = &e["data"]["outputs"][1];
+                head["name"] == "HEADLESS-2"
+                    && head["enabled"] == enabled
+                    && head["visible_workspace"] == visible
+            })
+            .unwrap();
+        assert_eq!(output["data"]["outputs"][0]["visible_workspace"], 1);
+    }
 }
 
 #[test]

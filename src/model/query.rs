@@ -55,34 +55,21 @@ pub fn query_state_json(
                 frames.iter().map(|p| window_json(state, p)).collect()
             }
         }
-        QueryKind::Tree | QueryKind::Workspaces => {
-            let mut entries = Vec::new();
-            for (&number, ws) in &state.workspaces {
-                let output = ws.assigned_output.and_then(|id| state.outputs.get(&id));
-                let name = output.map(|o| &o.name);
-                entries.push(if what == QueryKind::Tree {
+        QueryKind::Workspaces => workspace_rows(state, true),
+        QueryKind::Tree => {
+            let entries: Vec<_> = state
+                .workspaces
+                .iter()
+                .map(|(&number, ws)| {
                     json!({
                         "workspace": number,
-                        "output": name,
+                        "output": ws.assigned_output.and_then(output_name),
                         "root": state.layout.to_spec(ws.tree),
                         "floats": ws.floats,
                     })
-                } else {
-                    json!({
-                        "number": number,
-                        "output": name,
-                        "visible": output.is_some_and(|o| o.visible_workspace == number),
-                        "tiled_count": state.layout.leaves(ws.tree).count(),
-                        "float_count": ws.floats.len(),
-                        "focus_history": ws.focus_history,
-                    })
-                });
-            }
-            if what == QueryKind::Tree {
-                json!({ "focused_window": state.focused_window, "workspaces": entries })
-            } else {
-                entries.into()
-            }
+                })
+                .collect();
+            json!({ "focused_window": state.focused_window, "workspaces": entries })
         }
         QueryKind::Outputs => {
             let mut heads = physical_outputs();
@@ -118,6 +105,26 @@ pub fn query_state_json(
             window_rules, outputs; "mod": state.config.raw.mod_key),
         QueryKind::Capabilities => json!(caps),
     }
+}
+
+pub(crate) fn workspace_rows(state: &DesktopState, details: bool) -> Value {
+    state
+        .workspaces
+        .iter()
+        .map(|(&number, ws)| {
+            let out = ws.assigned_output.and_then(|id| state.outputs.get(&id));
+            let mut row = json!({
+                "number": number, "output": out.map(|o| &o.name),
+                "visible": out.is_some_and(|o| o.visible_workspace == number),
+            });
+            if details {
+                row["tiled_count"] = state.layout.leaves(ws.tree).count().into();
+                row["float_count"] = ws.floats.len().into();
+                row["focus_history"] = json!(ws.focus_history);
+            }
+            row
+        })
+        .collect()
 }
 
 fn window_json(state: &DesktopState, p: &DesiredWindowPresentation) -> Value {
