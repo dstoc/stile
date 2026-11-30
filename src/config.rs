@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use xkbcommon::xkb;
 
@@ -9,210 +10,131 @@ use crate::command::{Command, OutputConfigPatch};
 
 pub const CONFIG_VERSION: u32 = 1;
 
-pub const MOD_SHIFT: u32 = 1;
-pub const MOD_CTRL: u32 = 4;
-pub const MOD_MOD1: u32 = 8;
-pub const MOD_MOD3: u32 = 32;
-pub const MOD_MOD4: u32 = 64;
-pub const MOD_MOD5: u32 = 128;
+crate::command::keywords! {
+    #[repr(u32)]
+    ModifierName:
+        Shift = 1 => MOD_SHIFT,
+        Ctrl ["control"] = 4 => MOD_CTRL,
+        Mod1 ["alt"] = 8 => MOD_MOD1,
+        Mod3 = 32 => MOD_MOD3,
+        Mod4 ["super", "logo"] = 64 => MOD_MOD4,
+        Mod5 = 128 => MOD_MOD5;
 
-pub const BTN_LEFT: u32 = 0x110;
-pub const BTN_RIGHT: u32 = 0x111;
-pub const BTN_MIDDLE: u32 = 0x112;
+    #[repr(u32)]
+    PointerButton:
+        Left ["leftbutton", "buttonleft", "btn_left"] = 0x110 => BTN_LEFT,
+        Right ["rightbutton", "buttonright", "btn_right"] = 0x111 => BTN_RIGHT,
+        Middle ["middlebutton", "buttonmiddle", "btn_middle"] = 0x112 => BTN_MIDDLE;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub version: u32,
-    #[serde(rename = "mod", default = "default_mod")]
-    pub mod_key: String,
-    #[serde(default)]
-    pub keyboard: KeyboardConfig,
-    #[serde(default)]
-    pub mouse: MouseConfig,
-    #[serde(default)]
-    pub cursor: CursorConfig,
-    #[serde(default)]
-    pub touchpad: TouchpadConfig,
-    #[serde(default)]
-    pub session: SessionConfig,
-    #[serde(default)]
-    pub bindings: BindingsConfig,
-    #[serde(default)]
-    pub window_rules: Vec<WindowRule>,
-    #[serde(default)]
-    pub outputs: Vec<OutputConfigPatch>,
+    #[repr(u32)]
+    pub TapButtonMap: Lrm = 0, Lmr = 1;
+    #[repr(u32)]
+    pub ClickMethod: None = 0, ButtonAreas = 1, Clickfinger = 2;
 }
 
 fn default_mod() -> String {
     "Super".to_owned()
 }
 
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyboardConfig {
-    #[serde(default = "default_true")]
-    pub warp: bool,
-    #[serde(default)]
-    pub xkb_rules: Option<String>,
-    #[serde(default)]
-    pub xkb_model: Option<String>,
-    #[serde(default)]
-    pub xkb_layout: Option<String>,
-    #[serde(default)]
-    pub xkb_variant: Option<String>,
-    #[serde(default)]
-    pub xkb_options: Option<String>,
-    #[serde(default)]
-    pub repeat_rate: Option<i32>,
-    #[serde(default)]
-    pub repeat_delay: Option<i32>,
-}
-
-impl Default for KeyboardConfig {
-    fn default() -> Self {
-        Self {
-            warp: true,
-            xkb_rules: None,
-            xkb_model: None,
-            xkb_layout: None,
-            xkb_variant: None,
-            xkb_options: None,
-            repeat_rate: None,
-            repeat_delay: None,
+// Section declarations provide both the strict root's fields and each nested table's defaults.
+macro_rules! config_tables {
+    ($($section:ident: $name:ident $(+ $extra:ident)? {
+        $($key:ident: $ty:ty $(= $value:expr)?),* $(,)?
+    })+) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Config {
+            pub version: u32,
+            #[serde(rename = "mod", default = "default_mod")]
+            pub mod_key: String,
+            $(#[serde(default)] pub $section: $name,)+
+            #[serde(default)]
+            pub window_rules: Vec<WindowRule>,
+            #[serde(default)]
+            pub outputs: Vec<OutputConfigPatch>,
         }
+
+        $(
+            #[derive(Debug, Clone, PartialEq, $($extra,)? Serialize, Deserialize)]
+            #[serde(default, deny_unknown_fields)]
+            pub struct $name {
+                $(pub $key: $ty),*
+            }
+            impl Default for $name {
+                fn default() -> Self {
+                    Self { $($key: config_tables!(@default $($value)?)),* }
+                }
+            }
+        )+
+    };
+    (@default $value:expr) => { $value };
+    (@default) => { Default::default() };
+}
+
+config_tables! {
+    keyboard: KeyboardConfig + Eq {
+        warp: bool = true,
+        xkb_rules: Option<String>,
+        xkb_model: Option<String>,
+        xkb_layout: Option<String>,
+        xkb_variant: Option<String>,
+        xkb_options: Option<String>,
+        repeat_rate: Option<i32>,
+        repeat_delay: Option<i32>,
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MouseConfig {
-    #[serde(default = "default_true")]
-    pub focus_follows_mouse: bool,
-    #[serde(default = "default_move_binding")]
-    pub r#move: String,
-    #[serde(default = "default_resize_binding")]
-    pub resize: String,
-}
-
-fn default_move_binding() -> String {
-    "Mod+LeftButton".to_owned()
-}
-
-fn default_resize_binding() -> String {
-    "Mod+RightButton".to_owned()
-}
-
-impl Default for MouseConfig {
-    fn default() -> Self {
-        Self {
-            focus_follows_mouse: true,
-            r#move: default_move_binding(),
-            resize: default_resize_binding(),
-        }
+    mouse: MouseConfig + Eq {
+        focus_follows_mouse: bool = true,
+        r#move: String = "Mod+LeftButton".into(),
+        resize: String = "Mod+RightButton".into(),
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CursorConfig {
-    #[serde(default)]
-    pub theme: Option<String>,
-    #[serde(default = "default_cursor_size")]
-    pub size: u32,
-    #[serde(default)]
-    pub warp_on_new_window: bool,
-}
-
-fn default_cursor_size() -> u32 {
-    24
-}
-
-impl Default for CursorConfig {
-    fn default() -> Self {
-        Self {
-            theme: None,
-            size: default_cursor_size(),
-            warp_on_new_window: false,
-        }
+    cursor: CursorConfig + Eq {
+        theme: Option<String>,
+        size: u32 = 24,
+        warp_on_new_window: bool,
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TapButtonMap {
-    Lrm,
-    Lmr,
-}
+    touchpad: TouchpadConfig + Eq {
+        tap: Option<bool>,
+        natural_scroll: Option<bool>,
+        tap_button_map: Option<TapButtonMap>,
+        click_method: Option<ClickMethod>,
+        clickfinger_button_map: Option<TapButtonMap>,
+    }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClickMethod {
-    None,
-    ButtonAreas,
-    Clickfinger,
-}
+    session: SessionConfig + Eq {
+        exec: Vec<Vec<String>>,
+        exec_always: Vec<Vec<String>>,
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TouchpadConfig {
-    #[serde(default)]
-    pub tap: Option<bool>,
-    #[serde(default)]
-    pub natural_scroll: Option<bool>,
-    #[serde(default)]
-    pub tap_button_map: Option<TapButtonMap>,
-    #[serde(default)]
-    pub click_method: Option<ClickMethod>,
-    #[serde(default)]
-    pub clickfinger_button_map: Option<TapButtonMap>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionConfig {
-    #[serde(default)]
-    pub exec: Vec<Vec<String>>,
-    #[serde(default)]
-    pub exec_always: Vec<Vec<String>>,
+    bindings: BindingsConfig {
+        press: BTreeMap<String, BindingSpec>,
+        release: BTreeMap<String, BindingSpec>,
+        passthrough_chord: Option<String>,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BindingSpec {
+pub struct BindingSpec<W = Option<bool>> {
     pub command: Command,
     #[serde(default)]
-    pub warp: Option<bool>,
+    pub warp: W,
     #[serde(default)]
     pub repeat: bool,
     #[serde(default)]
     pub cleanup: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BindingsConfig {
-    #[serde(default)]
-    pub press: BTreeMap<String, BindingSpec>,
-    #[serde(default)]
-    pub release: BTreeMap<String, BindingSpec>,
-    #[serde(default)]
-    pub passthrough_chord: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowRule {
     pub app_id: String,
-    #[serde(default)]
     pub floating: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyChord {
     pub modifiers: u32,
     pub keysym: u32,
@@ -224,25 +146,22 @@ pub struct PointerChord {
     pub button: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedKeyBinding {
-    pub raw_chord: String,
-    pub chord: KeyChord,
-    pub command: Command,
-    pub warp: bool,
-    pub repeat: bool,
-    pub cleanup: bool,
+pub type ResolvedKeyBinding = BindingSpec<bool>;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChordBindings {
+    pub press: Option<ResolvedKeyBinding>,
+    pub release: Option<ResolvedKeyBinding>,
+    pub passthrough: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedConfig {
     pub raw: Config,
     pub mod_mask: u32,
-    pub press_bindings: Vec<ResolvedKeyBinding>,
-    pub release_bindings: Vec<ResolvedKeyBinding>,
+    pub bindings: BTreeMap<KeyChord, ChordBindings>,
     pub move_binding: PointerChord,
     pub resize_binding: PointerChord,
-    pub passthrough_chords: Vec<KeyChord>,
     pub compiled_keymap: Option<String>,
 }
 
@@ -277,36 +196,36 @@ pub fn parse_and_validate(toml_str: &str) -> Result<ValidatedConfig, String> {
 }
 
 pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
-    if raw.version != CONFIG_VERSION {
-        return Err(format!(
-            "unsupported config version {} (expected {})",
-            raw.version, CONFIG_VERSION
-        ));
+    require! {
+        raw.version == CONFIG_VERSION => "unsupported config version {} (expected {CONFIG_VERSION})", raw.version;
     }
 
-    let mod_mask = parse_primary_mod(&raw.mod_key)?;
+    let primary = raw.mod_key.trim().to_ascii_lowercase();
+    let mod_mask = primary_bit(&primary).ok_or_else(|| {
+        format!("invalid primary mod '{primary}' (expected Super/Mod4, Alt/Mod1, Mod3, or Mod5)")
+    })?;
 
-    if let Some(rate) = raw.keyboard.repeat_rate
-        && rate < 0
-    {
-        return Err("keyboard.repeat_rate must be >= 0".into());
+    for (name, value) in [
+        ("repeat_rate", raw.keyboard.repeat_rate),
+        ("repeat_delay", raw.keyboard.repeat_delay),
+    ] {
+        require! { value.is_none_or(|v| v >= 0) => "keyboard.{name} must be >= 0"; }
     }
-    if let Some(delay) = raw.keyboard.repeat_delay
-        && delay < 0
-    {
-        return Err("keyboard.repeat_delay must be >= 0".into());
-    }
-    if raw.cursor.size == 0 {
-        return Err("cursor.size must be > 0".into());
-    }
+    require! { raw.cursor.size > 0 => "cursor.size must be > 0"; }
 
-    validate_argv_list("session.exec", &raw.session.exec)?;
-    validate_argv_list("session.exec_always", &raw.session.exec_always)?;
-
-    for (idx, rule) in raw.window_rules.iter().enumerate() {
-        if rule.app_id.trim().is_empty() {
-            return Err(format!("window_rules[{idx}].app_id must not be empty"));
+    for (name, commands) in [
+        ("exec", &raw.session.exec),
+        ("exec_always", &raw.session.exec_always),
+    ] {
+        for (i, argv) in commands.iter().enumerate() {
+            require! {
+                argv.first().is_some_and(|program| !program.is_empty()) =>
+                    "session.{name}[{i}] must contain a non-empty program argv[0]";
+            }
         }
+    }
+    for (idx, rule) in raw.window_rules.iter().enumerate() {
+        require! { !rule.app_id.trim().is_empty() => "window_rules[{idx}].app_id must not be empty"; }
     }
 
     validate_output_patches(&raw.outputs)?;
@@ -315,198 +234,132 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         .map_err(|e| format!("mouse.move '{}': {e}", raw.mouse.r#move))?;
     let resize_binding = parse_pointer_chord(&raw.mouse.resize, mod_mask)
         .map_err(|e| format!("mouse.resize '{}': {e}", raw.mouse.resize))?;
-    if move_binding == resize_binding {
-        return Err("mouse.move and mouse.resize must not share the same chord".into());
+    require! {
+        move_binding != resize_binding => "mouse.move and mouse.resize must not share the same chord";
     }
 
-    let (press_bindings, press_chords) = validate_binding_table(
-        "press",
-        &raw.bindings.press,
-        mod_mask,
-        raw.keyboard.warp,
-        None,
-    )?;
-    let (release_bindings, _) = validate_binding_table(
-        "release",
-        &raw.bindings.release,
-        mod_mask,
-        raw.keyboard.warp,
-        Some(&press_chords),
-    )?;
-
-    let mut passthrough_chords = Vec::new();
-    if let Some(explicit) = &raw.bindings.passthrough_chord {
-        let chord = parse_key_chord(explicit, mod_mask)
-            .map_err(|e| format!("bindings.passthrough_chord '{explicit}': {e}"))?;
-        passthrough_chords.push(chord);
-    } else {
-        for b in &press_bindings {
-            if matches!(b.command, Command::BindingsPassthrough { .. }) {
-                passthrough_chords.push(b.chord.clone());
-            }
-        }
-        if passthrough_chords.is_empty() {
-            passthrough_chords.push(parse_key_chord("Mod+Shift+Escape", mod_mask)?);
-        }
-    }
-
-    let compiled_keymap = compile_xkb_keymap(&raw.keyboard)?;
+    let bindings = resolve_bindings(&raw.bindings, mod_mask, raw.keyboard.warp)?;
+    let compiled_keymap = raw.keyboard.custom_keymap()?;
 
     Ok(ValidatedConfig {
         raw,
         mod_mask,
-        press_bindings,
-        release_bindings,
+        bindings,
         move_binding,
         resize_binding,
-        passthrough_chords,
         compiled_keymap,
     })
 }
 
-type ChordSet = BTreeSet<(u32, u32)>;
-
-fn validate_binding_table(
-    kind: &str,
-    table: &BTreeMap<String, BindingSpec>,
+fn resolve_bindings(
+    raw: &BindingsConfig,
     mod_mask: u32,
     keyboard_warp: bool,
-    press_chords: Option<&ChordSet>,
-) -> Result<(Vec<ResolvedKeyBinding>, ChordSet), String> {
-    let is_release = press_chords.is_some();
-    let mut resolved = Vec::with_capacity(table.len());
-    let mut chords = BTreeSet::new();
-    for (raw_chord, spec) in table {
-        if !is_release && spec.cleanup {
-            return Err(format!(
-                "bindings.{kind}['{raw_chord}']: cleanup = true is only valid on release bindings"
-            ));
+) -> Result<BTreeMap<KeyChord, ChordBindings>, String> {
+    let mut bindings = BTreeMap::<KeyChord, ChordBindings>::new();
+    for (press, table) in [(true, &raw.press), (false, &raw.release)] {
+        let kind = if press { "press" } else { "release" };
+        for (name, spec) in table {
+            let error = |msg: &str| format!("bindings.{kind}['{name}']: {msg}");
+            if press && spec.cleanup {
+                return Err(error("cleanup = true is only valid on release bindings"));
+            }
+            if !press && spec.repeat {
+                return Err(error("repeat = true is not valid on release bindings"));
+            }
+            spec.command
+                .validates_non_empty_argv()
+                .map_err(|e| error(&e))?;
+            let chord = parse_key_chord(name, mod_mask).map_err(|e| error(&e))?;
+            let binding = bindings.entry(chord).or_default();
+            if spec.cleanup && binding.press.is_none() {
+                return Err(error("cleanup = true requires a paired press binding"));
+            }
+            let slot = if press {
+                &mut binding.press
+            } else {
+                &mut binding.release
+            };
+            if slot.is_some() {
+                return Err(format!(
+                    "duplicate normalized {kind} binding chord '{name}'"
+                ));
+            }
+            *slot = Some(ResolvedKeyBinding {
+                command: spec.command.clone(),
+                warp: spec
+                    .warp
+                    .unwrap_or_else(|| keyboard_warp && spec.command.default_keyboard_warp()),
+                repeat: spec.repeat,
+                cleanup: spec.cleanup,
+            });
+            if press
+                && raw.passthrough_chord.is_none()
+                && matches!(spec.command, Command::BindingsPassthrough { .. })
+            {
+                binding.passthrough = true;
+            }
         }
-        if is_release && spec.repeat {
-            return Err(format!(
-                "bindings.{kind}['{raw_chord}']: repeat = true is not valid on release bindings"
-            ));
-        }
-        spec.command
-            .validates_non_empty_argv()
-            .map_err(|e| format!("bindings.{kind}['{raw_chord}']: {e}"))?;
-        let chord = parse_key_chord(raw_chord, mod_mask)
-            .map_err(|e| format!("bindings.{kind}['{raw_chord}']: {e}"))?;
-        if !chords.insert((chord.modifiers, chord.keysym)) {
-            return Err(format!(
-                "duplicate normalized {kind} binding chord '{raw_chord}'"
-            ));
-        }
-        if let Some(pc) = press_chords
-            && spec.cleanup
-            && !pc.contains(&(chord.modifiers, chord.keysym))
-        {
-            return Err(format!(
-                "bindings.{kind}['{raw_chord}']: cleanup = true requires a paired press binding"
-            ));
-        }
-        let warp = match spec.warp {
-            Some(w) => w,
-            None => keyboard_warp && spec.command.default_keyboard_warp(),
-        };
-        resolved.push(ResolvedKeyBinding {
-            raw_chord: raw_chord.clone(),
-            chord,
-            command: spec.command.clone(),
-            warp,
-            repeat: spec.repeat,
-            cleanup: spec.cleanup,
-        });
     }
-    Ok((resolved, chords))
-}
-
-fn validate_argv_list(field: &str, list: &[Vec<String>]) -> Result<(), String> {
-    for (idx, argv) in list.iter().enumerate() {
-        validate_argv(&format!("{field}[{idx}]"), argv)?;
+    let recovery = raw
+        .passthrough_chord
+        .as_deref()
+        .or_else(|| (!bindings.values().any(|b| b.passthrough)).then_some("Mod+Shift+Escape"));
+    if let Some(name) = recovery {
+        let chord = parse_key_chord(name, mod_mask)
+            .map_err(|e| format!("bindings.passthrough_chord '{name}': {e}"))?;
+        bindings.entry(chord).or_default().passthrough = true;
     }
-    Ok(())
-}
-
-fn validate_argv(field: &str, argv: &[String]) -> Result<(), String> {
-    if argv.is_empty() || argv[0].is_empty() {
-        return Err(format!("{field} must contain a non-empty program argv[0]"));
-    }
-    Ok(())
+    Ok(bindings)
 }
 
 pub(crate) fn validate_output_patches(outputs: &[OutputConfigPatch]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    for out in outputs {
-        if out.name.trim().is_empty() {
-            return Err("output configuration name must not be empty".into());
+    for output in outputs {
+        let name = &output.name;
+        require! {
+            !name.trim().is_empty() => "output configuration name must not be empty";
+            seen.insert(name) => "duplicate output name '{name}' in [[outputs]]";
+            output.scale.is_none_or(|v| v.is_finite() && v > 0.0) => "output '{name}' scale must be finite and > 0";
         }
-        if !seen.insert(out.name.as_str()) {
-            return Err(format!(
-                "duplicate output name '{}' in [[outputs]]",
-                out.name
-            ));
-        }
-        if let Some(scale) = out.scale
-            && (!scale.is_finite() || scale <= 0.0)
-        {
-            return Err(format!(
-                "output '{}' scale must be finite and > 0",
-                out.name
-            ));
-        }
-        if let Some(mode) = &out.mode
-            && (mode.width <= 0 || mode.height <= 0 || mode.refresh_mhz <= 0)
-        {
-            return Err(format!(
-                "output '{}' mode width, height, and refresh_mhz must be > 0",
-                out.name
-            ));
+        if let Some(mode) = output.mode {
+            require! {
+                mode.width > 0 && mode.height > 0 && mode.refresh_mhz > 0 =>
+                    "output '{name}' mode width, height, and refresh_mhz must be > 0";
+            }
         }
     }
     Ok(())
 }
 
-fn parse_primary_mod(name: &str) -> Result<u32, String> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "super" | "logo" | "mod4" => Ok(MOD_MOD4),
-        "alt" | "mod1" => Ok(MOD_MOD1),
-        "mod3" => Ok(MOD_MOD3),
-        "mod5" => Ok(MOD_MOD5),
-        other => Err(format!(
-            "invalid primary mod '{other}' (expected Super/Mod4, Alt/Mod1, Mod3, or Mod5)"
-        )),
+fn primary_bit(name: &str) -> Option<u32> {
+    match ModifierName::from_str(name, true).ok()? {
+        ModifierName::Shift | ModifierName::Ctrl => None,
+        primary => Some(primary as u32),
     }
 }
 
-fn parse_modifiers(parts: &[&str], mod_mask: u32) -> Result<u32, String> {
-    let mut mask = 0u32;
-    for &part in parts {
-        let bit = match part.trim().to_ascii_lowercase().as_str() {
-            "mod" => mod_mask,
-            "shift" => MOD_SHIFT,
-            "ctrl" | "control" => MOD_CTRL,
-            "alt" | "mod1" => MOD_MOD1,
-            "mod3" => MOD_MOD3,
-            "super" | "logo" | "mod4" => MOD_MOD4,
-            "mod5" => MOD_MOD5,
-            other => return Err(format!("unknown modifier '{other}'")),
+fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
+    let mut parts = raw.split('+').map(str::trim);
+    let key = parts.next_back().unwrap_or_default();
+    if key.is_empty() || parts.clone().any(str::is_empty) {
+        return Err("empty chord component".into());
+    }
+    let mut mask = 0;
+    for part in parts {
+        let bit = if part.eq_ignore_ascii_case("mod") {
+            mod_mask
+        } else {
+            ModifierName::from_str(part, true)
+                .map_err(|_| format!("unknown modifier '{}'", part.to_ascii_lowercase()))?
+                as u32
         };
         if mask & bit != 0 {
             return Err(format!("duplicate modifier '{part}' in chord"));
         }
         mask |= bit;
     }
-    Ok(mask)
-}
-
-fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
-    let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-        return Err("empty chord component".into());
-    }
-    let (&last, mod_parts) = parts.split_last().unwrap();
-    Ok((parse_modifiers(mod_parts, mod_mask)?, last))
+    Ok((mask, key))
 }
 
 pub fn parse_key_chord(raw: &str, mod_mask: u32) -> Result<KeyChord, String> {
@@ -518,50 +371,51 @@ pub fn parse_key_chord(raw: &str, mod_mask: u32) -> Result<KeyChord, String> {
 }
 
 pub fn resolve_keysym(name: &str) -> Result<u32, String> {
-    let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
-    if sym.raw() != 0 {
-        return Ok(sym.raw());
+    let mut sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
+    // Preserve exact single-letter keysyms such as "H". Named keysyms may use mixed case.
+    if sym.raw() == 0 && name.len() > 1 {
+        sym = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE);
     }
-    // Multi-character names like "Space" in config map cleanly via case-insensitive fallback,
-    // while single-character keysyms remain case-sensitive ("h" vs "H").
-    if name.len() > 1 {
-        let ci = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE);
-        if ci.raw() != 0 {
-            return Ok(ci.raw());
-        }
+    match sym.raw() {
+        0 => Err(format!("unknown XKB keysym '{name}'")),
+        code => Ok(code),
     }
-    Err(format!("unknown XKB keysym '{name}'"))
 }
 
 pub fn parse_pointer_chord(raw: &str, mod_mask: u32) -> Result<PointerChord, String> {
     let (modifiers, btn_part) = split_chord(raw, mod_mask)?;
-    let button = match btn_part.to_ascii_lowercase().as_str() {
-        "leftbutton" | "buttonleft" | "btn_left" | "left" => BTN_LEFT,
-        "rightbutton" | "buttonright" | "btn_right" | "right" => BTN_RIGHT,
-        "middlebutton" | "buttonmiddle" | "btn_middle" | "middle" => BTN_MIDDLE,
-        other => return Err(format!("unknown pointer button '{other}'")),
-    };
+    let button = PointerButton::from_str(btn_part, true)
+        .map_err(|_| format!("unknown pointer button '{}'", btn_part.to_ascii_lowercase()))?
+        as u32;
     Ok(PointerChord { modifiers, button })
 }
 
-fn compile_xkb_keymap(kb: &KeyboardConfig) -> Result<Option<String>, String> {
-    let any_xkb = kb.xkb_rules.is_some()
-        || kb.xkb_model.is_some()
-        || kb.xkb_layout.is_some()
-        || kb.xkb_variant.is_some()
-        || kb.xkb_options.is_some();
-    if !any_xkb {
-        return Ok(None);
+impl KeyboardConfig {
+    pub(crate) fn repeat(&self) -> (i32, i32) {
+        (
+            self.repeat_rate.unwrap_or(25),
+            self.repeat_delay.unwrap_or(600),
+        )
     }
 
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let keymap = xkb::Keymap::new_from_names(
+    fn custom_keymap(&self) -> Result<Option<String>, String> {
+        let any_xkb = self.xkb_rules.is_some()
+            || self.xkb_model.is_some()
+            || self.xkb_layout.is_some()
+            || self.xkb_variant.is_some()
+            || self.xkb_options.is_some();
+        any_xkb.then(|| self.compile_keymap()).transpose()
+    }
+
+    pub(crate) fn compile_keymap(&self) -> Result<String, String> {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
         &ctx,
-        kb.xkb_rules.as_deref().unwrap_or(""),
-        kb.xkb_model.as_deref().unwrap_or(""),
-        kb.xkb_layout.as_deref().unwrap_or(""),
-        kb.xkb_variant.as_deref().unwrap_or(""),
-        kb.xkb_options.clone(),
+        self.xkb_rules.as_deref().unwrap_or(""),
+        self.xkb_model.as_deref().unwrap_or(""),
+        self.xkb_layout.as_deref().unwrap_or(""),
+        self.xkb_variant.as_deref().unwrap_or(""),
+        self.xkb_options.clone(),
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
     .ok_or_else(|| {
@@ -569,5 +423,6 @@ fn compile_xkb_keymap(kb: &KeyboardConfig) -> Result<Option<String>, String> {
             .to_owned()
     })?;
 
-    Ok(Some(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)))
+        Ok(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
+    }
 }

@@ -183,6 +183,46 @@ fn m2_headless_stile_run_outputs_and_exit() {
     assert_eq!(h1["position"], serde_json::json!([0, 0]));
     assert_eq!(h1["transform"], "180");
 
+    // A later patch must use the original, unnormalized position of the other output.
+    sess.cli(&[
+        "output",
+        "configure",
+        "--json",
+        r#"{"name":"HEADLESS-1","scale":1.0}"#,
+    ]);
+    sess.cli(&[
+        "output",
+        "configure",
+        "--json",
+        r#"{"name":"HEADLESS-2","position":[-640,0]}"#,
+    ]);
+    let layout = sess.cli(&["get", "outputs"]);
+    let heads = layout["result"].as_array().unwrap();
+    for (name, x) in [("HEADLESS-1", 0), ("HEADLESS-2", 640)] {
+        let head = heads.iter().find(|h| h["name"] == name).unwrap();
+        assert_eq!(head["position"], serde_json::json!([x, 0]));
+    }
+
+    for (batch, expected) in [
+        (
+            r#"[{"name":"HEADLESS-1","enabled":false},{"name":"HEADLESS-2","enabled":false}]"#,
+            "last enabled output",
+        ),
+        (r#"[{"name":"unplugged","enabled":true}]"#, "unknown output"),
+        (
+            r#"[{"name":"HEADLESS-1","position":[-2147483648,0]},{"name":"HEADLESS-2","position":[0,0]}]"#,
+            "exceeds i32 bounds",
+        ),
+    ] {
+        let (out, err) = sess.cli_raw(&["outputs", "configure", "--json", batch]);
+        assert!(!out.status.success());
+        assert!(
+            err["error"]["message"].as_str().unwrap().contains(expected),
+            "{err}"
+        );
+    }
+    assert_eq!(sess.cli(&["get", "outputs"])["result"], layout["result"]);
+
     // Soft power off and back on.
     let p_off = sess.cli(&["output", "power", "off", "HEADLESS-1"]);
     assert!(p_off["ok"].as_bool().unwrap());
@@ -320,4 +360,119 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("river did not exit after `stile exit`");
+}
+
+#[test]
+fn seat_recreation_reconciles_bindings_and_cursor() {
+    use stile::protocol::river_input_management_v1::{
+        river_input_device_v1::RiverInputDeviceV1,
+        river_input_manager_v1::{self, RiverInputManagerV1},
+    };
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::wl_registry::{self, WlRegistry},
+    };
+
+    struct Probe;
+    impl Dispatch<WlRegistry, GlobalListContents> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<RiverInputManagerV1, ()> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &RiverInputManagerV1,
+            _: river_input_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+        wayland_client::event_created_child!(Probe, RiverInputManagerV1, [
+            river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ())
+        ]);
+    }
+    wayland_client::delegate_noop!(Probe: ignore RiverInputDeviceV1);
+
+    let session = HeadlessSession::start();
+    let sock = UnixStream::connect(session.runtime_dir.join(&session.wayland_display)).unwrap();
+    let conn = Connection::from_socket(sock).unwrap();
+    let (globals, mut queue) = registry_queue_init::<Probe>(&conn).unwrap();
+    let manager: RiverInputManagerV1 = globals.bind(&queue.handle(), 1..=1, ()).unwrap();
+    let seat_count = || {
+        globals
+            .contents()
+            .with_list(|g| g.iter().filter(|g| g.interface == "wl_seat").count())
+    };
+    let initial = seat_count();
+    assert_eq!(initial, 1);
+
+    fs::write(
+        &session.cfg_path,
+        r#"version = 1
+[cursor]
+theme = "default"
+size = 28
+[bindings.press]
+"F6" = { command = { op = "workspace", target = 2 } }
+"#,
+    )
+    .unwrap();
+
+    // Reuse the same name with fresh River objects. Each manage-phase command
+    // gives Stile a chance to handle the preceding seat event.
+    for workspace in ["2", "3"] {
+        manager.create_seat("temporary".to_owned());
+        queue.roundtrip(&mut Probe).unwrap();
+        assert_eq!(seat_count(), initial + 1);
+        session.cli(&["reload"]);
+        manager.destroy_seat("temporary".to_owned());
+        queue.roundtrip(&mut Probe).unwrap();
+        assert_eq!(seat_count(), initial);
+        session.cli(&["workspace", workspace]);
+        assert_eq!(
+            session.cli(&["get", "state"])["result"]["focused_workspace"],
+            workspace.parse::<u32>().unwrap()
+        );
+    }
+}
+
+#[test]
+fn ipc_resumes_large_replies_and_processes_pipelined_requests() {
+    let session = HeadlessSession::start();
+    let app_id = "x".repeat(512 * 1024);
+    let config = format!("version = 1\n[[window_rules]]\napp_id = \"{app_id}\"\nfloating = true\n");
+    fs::write(&session.cfg_path, config).unwrap();
+    session.cli(&["reload"]);
+
+    let mut peer = UnixStream::connect(&session.sock_path).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let padding = " ".repeat(100 * 1024);
+    for id in 1..=3 {
+        writeln!(
+            peer,
+            r#"{{"version":1,"id":{id},"command":{{"op":"get","what":"config"}}}}{padding}"#
+        )
+        .unwrap();
+    }
+    // Another client remains responsive while large replies wait for this reader.
+    session.cli(&["get", "state"]);
+    let mut reader = BufReader::new(peer);
+    for id in 1..=3 {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["window_rules"][0]["app_id"], app_id);
+    }
 }

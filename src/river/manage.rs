@@ -1,552 +1,373 @@
-use std::collections::HashMap;
-
+use super::objects::*;
 use serde_json::{Value, json};
-use wayland_client::Proxy;
-use wayland_client::backend::ObjectId;
 
-use crate::command::{Command, Point, Rect, ResponseEnvelope};
-use crate::config::{
-    KeyChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
-};
-use crate::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
-use crate::protocol::river_window_management_v1::{
-    river_seat_v1::Modifiers,
-    river_window_v1::{Capabilities, Edges},
-};
-use crate::river::bindings::{
-    BindingSlot, PendingKeyEvent, escape_chord, find_press, find_release, is_passthrough_chord,
-};
-use crate::river::{PendingManageAction, PendingResponse, PointerBindingKind, RiverApp};
+use super::{PendingManageAction, RiverApp, Shutdown, WindowMetadata, changed};
+use crate::command::{Command, CommandResult, Rect};
+use crate::config::ResolvedKeyBinding;
+use crate::interaction::{GestureKind, GrabEnd, begin_grab};
+use crate::river::bindings::ESCAPE;
 
 impl RiverApp {
     pub fn on_manage_start(&mut self) {
-        if let Some(locked) = self.pending_lock_change.take() {
+        if let Some(locked) = self.txn.lock_change.take() {
             self.state.locked = locked;
             if locked {
-                let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-                self.run_cleanup_bindings(cleanups);
+                self.drain_armed_cleanups();
                 self.cancel_active_grab();
             }
         }
 
-        let closed_ids: Vec<ObjectId> = self
-            .windows
-            .iter()
-            .filter(|(_, w)| w.closed)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for oid in closed_ids {
-            if let Some(entry) = self.windows.remove(&oid) {
-                if let Some(wid) = entry.model_id {
-                    if self
-                        .active_grab
-                        .as_ref()
-                        .is_some_and(|(_, g)| g.target_window() == wid)
-                    {
-                        self.cancel_active_grab();
-                    }
-                    self.state.remove_window(&wid);
-                }
-                if let Some(n) = entry.node {
-                    n.destroy();
-                }
-                entry.proxy.destroy();
-            }
-        }
-
-        let removed_outputs: Vec<ObjectId> = self
-            .outputs
-            .iter()
-            .filter(|(_, o)| o.removed)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for oid in removed_outputs {
-            self.layer_shell.remove_output(&oid);
-            if let Some(out) = self.outputs.remove(&oid) {
-                if let Some(mid) = out.model_id {
-                    self.state.remove_output(mid);
-                }
-                out.proxy.destroy();
-            }
-        }
-
-        let removed_seats: Vec<ObjectId> = self
-            .seats
-            .iter()
-            .filter(|(_, s)| s.removed)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for sid in removed_seats {
-            self.state.exclusive_layer_focus = self.layer_shell.remove_seat(&sid);
-            let cleanups = self.bindings.remove_seat(&sid, &self.loop_handle);
-            self.run_cleanup_bindings(cleanups);
-            self.input_ctl.cursor_applied.remove(&sid);
-            if let Some(mut seat) = self.seats.remove(&sid) {
-                if self.active_grab.as_ref().is_some_and(|(s, _)| s == &sid) {
+        for proxy in std::mem::take(&mut self.txn.closed) {
+            let window = self.windows.remove(&proxy).unwrap();
+            if self.window_proxies.remove(&window.id).is_some() {
+                if self
+                    .active_grab
+                    .as_ref()
+                    .is_some_and(|(_, grab)| grab.target_window() == window.id)
+                {
                     self.cancel_active_grab();
                 }
-                if let Some(pb) = seat.move_binding.take() {
-                    pb.destroy();
-                }
-                if let Some(pb) = seat.resize_binding.take() {
-                    pb.destroy();
-                }
-                seat.proxy.destroy();
+                self.state.remove_window(&window.id);
+            }
+            if let Some(node) = window.node {
+                node.destroy();
+            }
+            proxy.destroy();
+        }
+        for id in self.txn.removed_outputs.drain(..) {
+            let output = self.outputs.remove(&id).unwrap();
+            if self.default_layer_output.as_ref() == Some(&id) {
+                self.default_layer_output = None;
+            }
+            if let Some(layer) = output.layer {
+                layer.destroy();
+            }
+            if let Some(mid) = output.model_id {
+                self.state.remove_output(mid);
+            }
+            id.destroy();
+        }
+        for sid in std::mem::take(&mut self.txn.removed_seats) {
+            let seat = self.seats.remove(&sid).unwrap();
+            self.update_layer_focus();
+            self.stop_repeat_if(|(owner, _)| owner == &sid);
+            self.run_cleanup_bindings(seat.destroy(&sid));
+            if self.active_grab.as_ref().is_some_and(|(s, _)| s == &sid) {
+                self.cancel_active_grab();
             }
         }
-
-        let mut new_outputs: Vec<ObjectId> = self
+        let mut outputs: Vec<_> = self
             .outputs
-            .iter()
-            .filter(|(_, o)| o.model_id.is_none() && o.pos.is_some() && o.dims.is_some())
-            .map(|(id, _)| id.clone())
+            .values_mut()
+            .filter_map(|out| {
+                let (x, y) = out.pos?;
+                let (w, h) = out.dims?;
+                let name = out
+                    .wl_output_name
+                    .and_then(|id| self.output_ctl.globals.get(&id)?.name.as_deref());
+                Some((out, Rect::new(x, y, w, h), name))
+            })
             .collect();
-        new_outputs.sort_by(|a, b| {
-            let na = self.outputs[a].name.as_deref().unwrap_or("");
-            let nb = self.outputs[b].name.as_deref().unwrap_or("");
-            na.cmp(nb)
-        });
-        for oid in new_outputs {
-            let usable_override = self.layer_shell.non_exclusive_area(&oid);
-            let out = self.outputs.get_mut(&oid).unwrap();
-            let (x, y) = out.pos.unwrap();
-            let (w, h) = out.dims.unwrap();
-            let mid = self.next_output_id;
-            self.next_output_id += 1;
-            let name = out.name.clone().unwrap_or_else(|| format!("OUTPUT-{mid}"));
-            out.model_id = Some(mid);
-            let full = Rect::new(x, y, w, h);
-            let usable = usable_override.unwrap_or(full);
-            self.state.add_output(mid, name, full, usable);
-        }
-
-        // Sync logical output position/dimensions/non-exclusive area changes.
-        for (oid, out) in &self.outputs {
-            if let (Some(mid), Some((x, y)), Some((w, h))) = (out.model_id, out.pos, out.dims) {
-                let full = Rect::new(x, y, w, h);
-                let usable = self.layer_shell.non_exclusive_area(oid).unwrap_or(full);
-                if self
-                    .state
-                    .outputs
-                    .get(&mid)
-                    .is_some_and(|o| o.full_rect != full || o.usable_rect != usable)
-                {
-                    self.state.update_output_geometry(mid, full, usable);
-                }
+        // Adopt new outputs in name order before updating geometry on known outputs.
+        outputs.sort_by_key(|(out, _, name)| (out.model_id.is_some(), name.unwrap_or_default()));
+        for (out, full, name) in outputs {
+            let usable = out.usable.unwrap_or(full);
+            if let Some(id) = out.model_id {
+                self.state.update_output_geometry(id, full, usable);
+            } else {
+                let id = self.next_output_id;
+                self.next_output_id += 1;
+                out.model_id = Some(id);
+                let name = name
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("OUTPUT-{id}"));
+                self.state.add_output(id, name, full, usable);
             }
         }
 
-        let mut new_win_objs: Vec<ObjectId> = self
+        let mut new_windows: Vec<_> = self
             .windows
-            .iter()
-            .filter(|(_, w)| !w.registered)
-            .map(|(id, _)| id.clone())
+            .iter_mut()
+            .filter(|(_, w)| !self.window_proxies.contains_key(&w.id))
             .collect();
-        new_win_objs.sort_by(|a, b| {
-            let ia = self.windows[a].identifier.as_deref().unwrap_or("");
-            let ib = self.windows[b].identifier.as_deref().unwrap_or("");
-            ia.cmp(ib)
-        });
-        for oid in &new_win_objs {
-            let wid = self.windows[oid].identifier.clone().unwrap_or_else(|| {
-                let t = self.next_temp_wid;
+        new_windows.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        let had_new_windows = !new_windows.is_empty();
+        let mut added = Vec::with_capacity(new_windows.len());
+        for (proxy, w) in new_windows {
+            if w.id.is_empty() {
+                w.id = format!("tmp-{}", self.next_temp_wid);
                 self.next_temp_wid += 1;
-                format!("tmp-{t}")
-            });
-            let w = self.windows.get_mut(oid).unwrap();
-            w.model_id = Some(wid);
-            w.registered = true;
-        }
-        let mut added_wids = Vec::with_capacity(new_win_objs.len());
-        for oid in &new_win_objs {
-            let (wid, app_id, title, parent_obj) = {
-                let w = self.windows.get_mut(oid).unwrap();
-                (
-                    w.model_id.clone().unwrap(),
-                    w.pending_app_id.take().flatten(),
-                    w.pending_title.take().flatten(),
-                    w.pending_parent.take().flatten(),
-                )
-            };
-            let parent_wid = parent_obj.and_then(|p| self.windows.get(&p)?.model_id.clone());
-            added_wids.push(wid.clone());
-            self.state.add_window(wid, app_id, title, parent_wid);
-        }
-        let just_adopted = !self.initial_adopted;
-        if !self.initial_adopted {
-            if !new_win_objs.is_empty() {
-                self.had_existing_windows_on_adopt = true;
             }
-            if let Some(cp) = self.pending_checkpoint.take() {
-                match self.state.restore_checkpoint(cp) {
-                    Ok(()) => self.restored_from_restart = true,
-                    Err(e) => tracing::warn!("failed to restore restart checkpoint: {e}"),
-                }
-            }
-            self.state.pending_warp = None;
-            self.initial_adopted = true;
-        } else if !new_win_objs.is_empty() && !self.state.exclusive_layer_focus {
-            self.layer_shell.clear_non_exclusive_defer();
+            self.window_proxies.insert(w.id.clone(), proxy.clone());
+            added.push((w.id.clone(), w.pending.take().unwrap_or_default()));
         }
-
-        let new_window_warp_candidate = if !just_adopted
-            && self.state.config.raw.cursor.warp_on_new_window
-            && !self.state.grab_active
-            && self.state.pending_warp.is_some()
-        {
+        let mut focused_new = None;
+        for (id, meta) in added {
+            self.apply_window_metadata(&id, meta, true);
+            if self.state.focused_window.as_ref() == Some(&id) {
+                focused_new = Some(id);
+            }
+        }
+        let startup = self.startup.take();
+        let just_adopted = startup.is_some();
+        let restored = startup.flatten().is_some_and(|cp| {
             self.state
-                .focused_window
-                .clone()
-                .filter(|fw| added_wids.iter().any(|w| w == fw))
-        } else {
-            None
-        };
-        if new_window_warp_candidate.is_some() {
-            self.warp_ready_for_manage = false;
+                .restore_checkpoint(cp)
+                .inspect_err(|e| tracing::warn!("failed to restore restart checkpoint: {e}"))
+                .is_ok()
+        });
+        if just_adopted {
+            self.state.pending_warp = None;
+        } else if had_new_windows {
+            self.clear_non_exclusive_defer();
+        }
+        let mut new_window_warp = focused_new.filter(|id| {
+            !just_adopted
+                && !self.state.grab_active
+                && self.state.pending_warp.is_some()
+                && self.state.config.raw.cursor.warp_on_new_window
+                && self.state.focused_window.as_ref() == Some(id)
+        });
+        if new_window_warp.is_some() {
+            self.txn.warp_ready = false;
         }
 
-        let existing_objs: Vec<ObjectId> = self
+        let updates: Vec<_> = self
             .windows
-            .iter()
-            .filter(|(_, w)| w.registered)
-            .map(|(id, _)| id.clone())
+            .values_mut()
+            .filter_map(|w| w.pending.take().map(|meta| (w.id.clone(), meta)))
             .collect();
-        for oid in existing_objs {
-            let (wid, app_id, title, parent_obj, mins, maxs) = {
-                let w = self.windows.get_mut(&oid).unwrap();
-                (
-                    w.model_id.clone().unwrap(),
-                    w.pending_app_id.take().flatten(),
-                    w.pending_title.take().flatten(),
-                    w.pending_parent.take().flatten(),
-                    w.min_size,
-                    w.max_size,
-                )
-            };
-            if let Some(rec) = self.state.windows.get_mut(&wid) {
-                rec.min_size = mins;
-                rec.max_size = maxs;
-            }
-            let parent_wid = parent_obj.and_then(|p| self.windows.get(&p)?.model_id.clone());
-            if app_id.is_some() || title.is_some() || parent_wid.is_some() {
-                self.state
-                    .update_window_metadata(&wid, app_id, title, parent_wid);
-            }
+        for (id, meta) in updates {
+            self.apply_window_metadata(&id, meta, false);
         }
-
-        let seat_ids: Vec<ObjectId> = self.seats.keys().cloned().collect();
-        let mut any_window_interaction = false;
+        let seat_ids: Vec<RiverSeatV1> = self.seats.keys().cloned().collect();
         for sid in seat_ids {
-            let (pos, entered_obj, left, changed, interacted, delta, released) = {
-                let s = self.seats.get_mut(&sid).unwrap();
-                (
-                    s.pointer_pos,
-                    s.entered_window.clone(),
-                    std::mem::take(&mut s.left_window),
-                    std::mem::take(&mut s.pointer_changed),
-                    s.interacted_window.take(),
-                    s.op_delta.take(),
-                    std::mem::take(&mut s.op_released),
-                )
-            };
-            if changed {
-                if left && entered_obj.is_none() {
+            let seat = self.seats.get_mut(&sid).unwrap();
+            let events = std::mem::take(&mut seat.pointer_events);
+            if events.pointer_changed {
+                if events.left_window && seat.entered_window.is_none() {
                     self.state.pointer_left_window();
                 }
-                if let Some(p) = pos {
-                    let entered_wid =
-                        entered_obj.and_then(|o| self.windows.get(&o)?.model_id.as_deref());
+                if let Some(p) = seat.pointer_pos {
+                    let entered_wid = seat
+                        .entered_window
+                        .as_ref()
+                        .and_then(|o| self.windows.get(o))
+                        .map(|w| w.id.as_str());
                     self.state.observe_pointer_position(p, entered_wid);
                 }
             }
-            if let Some(iw_obj) = interacted
-                && let Some(iw) = self.windows.get(&iw_obj).and_then(|w| w.model_id.clone())
+            if let Some(iw_obj) = events.interacted_window
+                && let Some(iw) = self.windows.get(&iw_obj).map(|w| w.id.clone())
             {
-                any_window_interaction = true;
-                if !self.state.exclusive_layer_focus {
-                    self.layer_shell.clear_non_exclusive_defer();
-                }
+                new_window_warp = None;
+                self.clear_non_exclusive_defer();
                 self.state.handle_window_interaction(&iw);
             }
-            if let Some((dx, dy)) = delta
+            if let Some((dx, dy)) = events.op_delta
                 && let Some((gsid, grab)) = &mut self.active_grab
                 && gsid == &sid
-                && !update_grab(&mut self.state, grab, dx, dy)
+                && grab.update(&mut self.state, dx, dy).is_none()
             {
                 self.cancel_active_grab();
             }
-            if released
-                && self
-                    .active_grab
-                    .as_ref()
-                    .is_some_and(|(gsid, _)| gsid == &sid)
-                && let Some((gsid, grab)) = self.active_grab.take()
-            {
-                finish_grab(&mut self.state, grab);
-                self.state.grab_active = false;
-                if let Some(seat) = self.seats.get(&gsid) {
-                    seat.proxy.op_end();
-                }
+            if events.op_released && self.active_grab.as_ref().is_some_and(|(s, _)| s == &sid) {
+                self.end_grab(GrabEnd::Release);
             }
         }
 
         // River piggybacks prior within-window pointer motion onto this manage cycle; keep the
         // new-window warp unless an explicit window interaction also arrived.
-        if let Some(target_wid) = new_window_warp_candidate
-            && !any_window_interaction
+        if let Some(target_wid) = new_window_warp
             && self.state.focused_window.as_deref() == Some(target_wid.as_str())
             && self.state.pending_warp.is_none()
         {
             self.state.schedule_focused_window_warp();
         }
 
-        if let Some(kind) = self.pending_pointer_press.take()
-            && self.active_grab.is_none()
+        if let Some((sid, kind)) = self.txn.pointer_press.take()
             && !self.state.passthrough
             && !self.state.locked
-            && let Some(sid) = self.seats.keys().next().cloned()
         {
-            let ptr = self.seats[&sid].pointer_pos.unwrap_or(Point { x: 0, y: 0 });
-            let target_wid = self.seats[&sid]
-                .entered_window
-                .as_ref()
-                .and_then(|o| self.windows.get(o)?.model_id.clone())
-                .or_else(|| self.state.focused_window.clone());
-            if let Some(wid) = target_wid {
-                let gk = match kind {
-                    PointerBindingKind::Move => GestureKind::Move,
-                    PointerBindingKind::Resize => GestureKind::Resize,
-                };
-                self.start_pointer_grab(sid, &wid, gk, ptr, None);
-            }
+            self.start_pointer_grab(sid, None, kind, None);
         }
 
         self.process_pending_key_events();
 
-        let actions = std::mem::take(&mut self.pending_actions);
-        for act in actions {
+        use PendingManageAction::{Command as Run, Fullscreen, Grab};
+        for act in std::mem::take(&mut self.txn.actions) {
             match act {
-                PendingManageAction::WindowCmd {
-                    window,
-                    mode,
-                    fullscreen,
-                } => {
-                    if fullscreen && !self.state.locked {
+                Fullscreen(window, mode) => {
+                    if !self.state.locked {
                         let _ = self.state.set_window_fullscreen(&window, mode);
                     }
                 }
-                PendingManageAction::StartGrab {
-                    seat_obj,
-                    window,
-                    kind,
-                    edges,
-                } => {
-                    if self.active_grab.is_none() && self.seats.contains_key(&seat_obj) {
-                        let ptr = self.seats[&seat_obj]
-                            .pointer_pos
-                            .unwrap_or(Point { x: 0, y: 0 });
-                        self.start_pointer_grab(seat_obj, &window, kind, ptr, edges);
+                Grab(window, seat, kind, edges) => {
+                    self.start_pointer_grab(seat, Some(&window), kind, edges);
+                }
+                Run(Some(to), Command::Exit {}, _) if !self.state.locked => {
+                    self.drain_armed_cleanups();
+                    self.reply(to, Ok(json!({ "changed": true, "exiting": true })));
+                    self.extensions.wm.exit_session();
+                    self.shutdown = Some(Shutdown::ExitSession);
+                }
+                Run(Some(to), Command::Restart { binary }, _) => {
+                    let result = self.prepare_restart(binary);
+                    let ready = result.is_ok();
+                    self.reply(to, result);
+                    if ready {
+                        self.extensions.wm.stop();
+                        return;
                     }
                 }
-                PendingManageAction::KeyRepeat { command, warp } => {
-                    if !self.state.locked {
-                        let _ = self.dispatch_manage_action(&command, Some(warp), true);
-                    }
-                }
-                PendingManageAction::Ipc {
-                    client_id,
-                    req_id,
-                    command,
-                    warp,
-                } => {
-                    if matches!(command, Command::Exit {}) && !self.state.locked {
-                        let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-                        self.run_cleanup_bindings(cleanups);
-                        let resp = ResponseEnvelope::ok(
-                            req_id,
-                            &self.state.instance_id,
-                            self.state.revision,
-                            json!({ "changed": true, "exiting": true }),
-                        );
-                        self.ipc.send_response(client_id, &resp);
-                        self.wm.exit_session();
-                        self.stopped = true;
-                        self.loop_signal.stop();
-                    } else if let Command::Restart { binary } = command {
-                        if self.initiate_restart(client_id, req_id, binary) {
-                            return;
-                        }
-                    } else {
-                        let outcome = self.execute_manage_ipc(&command, warp);
-                        self.pending_responses.push(PendingResponse {
-                            client_id,
-                            req_id,
-                            outcome,
-                        });
+                Run(None, _, _) if self.state.locked => {}
+                Run(reply, cmd, warp) => {
+                    let result = self.manage_command(&cmd, warp);
+                    if let Some(to) = reply {
+                        self.txn.responses.push((to, result));
                     }
                 }
             }
         }
 
-        if self.warp_ready_for_manage {
-            self.warp_ready_for_manage = false;
-            if let Some(pt) = self.state.take_ready_warp_target() {
-                for seat in self.seats.values() {
-                    seat.proxy.pointer_warp(pt.x, pt.y);
-                }
+        if std::mem::take(&mut self.txn.warp_ready)
+            && let Some(pt) = self.state.take_ready_warp_target()
+        {
+            for seat in self.seats.keys() {
+                seat.pointer_warp(pt.x, pt.y);
             }
         }
 
-        let plan = self.state.compute_frame_plan();
-        for pres in &plan.windows {
-            let Some(oid) = self.find_window_obj(&pres.window) else {
-                continue;
-            };
-            let fs_out_proxy = pres
-                .native_fullscreen_output
-                .and_then(|mid| self.outputs.values().find(|o| o.model_id == Some(mid)))
-                .map(|o| (o.proxy.id(), o.proxy.clone()));
-
-            let w = self.windows.get_mut(&oid).unwrap();
-            if !w.initialized {
-                w.proxy.use_ssd();
-                w.proxy.set_capabilities(Capabilities::Fullscreen);
-                w.initialized = true;
+        // Render-only sequences reuse the last layout and stacking order.
+        self.txn.frame = self.state.compute_frame_plan();
+        for pres in &self.txn.frame.windows {
+            let proxy = &self.window_proxies[&pres.window];
+            let target = pres.native_fullscreen_output.and_then(|id| {
+                self.outputs
+                    .iter()
+                    .find(|(_, o)| o.model_id == Some(id))
+                    .map(|(proxy, _)| proxy)
+            });
+            let w = self.windows.get_mut(proxy).unwrap();
+            if w.last_tiled_edges.is_none() {
+                proxy.use_ssd();
+                proxy.set_capabilities(Capabilities::Fullscreen);
             }
-            if w.last_tiled_edges != Some(pres.tiled_edges) {
-                w.proxy.set_tiled(if pres.tiled_edges {
-                    Edges::Top | Edges::Bottom | Edges::Left | Edges::Right
+            if changed(&mut w.last_tiled_edges, Some(pres.tiled_edges)) {
+                proxy.set_tiled(if pres.tiled_edges {
+                    Edges::all()
                 } else {
                     Edges::None
                 });
-                w.last_tiled_edges = Some(pres.tiled_edges);
             }
-            if w.last_inform_fs != Some(pres.inform_fullscreen) {
-                if pres.inform_fullscreen {
-                    w.proxy.inform_fullscreen();
-                } else {
-                    w.proxy.inform_not_fullscreen();
-                }
-                w.last_inform_fs = Some(pres.inform_fullscreen);
+            if changed(&mut w.last_inform_fs, Some(pres.inform_fullscreen)) {
+                proxy.set_informed_fullscreen(pres.inform_fullscreen);
             }
 
-            let target_fs_oid = fs_out_proxy.as_ref().map(|(id, _)| id.clone());
-            if w.last_native_fs != target_fs_oid {
-                if let Some((_, out_proxy)) = &fs_out_proxy {
-                    w.proxy.fullscreen(out_proxy);
-                } else {
-                    w.proxy.exit_fullscreen();
-                    w.proxy
-                        .propose_dimensions(pres.rect.width.max(1), pres.rect.height.max(1));
-                    w.last_proposed = Some((pres.rect.width.max(1), pres.rect.height.max(1)));
-                    let node = w.node.get_or_insert_with(|| w.proxy.get_node(&self.qh, ()));
-                    node.set_position(pres.rect.x, pres.rect.y);
+            let leaving_fullscreen = target.is_none() && w.last_native_fs.is_some();
+            if w.last_native_fs.as_ref() != target {
+                match target {
+                    Some(out) => proxy.fullscreen(out),
+                    None => proxy.exit_fullscreen(),
                 }
-                w.last_native_fs = target_fs_oid;
-            } else if target_fs_oid.is_none() && pres.visible {
-                let dims = (pres.rect.width.max(1), pres.rect.height.max(1));
-                if w.last_proposed != Some(dims) {
-                    w.proxy.propose_dimensions(dims.0, dims.1);
-                    w.last_proposed = Some(dims);
+                w.last_native_fs = target.cloned();
+            }
+            let dims = (pres.rect.width.max(1), pres.rect.height.max(1));
+            if leaving_fullscreen
+                || (w.last_native_fs.is_none() && pres.visible && w.last_proposed != Some(dims))
+            {
+                proxy.propose_dimensions(dims.0, dims.1);
+                w.last_proposed = Some(dims);
+            }
+            if leaving_fullscreen {
+                w.node
+                    .get_or_insert_with(|| proxy.get_node(&self.qh, ()))
+                    .set_position(pres.rect.x, pres.rect.y);
+            }
+        }
+
+        let focus = self
+            .txn
+            .frame
+            .focused_window
+            .as_ref()
+            .and_then(|wid| self.window_proxies.get(wid));
+        for (proxy, seat) in &self.seats {
+            if !self.state.exclusive_layer_focus && seat.layer_focus.is_none() {
+                match focus {
+                    Some(window) => proxy.focus_window(window),
+                    None => proxy.clear_focus(),
                 }
             }
         }
 
-        if !self.state.exclusive_layer_focus {
-            let focus_proxy = plan
-                .focused_window
-                .as_ref()
-                .and_then(|wid| self.find_window_obj(wid))
-                .map(|oid| self.windows[&oid].proxy.clone());
-            for (sid, seat) in &self.seats {
-                if self.layer_shell.seat_defers_focus(sid) {
-                    continue;
-                }
-                if let Some(fp) = &focus_proxy {
-                    seat.proxy.focus_window(fp);
-                } else {
-                    seat.proxy.clear_focus();
-                }
-            }
+        if let Some(id) = self.state.focused_output
+            && let Some((proxy, out)) = self.outputs.iter().find(|(_, o)| o.model_id == Some(id))
+            && let Some(layer) = &out.layer
+            && self.default_layer_output.as_ref() != Some(proxy)
+        {
+            layer.set_default();
+            self.default_layer_output = Some(proxy.clone());
         }
-
-        let focused_out_obj = self.state.focused_output.and_then(|mid| {
-            self.outputs
-                .iter()
-                .find(|(_, o)| o.model_id == Some(mid))
-                .map(|(oid, _)| oid.clone())
-        });
-        self.layer_shell
-            .sync_default_output(focused_out_obj.as_ref());
         self.reconcile_pointer_bindings();
-        let seat_proxies: HashMap<ObjectId, _> = self
-            .seats
-            .iter()
-            .filter(|(_, s)| !s.removed)
-            .map(|(id, s)| (id.clone(), s.proxy.clone()))
-            .collect();
-        self.bindings.reconcile(
-            &seat_proxies,
-            &self.state.config,
-            self.state.locked,
-            self.state.passthrough,
-            self.active_grab.is_some(),
-            &self.qh,
-        );
+        self.reconcile_keys();
 
-        self.wm.manage_finish();
+        self.extensions.wm.manage_finish();
 
-        if just_adopted && !self.restored_from_restart {
-            self.session.run_startup_hooks(
-                &self.state.config,
-                self.had_existing_windows_on_adopt,
-                &mut self.children,
-            );
+        if just_adopted && !restored {
+            self.run_hooks(!had_new_windows);
+        }
+    }
+
+    fn apply_window_metadata(&mut self, id: &str, meta: WindowMetadata, new: bool) {
+        let parent = meta
+            .parent
+            .and_then(|p| self.windows.get(&p))
+            .map(|w| w.id.clone());
+        if new {
+            self.state
+                .add_window(id.to_owned(), meta.app_id, meta.title, parent);
+        } else {
+            self.state
+                .update_window_metadata(id, meta.app_id, meta.title, parent);
+        }
+        if let Some([min, max]) = meta.size_hint
+            && let Some(w) = self.state.windows.get_mut(id)
+        {
+            w.min_size = min;
+            w.max_size = max;
         }
     }
 
     pub fn on_render_start(&mut self) {
-        for w in self.windows.values() {
-            if let (Some(wid), Some(dims)) = (&w.model_id, w.observed_dimensions)
-                && let Some(rec) = self.state.windows.get_mut(wid)
+        for pres in &self.txn.frame.windows {
+            let proxy = &self.window_proxies[&pres.window];
+            let w = self.windows.get_mut(proxy).unwrap();
+            if let Some(dims) = w.observed_dimensions
+                && let Some(rec) = self.state.windows.get_mut(&pres.window)
             {
                 rec.observed_dimensions = Some(dims);
             }
-        }
-
-        let plan = self.state.compute_frame_plan();
-        for pres in &plan.windows {
-            let Some(oid) = self.find_window_obj(&pres.window) else {
+            let node = w.node.get_or_insert_with(|| proxy.get_node(&self.qh, ()));
+            if changed(&mut w.hidden, !pres.visible) {
+                proxy.set_visible(pres.visible);
+            }
+            if !pres.visible {
                 continue;
+            }
+            let rect = pres.rect;
+            node.set_position(rect.x, rect.y);
+            node.place_top();
+            let clip = match w.observed_dimensions {
+                Some((width, height))
+                    if pres.tiled_edges && (width > rect.width || height > rect.height) =>
+                {
+                    (rect.width.max(1), rect.height.max(1))
+                }
+                _ => (0, 0),
             };
-            let w = self.windows.get_mut(&oid).unwrap();
-            let node = w.node.get_or_insert_with(|| w.proxy.get_node(&self.qh, ()));
-            if pres.visible {
-                if !w.shown {
-                    w.proxy.show();
-                    w.shown = true;
-                }
-                node.set_position(pres.rect.x, pres.rect.y);
-                node.place_top();
-                let oversized = pres.tiled_edges
-                    && w.observed_dimensions
-                        .is_some_and(|(ow, oh)| ow > pres.rect.width || oh > pres.rect.height);
-                let want_clip = oversized.then_some(Rect::new(
-                    0,
-                    0,
-                    pres.rect.width.max(1),
-                    pres.rect.height.max(1),
-                ));
-                if w.last_clip != want_clip {
-                    match want_clip {
-                        Some(c) => w.proxy.set_clip_box(c.x, c.y, c.width, c.height),
-                        None => w.proxy.set_clip_box(0, 0, 0, 0),
-                    }
-                    w.last_clip = want_clip;
-                }
-            } else if w.shown {
-                w.proxy.hide();
-                w.shown = false;
+            if changed(&mut w.last_clip, clip) {
+                proxy.set_clip_box(0, 0, clip.0, clip.1);
             }
         }
 
@@ -554,11 +375,9 @@ impl RiverApp {
             .active_grab
             .as_ref()
             .and_then(|(_, g)| g.preview_rect());
-        if let Some(pv) = &mut self.preview {
-            pv.sync_in_render(preview_rect);
-        }
+        self.preview.sync_in_render(preview_rect);
 
-        self.wm.render_finish();
+        self.extensions.wm.render_finish();
 
         self.state.revision += 1;
         self.flush_pending_responses();
@@ -566,37 +385,18 @@ impl RiverApp {
         self.publish_changes();
 
         if self.state.pending_warp.is_some() {
-            self.warp_ready_for_manage = true;
-            self.wm.manage_dirty();
+            self.txn.warp_ready = true;
+            self.extensions.wm.manage_dirty();
         }
     }
 
     pub(crate) fn flush_pending_responses(&mut self) {
-        let rev = self.state.revision;
-        let inst = &self.state.instance_id;
-        for pr in self.pending_responses.drain(..) {
-            let resp = match pr.outcome {
-                Ok(val) => ResponseEnvelope::ok(pr.req_id, inst, rev, val),
-                Err((code, msg)) => ResponseEnvelope::err(pr.req_id, inst, rev, code, msg),
-            };
-            self.ipc.send_response(pr.client_id, &resp);
+        for (to, result) in std::mem::take(&mut self.txn.responses) {
+            self.reply(to, result);
         }
     }
 
-    pub(crate) fn execute_manage_ipc(
-        &mut self,
-        cmd: &Command,
-        warp: Option<bool>,
-    ) -> Result<Value, (&'static str, String)> {
-        self.dispatch_manage_action(cmd, warp, false)
-    }
-
-    fn dispatch_manage_action(
-        &mut self,
-        cmd: &Command,
-        warp: Option<bool>,
-        from_keyboard: bool,
-    ) -> Result<Value, (&'static str, String)> {
+    pub(super) fn manage_command(&mut self, cmd: &Command, warp: Option<bool>) -> CommandResult {
         if self.state.locked && !cmd.is_allowed_when_locked() {
             return Err(("locked", "session is locked".into()));
         }
@@ -606,68 +406,37 @@ impl RiverApp {
                     .clone()
                     .or_else(|| self.state.focused_window.clone())
                     .ok_or(("not_found", "no target window to close".to_owned()))?;
-                let oid = self
-                    .find_window_obj(&target)
+                let window = self
+                    .window_proxies
+                    .get(&target)
                     .ok_or(("not_found", format!("window '{target}' not found")))?;
-                self.windows[&oid].proxy.close();
+                window.close();
                 Ok(json!({ "changed": true, "closed_requested": target }))
             }
             Command::Spawn { argv } => self
-                .spawn_detached(argv)
+                .spawn(argv)
                 .map(|()| json!({ "changed": true, "spawned": argv }))
                 .map_err(|e| ("spawn_failed", e)),
             Command::Reload {} => self.reload_config().map_err(|e| ("invalid_config", e)),
             Command::OutputPower { mode, output } => {
-                if output.as_deref() == Some("*") {
-                    let globals: Vec<u32> = self.wl_outputs.keys().copied().collect();
-                    if globals.is_empty() {
-                        return Err(("not_found", "no outputs available".to_owned()));
-                    }
-                    let mut changed = false;
-                    let mut updated = Vec::new();
-                    for g in globals {
-                        changed |= self
-                            .output_ctl
-                            .set_power(g, *mode)
-                            .map_err(|e| ("unsupported", e))?;
-                        if let Some((_, Some(name))) = self.wl_outputs.get(&g) {
-                            updated.push(name.clone());
-                        }
-                    }
-                    return Ok(json!({ "changed": changed, "outputs": updated }));
-                }
-                let target_name = match output {
-                    Some(n) => n.clone(),
-                    None => self
-                        .state
-                        .focused_output
-                        .and_then(|oid| self.state.outputs.get(&oid))
-                        .map(|o| o.name.clone())
-                        .ok_or(("not_found", "no focused output".to_owned()))?,
-                };
-                let wl_global = self
-                    .wl_outputs
-                    .iter()
-                    .find(|(_, (_, n))| n.as_deref() == Some(target_name.as_str()))
-                    .map(|(&g, _)| g)
-                    .ok_or(("not_found", format!("output '{target_name}' not found")))?;
-                let changed = self
-                    .output_ctl
-                    .set_power(wl_global, *mode)
-                    .map_err(|e| ("unsupported", e))?;
-                Ok(json!({ "changed": changed, "output": target_name }))
+                self.output_ctl
+                    .set_power(*mode, output.as_deref(), &self.state)
             }
             _ => {
                 let out = self
                     .state
-                    .apply_command(cmd, warp, from_keyboard)
-                    .map(|o| o.result)
+                    .apply_command(cmd, warp, false)
                     .map_err(|e| ("rejected", e))?;
+                let out = if matches!(cmd, Command::CursorWarp { .. }) {
+                    json!({ "changed": out, "warp_scheduled": true })
+                } else {
+                    json!({ "changed": out })
+                };
                 if self.state.passthrough {
-                    self.bindings.cancel_repeat(&self.loop_handle);
+                    self.stop_repeat_if(|_| true);
                 }
-                if !self.state.exclusive_layer_focus && cmd_clears_layer_defer(cmd) {
-                    self.layer_shell.clear_non_exclusive_defer();
+                if cmd.clears_layer_defer() {
+                    self.clear_non_exclusive_defer();
                 }
                 Ok(out)
             }
@@ -676,144 +445,101 @@ impl RiverApp {
 
     fn dispatch_keyboard_binding(&mut self, binding: &ResolvedKeyBinding) -> bool {
         if matches!(binding.command, Command::Exit {}) && !self.state.locked {
-            let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-            self.run_cleanup_bindings(cleanups);
-            self.wm.exit_session();
-            self.stopped = true;
-            self.loop_signal.stop();
+            self.drain_armed_cleanups();
+            self.extensions.wm.exit_session();
+            self.shutdown = Some(Shutdown::ExitSession);
             return true;
         }
-        self.dispatch_manage_action(&binding.command, Some(binding.warp), true)
+        self.manage_command(&binding.command, Some(binding.warp))
             .is_ok()
     }
 
     pub(crate) fn cancel_active_grab(&mut self) {
+        self.end_grab(GrabEnd::Cancel);
+    }
+
+    fn end_grab(&mut self, end: GrabEnd) {
         if let Some((sid, grab)) = self.active_grab.take() {
-            cancel_grab(&mut self.state, grab);
-            if let Some(seat) = self.seats.get(&sid) {
-                seat.proxy.op_end();
+            grab.end(&mut self.state, end);
+            if self.seats.contains_key(&sid) {
+                sid.op_end();
             }
         }
         self.state.grab_active = false;
     }
 
-    fn binding_slot_mut(
-        &mut self,
-        seat_id: &ObjectId,
-        chord: &KeyChord,
-    ) -> Option<&mut BindingSlot> {
-        self.bindings.seats.get_mut(seat_id)?.slots.get_mut(chord)
-    }
-
     fn process_pending_key_events(&mut self) {
-        use PendingKeyEvent as K;
-        let events = std::mem::take(&mut self.bindings.pending_events);
-        let esc = escape_chord();
-        for ev in events {
-            match ev {
-                K::ModifiersUpdate { new_mods } => self.state.active_modifiers = new_mods,
-                K::StopRepeat { seat_id, chord } => {
-                    self.bindings
-                        .cancel_repeat_if_matching(&seat_id, &chord, &self.loop_handle);
+        use super::objects::KeyEvent as Event;
+        if let Some(mods) = self.bindings.modifiers.take() {
+            self.state.active_modifiers = mods;
+        }
+        for (key, event) in std::mem::take(&mut self.bindings.pending_events) {
+            let configured = self.state.config.bindings.get(&key.1);
+            let allowed = !self.state.locked
+                && (!self.state.passthrough || configured.is_some_and(|b| b.passthrough));
+            match event {
+                Event::Pressed
+                    if !self.state.locked && key.1 == ESCAPE && self.active_grab.is_some() =>
+                {
+                    self.cancel_active_grab();
+                    if let Some(seat) = self.seats.get_mut(&key.0) {
+                        seat.held.entry(key.1).or_default();
+                    }
                 }
-                K::Pressed { seat_id, chord } => {
-                    if self.state.locked {
-                        continue;
-                    }
-                    if chord == esc && self.active_grab.is_some() {
-                        self.cancel_active_grab();
-                        if let Some(slot) = self.binding_slot_mut(&seat_id, &chord) {
-                            slot.held = true;
-                        }
-                        continue;
-                    }
-                    if self.state.passthrough && !is_passthrough_chord(&self.state.config, &chord) {
-                        continue;
-                    }
-                    let press = find_press(&self.state.config, &chord).cloned();
-                    let rel = find_release(&self.state.config, &chord).cloned();
-                    let mut armed_rel = None;
-                    if let Some(pb) = press {
-                        let ok = self.dispatch_keyboard_binding(&pb);
-                        if let Some(rb) = rel
-                            && (!rb.cleanup || ok)
-                        {
-                            armed_rel = Some(rb);
-                        }
-                        if ok && pb.repeat && !self.state.locked && !self.state.passthrough {
-                            self.bindings.start_repeat(
-                                seat_id.clone(),
-                                chord.clone(),
-                                pb.command,
-                                pb.warp,
-                                &self.state.config,
-                                &self.loop_handle,
-                            );
-                        }
-                    } else if let Some(rb) = rel
-                        && !rb.cleanup
+                Event::Pressed if allowed => {
+                    let binding = configured.cloned().unwrap_or_default();
+                    let pressed = binding
+                        .press
+                        .as_ref()
+                        .is_some_and(|b| self.dispatch_keyboard_binding(b));
+                    if pressed
+                        && !self.state.locked
+                        && !self.state.passthrough
+                        && let Some(b) = binding.press.filter(|b| b.repeat)
                     {
-                        armed_rel = Some(rb);
+                        self.start_repeat(key.clone(), b);
                     }
-                    if let Some(slot) = self.binding_slot_mut(&seat_id, &chord) {
-                        slot.held = true;
-                        slot.held_release = armed_rel;
+                    if let Some(seat) = self.seats.get_mut(&key.0) {
+                        seat.held
+                            .insert(key.1, binding.release.filter(|b| !b.cleanup || pressed));
                     }
                 }
-                K::Released { seat_id, chord } => {
-                    self.bindings
-                        .cancel_repeat_if_matching(&seat_id, &chord, &self.loop_handle);
-                    let rel_opt = self.binding_slot_mut(&seat_id, &chord).and_then(|slot| {
-                        slot.held = false;
-                        slot.held_release.take()
-                    });
-                    if let Some(rb) = rel_opt
-                        && (rb.cleanup
-                            || (!self.state.locked
-                                && (!self.state.passthrough
-                                    || is_passthrough_chord(&self.state.config, &chord))))
+                Event::Released | Event::StopRepeat => {
+                    self.stop_repeat_if(|owner| owner == &key);
+                    if matches!(event, Event::Released)
+                        && let Some(b) = self
+                            .seats
+                            .get_mut(&key.0)
+                            .and_then(|s| s.held.remove(&key.1))
+                            .flatten()
+                        && (b.cleanup || allowed)
                     {
-                        let _ = self.dispatch_keyboard_binding(&rb);
+                        self.dispatch_keyboard_binding(&b);
                     }
                 }
+                _ => {}
             }
         }
     }
 
     fn reload_config(&mut self) -> Result<Value, String> {
-        let new_cfg = match &self.config_path {
-            Some(p) => load_and_validate(p)?,
-            None => match resolve_config_path(None) {
-                Ok(p) if p.exists() => load_and_validate(&p)?,
-                _ => ValidatedConfig::default(),
-            },
-        };
+        let new_cfg = Self::load_config(&self.config_path)?;
         let ptr_changed = new_cfg.move_binding != self.state.config.move_binding
             || new_cfg.resize_binding != self.state.config.resize_binding;
-        if ptr_changed && self.active_grab.is_some() {
+        if ptr_changed {
             self.cancel_active_grab();
+            for seat in self.seats.values_mut() {
+                seat.buttons.drain(..).for_each(|b| b.destroy());
+            }
         }
-        self.bindings.cancel_repeat(&self.loop_handle);
+        self.stop_repeat_if(|_| true);
         self.state.config = new_cfg;
         self.config_gen += 1;
         self.output_ctl.session_overrides.clear();
-        if !self.state.config.raw.outputs.is_empty()
-            && self.output_ctl.pending_batch.is_none()
-            && self.output_ctl.serial.is_some()
-        {
-            let patches = self.state.config.raw.outputs.clone();
-            let _ = self.output_ctl.start_configure(
-                patches,
-                None,
-                false,
-                self.caps.xwayland_enabled,
-                &self.qh,
-            );
-        }
-        self.input_ctl
-            .apply_config(&self.state.config, &self.seats, &self.qh);
-        self.session
-            .on_reload_success(&self.state.config, &mut self.children);
+        self.output_ctl.defaults_pending = !self.state.config.raw.outputs.is_empty();
+        self.apply_output_defaults();
+        self.apply_input_config();
+        self.run_hooks(false);
         Ok(json!({
             "changed": true,
             "reloaded": true,
@@ -822,87 +548,59 @@ impl RiverApp {
     }
 
     fn reconcile_pointer_bindings(&mut self) {
-        let want_chords = (
-            self.state.config.move_binding.clone(),
-            self.state.config.resize_binding.clone(),
-        );
-        let want_enabled = !self.state.locked && !self.state.passthrough;
-        for seat in self.seats.values_mut() {
-            if seat.removed {
-                continue;
-            }
-            if seat.pointer_chords.as_ref() != Some(&want_chords) {
-                if let Some(pb) = seat.move_binding.take() {
-                    pb.destroy();
+        let cfg = &self.state.config;
+        let desired = [
+            (&cfg.move_binding, GestureKind::Move),
+            (&cfg.resize_binding, GestureKind::Resize),
+        ];
+        let enabled = !self.state.locked && !self.state.passthrough;
+        for (proxy, seat) in &mut self.seats {
+            if seat.buttons.is_empty() {
+                for (chord, kind) in desired {
+                    let binding = proxy.get_pointer_binding(
+                        chord.button,
+                        Modifiers::from_bits_truncate(chord.modifiers),
+                        &self.qh,
+                        (proxy.clone(), kind),
+                    );
+                    seat.buttons.push(binding);
                 }
-                if let Some(pb) = seat.resize_binding.take() {
-                    pb.destroy();
-                }
-                seat.move_binding = Some(seat.proxy.get_pointer_binding(
-                    want_chords.0.button,
-                    Modifiers::from_bits_truncate(want_chords.0.modifiers),
-                    &self.qh,
-                    PointerBindingKind::Move,
-                ));
-                seat.resize_binding = Some(seat.proxy.get_pointer_binding(
-                    want_chords.1.button,
-                    Modifiers::from_bits_truncate(want_chords.1.modifiers),
-                    &self.qh,
-                    PointerBindingKind::Resize,
-                ));
-                seat.pointer_chords = Some(want_chords.clone());
                 seat.pointer_enabled = false;
             }
-            if seat.pointer_enabled != want_enabled {
-                for pb in [&seat.move_binding, &seat.resize_binding]
-                    .into_iter()
-                    .flatten()
-                {
-                    if want_enabled {
-                        pb.enable();
-                    } else {
-                        pb.disable();
-                    }
+            if changed(&mut seat.pointer_enabled, enabled) {
+                for binding in &seat.buttons {
+                    binding.set_enabled(enabled);
                 }
-                seat.pointer_enabled = want_enabled;
             }
         }
     }
 
     fn start_pointer_grab(
         &mut self,
-        seat_obj: ObjectId,
-        wid: &str,
+        seat_obj: RiverSeatV1,
+        window: Option<&str>,
         kind: GestureKind,
-        ptr: Point,
-        edges: Option<(bool, bool, bool, bool)>,
+        edges: Option<crate::interaction::ResizeSides>,
     ) {
-        if let Some(grab) = begin_grab(&self.state, wid, kind, ptr, edges) {
-            self.state.handle_window_interaction(wid);
+        let Some(seat) = self.seats.get(&seat_obj) else {
+            return;
+        };
+        let ptr = seat.pointer_pos.unwrap_or_default();
+        let entered = || {
+            self.windows
+                .get(seat.entered_window.as_ref()?)
+                .map(|w| w.id.as_str())
+        };
+        if self.active_grab.is_none()
+            && let Some(wid) = window
+                .or_else(entered)
+                .or(self.state.focused_window.as_deref())
+            && let Some(grab) = begin_grab(&self.state, wid, kind, ptr, edges)
+        {
+            self.state.handle_window_interaction(grab.target_window());
             self.state.grab_active = true;
-            self.active_grab = Some((seat_obj.clone(), grab));
-            if let Some(seat) = self.seats.get(&seat_obj) {
-                seat.proxy.op_start_pointer();
-            }
+            seat_obj.op_start_pointer();
+            self.active_grab = Some((seat_obj, grab));
         }
     }
-}
-
-fn cmd_clears_layer_defer(cmd: &Command) -> bool {
-    matches!(
-        cmd,
-        Command::Focus { .. }
-            | Command::FocusWindow { .. }
-            | Command::FocusLayer { .. }
-            | Command::Move { .. }
-            | Command::Workspace { .. }
-            | Command::MoveToWorkspace { .. }
-            | Command::WorkspaceMoveToOutput { .. }
-            | Command::OutputFocus { .. }
-            | Command::OutputsSwapWorkspaces { .. }
-            | Command::Floating { .. }
-            | Command::Fullscreen { .. }
-            | Command::Floats { .. }
-            | Command::CursorWarp { .. }
-    )
 }

@@ -1,115 +1,97 @@
 use std::env;
-use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::fs::File;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 use crate::cli::SessionMode;
-use crate::config::ValidatedConfig;
-use crate::river::spawn_detached_cmd;
+use crate::river::RiverApp;
 
-pub struct SessionController {
-    mode: SessionMode,
-    socket_path: PathBuf,
-    activation_imported: bool,
-    startup_hooks_ran: bool,
-}
-
-impl SessionController {
-    pub fn new(mode: SessionMode, socket_path: PathBuf) -> Self {
-        Self {
-            mode,
-            socket_path,
-            activation_imported: false,
-            startup_hooks_ran: false,
-        }
+impl RiverApp {
+    pub(crate) fn reap_children(&mut self) {
+        self.children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 
-    pub fn import_activation_env(&mut self, cfg: &ValidatedConfig, children: &mut Vec<Child>) {
-        if self.mode != SessionMode::Desktop || self.activation_imported {
-            return;
-        }
-        self.activation_imported = true;
-        let sock = self.socket_path.to_string_lossy().into_owned();
-        let wdisp = env::var("WAYLAND_DISPLAY").unwrap_or_default();
-        let mut pairs = vec![
-            ("WAYLAND_DISPLAY", wdisp),
-            ("STILE_SOCKET", sock),
-            ("XDG_CURRENT_DESKTOP", "stile".to_owned()),
-        ];
-        if let Ok(d) = env::var("DISPLAY")
-            && !d.is_empty()
-        {
-            pairs.push(("DISPLAY", d));
-        }
-        if let Some(theme) = &cfg.raw.cursor.theme {
-            pairs.push(("XCURSOR_THEME", theme.clone()));
-            pairs.push(("XCURSOR_SIZE", cfg.raw.cursor.size.to_string()));
-        }
-        let d_args: Vec<String> = std::iter::once("--systemd".to_owned())
-            .chain(pairs.iter().map(|(k, v)| format!("{k}={v}")))
-            .collect();
-        let s_args: Vec<String> = ["--user", "import-environment"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(pairs.iter().map(|(k, _)| (*k).to_owned()))
-            .collect();
-        for (bin, args) in [
-            ("dbus-update-activation-environment", &d_args),
-            ("systemctl", &s_args),
-        ] {
-            let mut cmd = Command::new(bin);
-            cmd.args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .env_remove("SWAYSOCK");
-            for (k, v) in &pairs {
-                cmd.env(k, v);
+    fn start_child(&self, command: &mut Command, activation: bool) -> std::io::Result<Child> {
+        command.stdin(Stdio::null()).env_remove("SWAYSOCK");
+        let mut export = |name, value: OsString| {
+            command.env(name, value);
+            if activation {
+                command.arg(name);
             }
-            if let Ok(child) = cmd.spawn() {
-                children.push(child);
-            }
+        };
+        export("STILE_SOCKET", self.ipc.socket_path.as_os_str().into());
+        if self.caps.session_mode == SessionMode::Desktop {
+            export("XDG_CURRENT_DESKTOP", "stile".into());
         }
-    }
-
-    pub fn run_startup_hooks(
-        &mut self,
-        cfg: &ValidatedConfig,
-        had_existing_windows: bool,
-        children: &mut Vec<Child>,
-    ) {
-        if self.mode != SessionMode::Desktop || self.startup_hooks_ran {
-            return;
+        let cursor = &self.state.config.raw.cursor;
+        if let Some(theme) = &cursor.theme {
+            export("XCURSOR_THEME", theme.into());
+            export("XCURSOR_SIZE", cursor.size.to_string().into());
         }
-        self.startup_hooks_ran = true;
-        if let Some(dir) = self.socket_path.parent() {
-            let marker = dir.join("exec.ran");
-            if !had_existing_windows
-                && !marker.exists()
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(marker)
-                    .is_ok()
+        if activation {
+            export(
+                "WAYLAND_DISPLAY",
+                env::var("WAYLAND_DISPLAY").unwrap_or_default().into(),
+            );
+            if let Ok(display) = env::var("DISPLAY")
+                && !display.is_empty()
             {
-                self.spawn_list(&cfg.raw.session.exec, cfg, children);
+                export("DISPLAY", display.into());
             }
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            command.process_group(0);
         }
-        self.spawn_list(&cfg.raw.session.exec_always, cfg, children);
+        command.spawn()
     }
 
-    pub fn on_reload_success(&self, cfg: &ValidatedConfig, children: &mut Vec<Child>) {
-        if self.mode != SessionMode::Desktop {
+    pub(crate) fn import_activation_env(&mut self) {
+        if self.caps.session_mode == SessionMode::Desktop {
+            for (program, args) in [
+                ("dbus-update-activation-environment", &["--systemd"][..]),
+                ("systemctl", &["--user", "import-environment"][..]),
+            ] {
+                let command = self.start_child(Command::new(program).args(args), true);
+                self.children.extend(command);
+            }
+        }
+    }
+
+    pub(crate) fn run_hooks(&mut self, fresh_start: bool) {
+        if self.caps.session_mode != SessionMode::Desktop {
             return;
         }
-        self.spawn_list(&cfg.raw.session.exec_always, cfg, children);
+        self.reap_children();
+        let session = &self.state.config.raw.session;
+        let first_start = fresh_start
+            && File::create_new(self.ipc.socket_path.with_file_name("exec.ran")).is_ok();
+        for argv in session
+            .exec
+            .iter()
+            .filter(|_| first_start)
+            .chain(&session.exec_always)
+        {
+            self.children.extend(
+                self.launch(argv)
+                    .inspect_err(|e| tracing::warn!("session hook failed: {e}")),
+            );
+        }
     }
 
-    fn spawn_list(&self, list: &[Vec<String>], cfg: &ValidatedConfig, children: &mut Vec<Child>) {
-        for argv in list {
-            if let Err(e) = spawn_detached_cmd(argv, &self.socket_path, self.mode, cfg, children) {
-                tracing::warn!("session hook failed: {e}");
-            }
-        }
+    fn launch(&self, argv: &[String]) -> Result<Child, String> {
+        let program = argv
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or("spawn argv must not be empty")?;
+        self.start_child(Command::new(program).args(&argv[1..]), false)
+            .map_err(|e| format!("failed to spawn '{program}': {e}"))
+    }
+
+    pub(crate) fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
+        self.reap_children();
+        self.children.push(self.launch(argv)?);
+        Ok(())
     }
 }

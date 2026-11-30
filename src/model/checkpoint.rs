@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -7,54 +8,49 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Axis, Rect, TreeNodeSpec};
-use crate::model::tree::{SplitTree, WindowId};
-use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable};
+use crate::model::tree::WindowId;
 use crate::model::{DesktopState, OutputId, Placement, TilingAnchor, WorkspaceState};
 
 pub const CHECKPOINT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DesktopCheckpoint {
+pub struct DesktopCheckpoint<'a> {
     pub version: u32,
     pub revision: u64,
-    pub outputs: Vec<OutputCheckpoint>,
-    pub workspaces: Vec<WorkspaceCheckpoint>,
-    pub windows: Vec<WindowCheckpoint>,
-    pub stash: Vec<WindowId>,
+    pub outputs: Vec<OutputCheckpoint<'a>>,
+    pub workspaces: Vec<WorkspaceCheckpoint<'a>>,
+    pub windows: Vec<WindowCheckpoint<'a>>,
+    pub stash: Cow<'a, [WindowId]>,
     pub focused_output: Option<String>,
     pub focused_window: Option<WindowId>,
     pub next_split_axis: Option<Axis>,
     pub passthrough: bool,
-    pub workspace_mru: Vec<u32>,
+    pub workspace_mru: Cow<'a, [u32]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OutputCheckpoint {
-    pub name: String,
+pub struct OutputCheckpoint<'a> {
+    pub name: Cow<'a, str>,
     pub visible_workspace: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkspaceCheckpoint {
-    pub number: u32,
-    pub assigned_output: Option<String>,
-    pub evacuated_from: Option<String>,
-    pub was_visible_when_parked: bool,
-    pub root: Option<TreeNodeSpec>,
-    pub floats: Vec<WindowId>,
-    pub focus_history: Vec<WindowId>,
+pub struct WindowCheckpoint<'a> {
+    pub id: Cow<'a, str>,
+    pub float_rect: Option<Rect>,
+    pub tiling_anchor: Option<Cow<'a, TilingAnchor>>,
+    pub desired_fullscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WindowCheckpoint {
-    pub id: WindowId,
-    pub float_rect: Option<Rect>,
-    pub tiling_anchor: Option<TilingAnchor>,
-    pub desired_fullscreen: bool,
+pub struct WorkspaceCheckpoint<'a> {
+    pub number: u32,
+    #[serde(flatten)]
+    pub layout: WorkspaceState<String, Option<TreeNodeSpec>, Cow<'a, [WindowId]>>,
 }
 
 pub fn checkpoint_path(socket_path: &Path) -> PathBuf {
@@ -83,7 +79,7 @@ pub fn write_checkpoint_atomic(path: &Path, cp: &DesktopCheckpoint) -> Result<()
     Ok(())
 }
 
-pub fn take_checkpoint(path: &Path) -> Option<Result<DesktopCheckpoint, String>> {
+pub fn take_checkpoint(path: &Path) -> Option<Result<DesktopCheckpoint<'static>, String>> {
     if !path.exists() {
         return None;
     }
@@ -96,54 +92,54 @@ pub fn take_checkpoint(path: &Path) -> Option<Result<DesktopCheckpoint, String>>
 }
 
 impl DesktopState {
-    pub fn to_checkpoint(&self) -> DesktopCheckpoint {
+    pub fn to_checkpoint(&self) -> DesktopCheckpoint<'_> {
         let output_name = |oid: Option<OutputId>| {
             oid.and_then(|id| self.outputs.get(&id))
                 .map(|o| o.name.clone())
         };
-        let outputs = self
-            .outputs
-            .values()
-            .map(|o| OutputCheckpoint {
-                name: o.name.clone(),
-                visible_workspace: o.visible_workspace,
-            })
-            .collect();
         let workspaces = self
             .workspaces
-            .values()
-            .map(|ws| WorkspaceCheckpoint {
-                number: ws.number,
-                assigned_output: output_name(ws.assigned_output),
-                evacuated_from: ws.evacuated_from.clone(),
-                was_visible_when_parked: ws.was_visible_when_parked,
-                root: ws.tree.to_spec(),
-                floats: ws.floats.clone(),
-                focus_history: ws.focus_history.clone(),
-            })
-            .collect();
-        let windows = self
-            .windows
-            .values()
-            .map(|w| WindowCheckpoint {
-                id: w.id.clone(),
-                float_rect: w.float_rect,
-                tiling_anchor: w.tiling_anchor.clone(),
-                desired_fullscreen: w.desired_fullscreen,
+            .iter()
+            .map(|(&number, ws)| WorkspaceCheckpoint {
+                number,
+                layout: WorkspaceState {
+                    assigned_output: output_name(ws.assigned_output),
+                    evacuated_from: ws.evacuated_from.clone(),
+                    was_visible_when_parked: ws.was_visible_when_parked,
+                    tree: self.layout.to_spec(ws.tree),
+                    floats: Cow::Borrowed(&ws.floats),
+                    focus_history: Cow::Borrowed(&ws.focus_history),
+                },
             })
             .collect();
         DesktopCheckpoint {
             version: CHECKPOINT_VERSION,
             revision: self.revision,
-            outputs,
+            outputs: self
+                .outputs
+                .values()
+                .map(|o| OutputCheckpoint {
+                    name: Cow::Borrowed(&o.name),
+                    visible_workspace: o.visible_workspace,
+                })
+                .collect(),
             workspaces,
-            windows,
-            stash: self.stash.clone(),
+            windows: self
+                .windows
+                .values()
+                .map(|w| WindowCheckpoint {
+                    id: Cow::Borrowed(&w.id),
+                    float_rect: w.float_rect,
+                    tiling_anchor: w.tiling_anchor.as_ref().map(Cow::Borrowed),
+                    desired_fullscreen: w.desired_fullscreen,
+                })
+                .collect(),
+            stash: Cow::Borrowed(&self.stash),
             focused_output: output_name(self.focused_output),
             focused_window: self.focused_window.clone(),
             next_split_axis: self.next_split_axis,
             passthrough: self.passthrough,
-            workspace_mru: self.workspace_mru.clone(),
+            workspace_mru: Cow::Borrowed(&self.workspace_mru),
         }
     }
 
@@ -153,266 +149,140 @@ impl DesktopState {
         }
 
         let mut live_windows = std::mem::take(&mut self.windows);
-        let live_ids: BTreeSet<WindowId> = live_windows.keys().cloned().collect();
-        let output_by_name: BTreeMap<String, OutputId> = self
-            .outputs
-            .values()
-            .map(|o| (o.name.clone(), o.id))
-            .collect();
-        let fallback_oid = self.first_output_by_name();
+        let mut outputs: Vec<_> = self.outputs.keys().copied().collect();
+        outputs.sort_by_key(|id| &self.outputs[id].name);
+        let fallback_oid = outputs.first().copied();
+        // For duplicate connector names, prefer the same highest ID as the saved name index.
+        let lookup = |name: &String| {
+            self.outputs
+                .values()
+                .rfind(|o| &o.name == name)
+                .map(|o| o.id)
+        };
+        let saved_focus = cp.focused_output.as_ref().and_then(lookup).or(fallback_oid);
 
+        for root in self.workspaces.values().filter_map(|ws| ws.tree) {
+            root.remove_subtree(&mut self.layout.0);
+        }
         self.workspaces.clear();
-        self.stash.clear();
-        self.workspace_mru.clear();
-        self.focused_output = None;
-        self.focused_window = None;
         self.next_split_axis = cp.next_split_axis;
         self.passthrough = cp.passthrough;
-        self.pending_warp = None;
         self.revision = cp.revision;
 
-        let mut claimed = BTreeSet::new();
+        // Removing a live record claims it exactly once, even if a stale checkpoint lists it twice.
+        let mut reclaim = |wid: &str, placement| {
+            let Some(mut rec) = live_windows.remove(wid) else {
+                return false;
+            };
+            rec.placement = placement;
+            rec.rules_applied = true;
+            self.windows.insert(rec.id.clone(), rec);
+            true
+        };
         let mut migrated_workspaces = BTreeSet::new();
-        for ws_cp in cp.workspaces {
-            if ws_cp.number == 0 || self.workspaces.contains_key(&ws_cp.number) {
+        for WorkspaceCheckpoint {
+            number: workspace,
+            layout: mut ws,
+        } in cp.workspaces
+        {
+            if workspace == 0 || self.workspaces.contains_key(&workspace) {
                 continue;
             }
-            let exact_oid = ws_cp
-                .assigned_output
-                .as_ref()
-                .and_then(|name| output_by_name.get(name).copied());
-            let assigned_output = exact_oid.or(fallback_oid);
-            if exact_oid.is_none() && assigned_output.is_some() {
-                migrated_workspaces.insert(ws_cp.number);
-            }
-            let evacuated_from = if exact_oid.is_some() {
-                ws_cp.evacuated_from
-            } else {
-                ws_cp.evacuated_from.or(ws_cp.assigned_output)
-            };
-
-            let mut ws = WorkspaceState::new(ws_cp.number, assigned_output);
-            ws.evacuated_from = evacuated_from;
-            ws.was_visible_when_parked = if self.outputs.is_empty() {
-                ws_cp.was_visible_when_parked
-            } else {
-                false
-            };
-
-            if let Some(root_spec) = &ws_cp.root
-                && let Some(pruned) = prune_spec(root_spec, &live_ids, &mut claimed)
-            {
-                let mut leaf_ids = BTreeMap::new();
-                collect_spec_leaves(&pruned, &mut |wid| {
-                    leaf_ids.insert(wid.to_owned(), self.alloc_node_id());
-                });
-                ws.tree = SplitTree::from_spec(
-                    &pruned,
-                    &leaf_ids,
-                    ws_cp.number,
-                    |w| live_ids.contains(w),
-                    &mut || self.alloc_node_id(),
-                )?;
-                for (wid, nid) in leaf_ids {
-                    live_windows.get_mut(&wid).unwrap().placement = Placement::Tiled {
-                        workspace: ws_cp.number,
-                        node: nid,
-                    };
+            let owner = ws.assigned_output.as_ref().and_then(lookup);
+            if owner.is_none() {
+                if fallback_oid.is_some() {
+                    migrated_workspaces.insert(workspace);
                 }
+                ws.evacuated_from = ws.evacuated_from.or(ws.assigned_output.take());
             }
-
-            let mut ws_members: BTreeSet<WindowId> =
-                ws.tree.leaves().into_iter().map(|(_, w)| w).collect();
-            for wid in ws_cp.floats {
-                if live_ids.contains(&wid) && claimed.insert(wid.clone()) {
-                    live_windows.get_mut(&wid).unwrap().placement = Placement::Floating {
-                        workspace: ws_cp.number,
-                    };
-                    ws.floats.push(wid.clone());
-                    ws_members.insert(wid);
-                }
-            }
-            for wid in ws_cp.focus_history {
-                if ws_members.contains(&wid) && !ws.focus_history.contains(&wid) {
-                    ws.focus_history.push(wid);
-                }
-            }
-            self.workspaces.insert(ws_cp.number, ws);
+            ws.was_visible_when_parked &= self.outputs.is_empty();
+            let root = ws.tree.take().and_then(|spec| {
+                self.layout.build(spec, &mut |layout, wid| {
+                    let id = layout.leaf(wid.clone());
+                    if reclaim(&wid, Placement::Tiled(workspace, id)) {
+                        return Some(id);
+                    }
+                    id.remove(&mut layout.0);
+                    None
+                })
+            });
+            let mut floats = ws.floats.into_owned();
+            floats.retain(|w| reclaim(w, Placement::Floating(workspace)));
+            let mut members: BTreeSet<&str> = self
+                .layout
+                .leaves(root)
+                .map(|(_, w)| w)
+                .chain(floats.iter().map(String::as_str))
+                .collect();
+            let mut focus_history = ws.focus_history.into_owned();
+            focus_history.retain(|w| members.remove(w.as_str()));
+            self.workspaces.insert(
+                workspace,
+                WorkspaceState {
+                    tree: root,
+                    assigned_output: owner.or(fallback_oid),
+                    evacuated_from: ws.evacuated_from,
+                    was_visible_when_parked: ws.was_visible_when_parked,
+                    floats,
+                    focus_history,
+                },
+            );
         }
 
-        for wid in cp.stash {
-            if live_ids.contains(&wid) && claimed.insert(wid.clone()) {
-                live_windows.get_mut(&wid).unwrap().placement = Placement::Stashed;
-                self.stash.push(wid);
-            }
-        }
-
-        let win_meta: BTreeMap<WindowId, WindowCheckpoint> =
-            cp.windows.into_iter().map(|w| (w.id.clone(), w)).collect();
+        self.stash = cp.stash.into_owned();
+        self.stash.retain(|w| reclaim(w, Placement::Stashed));
 
         // Assign a distinct visible_workspace to every live output in deterministic name order.
-        let cp_vis: BTreeMap<String, u32> = cp
+        let cp_vis: BTreeMap<_, _> = cp
             .outputs
             .into_iter()
             .map(|o| (o.name, o.visible_workspace))
             .collect();
-        let mut out_order: Vec<(String, OutputId)> = self
-            .outputs
-            .values()
-            .map(|o| (o.name.clone(), o.id))
-            .collect();
-        out_order.sort();
-
         let mut used_visible = BTreeSet::new();
-        for (name, oid) in out_order {
-            let preferred = cp_vis.get(&name).copied().filter(|&n| n >= 1);
-            let chosen = preferred
-                .filter(|n| !used_visible.contains(n))
-                .or_else(|| {
-                    self.workspaces
-                        .iter()
-                        .find(|(n, ws)| {
-                            ws.assigned_output == Some(oid) && !used_visible.contains(*n)
-                        })
-                        .map(|(&n, _)| n)
-                })
-                .unwrap_or_else(|| self.lowest_unused_workspace_number());
-            used_visible.insert(chosen);
-            self.outputs.get_mut(&oid).unwrap().visible_workspace = chosen;
-            if let Some(ws) = self.workspaces.get_mut(&chosen) {
-                ws.assigned_output = Some(oid);
-                ws.evacuated_from = None;
-            } else {
-                self.workspaces
-                    .insert(chosen, WorkspaceState::new(chosen, Some(oid)));
-            }
+        for oid in outputs {
+            let preferred = cp_vis
+                .get(self.outputs[&oid].name.as_str())
+                .copied()
+                .filter(|n| *n > 0 && !used_visible.contains(n));
+            let shown = self.show_workspace(oid, preferred);
+            used_visible.insert(shown);
+            self.workspaces.get_mut(&shown).unwrap().evacuated_from = None;
         }
 
-        for wid in &claimed {
-            let mut rec = live_windows.remove(wid).unwrap();
-            rec.rules_applied = true;
-            if let Some(wc) = win_meta.get(wid) {
+        for wc in cp.windows {
+            if let Some(rec) = self.windows.get_mut(wc.id.as_ref()) {
                 rec.float_rect = wc.float_rect;
-                rec.tiling_anchor = wc.tiling_anchor.clone();
+                rec.tiling_anchor = wc.tiling_anchor.map(Cow::into_owned);
                 rec.desired_fullscreen = wc.desired_fullscreen && !rec.is_stashed();
             }
-            if let Placement::Floating { workspace } = rec.placement {
-                let usable = self.workspace_usable_rect(workspace);
-                let migrated = migrated_workspaces.contains(&workspace);
-                rec.float_rect = Some(
-                    rec.float_rect
-                        .map(|r| {
-                            if migrated {
-                                clamp_rect_to_usable(r, usable)
-                            } else {
-                                r
-                            }
-                        })
-                        .unwrap_or_else(|| centered_float_rect(usable)),
-                );
+        }
+        for (&number, ws) in &self.workspaces {
+            let usable = self.workspace_usable_rect(number);
+            for wid in &ws.floats {
+                let rec = self.windows.get_mut(wid).unwrap();
+                rec.float_rect =
+                    Some(rec.float_rect_on(usable, migrated_workspaces.contains(&number)));
             }
-            self.windows.insert(wid.clone(), rec);
         }
 
-        self.workspace_mru = cp
-            .workspace_mru
-            .into_iter()
-            .filter(|n| self.workspaces.contains_key(n))
-            .collect();
-        self.focused_output = cp
-            .focused_output
-            .and_then(|name| output_by_name.get(&name).copied())
-            .or(fallback_oid);
+        self.workspace_mru = cp.workspace_mru.into_owned();
         self.focused_window = cp
             .focused_window
             .filter(|w| self.is_window_eligible_for_focus(w));
-        if let Some(fw) = &self.focused_window
-            && let Some(ws_num) = self.windows[fw].workspace()
-            && let Some(oid) = self.workspaces[&ws_num].assigned_output
-        {
-            self.focused_output = Some(oid);
-        }
+        self.focused_output = self
+            .focused_window
+            .as_ref()
+            .and_then(|w| self.windows[w].workspace())
+            .and_then(|ws| self.workspaces[&ws].assigned_output)
+            .or(saved_focus);
 
         // Adopt any brand-new windows that appeared during the handoff.
-        for (_, rec) in live_windows {
-            let (id, app_id, title, parent) = (rec.id, rec.app_id, rec.title, rec.parent);
-            self.add_window(id.clone(), app_id, title, parent);
-            if let Some(added) = self.windows.get_mut(&id) {
-                added.min_size = rec.min_size;
-                added.max_size = rec.max_size;
-                added.observed_dimensions = rec.observed_dimensions;
-            }
+        for record in live_windows.into_values() {
+            self.adopt_window(record);
         }
 
-        self.repair_focus_after_change();
-        self.prune_empty_workspaces();
+        self.settle_workspaces();
         self.pending_warp = None;
         Ok(())
-    }
-}
-
-fn valid_weight(w: Option<f64>) -> Option<f64> {
-    w.filter(|v| v.is_finite() && *v > 0.0)
-}
-
-fn prune_spec(
-    spec: &TreeNodeSpec,
-    live: &BTreeSet<WindowId>,
-    claimed: &mut BTreeSet<WindowId>,
-) -> Option<TreeNodeSpec> {
-    match spec {
-        TreeNodeSpec::Leaf { window, weight } => {
-            if live.contains(window) && claimed.insert(window.clone()) {
-                Some(TreeNodeSpec::Leaf {
-                    window: window.clone(),
-                    weight: valid_weight(*weight),
-                })
-            } else {
-                None
-            }
-        }
-        TreeNodeSpec::Split {
-            axis,
-            children,
-            weight,
-        } => {
-            let mut kept: Vec<TreeNodeSpec> = children
-                .iter()
-                .filter_map(|ch| prune_spec(ch, live, claimed))
-                .collect();
-            let w = valid_weight(*weight);
-            match kept.len() {
-                0 => None,
-                1 => {
-                    let only = kept.pop().unwrap();
-                    Some(match only {
-                        TreeNodeSpec::Leaf { window, .. } => {
-                            TreeNodeSpec::Leaf { window, weight: w }
-                        }
-                        TreeNodeSpec::Split { axis, children, .. } => TreeNodeSpec::Split {
-                            axis,
-                            children,
-                            weight: w,
-                        },
-                    })
-                }
-                _ => Some(TreeNodeSpec::Split {
-                    axis: *axis,
-                    children: kept,
-                    weight: w,
-                }),
-            }
-        }
-    }
-}
-
-fn collect_spec_leaves<'a>(spec: &'a TreeNodeSpec, f: &mut impl FnMut(&'a str)) {
-    match spec {
-        TreeNodeSpec::Leaf { window, .. } => f(window),
-        TreeNodeSpec::Split { children, .. } => {
-            for ch in children {
-                collect_spec_leaves(ch, f);
-            }
-        }
     }
 }
