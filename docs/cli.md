@@ -1,54 +1,16 @@
-# CLI & IPC Reference
+# CLI and IPC
 
-Stile exposes a single `stile` binary combining the WM daemon, control CLI, and offline config validator. Control commands output single-line UTF-8 JSON and return exit code `0` when `ok: true` (`1` otherwise).
+Use `stile run [--config PATH]` to start the manager and `stile check [--config PATH]` to validate a configuration.
 
-## Socket Discovery & Global Flags
+The client accepts `get`, `subscribe`, `request`, `reload` and `exit`. `stile get outputs` reports logical output names, workspace assignment, focus, full rectangles and usable rectangles. A request accepts the same tagged JSON command as a binding. Use `--json -` to read it from standard input. Global `--socket PATH` selects a session and `--warp true|false` overrides command pointer warping.
 
-Global flags accepted before subcommands:
+```sh
+stile request --json '{"op":"workspace","target":4}'
+stile request --json '{"op":"output_focus","direction":"right"}'
+stile subscribe modifiers workspace
+```
 
-- `--socket <path>`: Explicit Unix socket path.
-- `--warp` / `--no-warp`: Force or suppress pointer warp for eligible commands (mutually exclusive).
-
-Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYLAND_DISPLAY/stile.sock`. Directory permissions are enforced as `0700` and socket permissions as `0600`.
-
-## Daemon & Integration Subcommands
-
-- `stile run [--config <path>] [--session desktop|nested]` (default `desktop`)
-- `stile config check [--config <path>]` (exits `0` with JSON summary or `1` with `invalid_config`)
-
-## Control Subcommands
-
-- **Queries (`stile get <what>`)**: `state`, `windows`, `workspaces`, `outputs`, `tree`, `focused`, `floats`, `config`, `capabilities`.
-- **Window & Tree**:
-  - `stile focus left|right|up|down|layer <tiled|floating|other>` or `stile focus --window <id>`
-  - `stile move left|right|up|down`
-  - `stile split horizontal|vertical|toggle`, `stile split next <horizontal|vertical>`
-  - `stile floating [toggle|on|off] [--window <id>]`
-  - `stile fullscreen [toggle|on|off] [--window <id>]`
-  - `stile close [--window <id>]`
-  - `stile window geometry --window <id> --json <json|->`
-  - `stile tree set [--workspace <num>] --json <json|->` (atomic replacement matching `stile get tree` schema using leaf `window` IDs and optional positive finite `weight`s; requires exact set of tiled windows on the target workspace)
-- **Workspaces & Floats**:
-  - `stile workspace <num|next-on-output|prev-on-output>`
-  - `stile workspace move-to-output [OUTPUT] [--direction left|right|up|down]`
-  - `stile move-to-workspace <num|next-on-output|prev-on-output> [--follow]`
-  - `stile floats [toggle|stash|restore]`
-- **Outputs**:
-  - `stile output focus left|right|up|down`
-  - `stile output power on|off [OUTPUT|*]`
-  - `stile output configure --json <json|->` (single `OutputConfigPatch`)
-  - `stile outputs configure --json <json|->` (batch array of `OutputConfigPatch`)
-  - `stile outputs swap-workspaces [OUT1 OUT2]` (accepts 0 or 2 output names)
-- **Cursor, Mode, Raw IPC & Lifecycle**:
-  - `stile cursor warp focused`
-  - `stile bindings passthrough [toggle|on|off]`
-  - `stile request --json <json|->` (arbitrary tagged `Command` JSON, e.g. `{"op":"spawn","argv":[...]}`)
-  - `stile subscribe [TOPIC...]` (topics: `focus`, `workspace`, `output`, `window`, `modifiers`, `lock`, `passthrough`, `config`; streams initial `snapshot` then ordered events)
-  - `stile reload`
-  - `stile restart [--binary <path>]` (checkpoints workspaces, split trees, floats, stash, fullscreen, and focus, then re-execs in place without re-running `session.exec` or `session.exec_always`)
-  - `stile exit`
-
-Output configuration keeps earlier session overrides for fields omitted from a later patch. A successful apply records the merged settings, and reload clears them. Every configuration must leave at least one output enabled.
+The [command enum](../src/command.rs) defines all command variants and their fields.
 
 ## JSON Envelopes
 

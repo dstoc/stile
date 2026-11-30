@@ -75,7 +75,7 @@ impl HeadlessSession {
         fs::write(&cfg_path, "version = 1\n").unwrap();
 
         let stile = Command::new(stile_bin)
-            .args(["run", "--session", "nested", "--config"])
+            .args(["run", "--config"])
             .arg(&cfg_path)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
@@ -161,75 +161,7 @@ fn m2_headless_stile_run_outputs_and_exit() {
     let arr = outputs["result"].as_array().unwrap();
     assert_eq!(arr.len(), 2);
 
-    // Batch configure HEADLESS-1 and HEADLESS-2 with negative coordinate normalization and transform.
-    let cfg_batch = serde_json::json!([
-        {"name": "HEADLESS-1", "transform": "180", "position": [-1280, 0], "scale": 1.0},
-        {"name": "HEADLESS-2", "transform": "normal", "position": [0, 0], "scale": 1.0}
-    ])
-    .to_string();
-    let cfg_res = sess.cli(&["outputs", "configure", "--json", &cfg_batch]);
-    assert!(
-        cfg_res["ok"].as_bool().unwrap(),
-        "configure failed: {cfg_res}"
-    );
-
-    let outputs_after = sess.cli(&["get", "outputs"]);
-    let h1 = outputs_after["result"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["name"] == "HEADLESS-1")
-        .unwrap();
-    assert_eq!(h1["position"], serde_json::json!([0, 0]));
-    assert_eq!(h1["transform"], "180");
-
-    // A later patch must use the original, unnormalized position of the other output.
-    sess.cli(&[
-        "output",
-        "configure",
-        "--json",
-        r#"{"name":"HEADLESS-1","scale":1.0}"#,
-    ]);
-    sess.cli(&[
-        "output",
-        "configure",
-        "--json",
-        r#"{"name":"HEADLESS-2","position":[-640,0]}"#,
-    ]);
-    let layout = sess.cli(&["get", "outputs"]);
-    let heads = layout["result"].as_array().unwrap();
-    for (name, x) in [("HEADLESS-1", 0), ("HEADLESS-2", 640)] {
-        let head = heads.iter().find(|h| h["name"] == name).unwrap();
-        assert_eq!(head["position"], serde_json::json!([x, 0]));
-    }
-
-    for (batch, expected) in [
-        (
-            r#"[{"name":"HEADLESS-1","enabled":false},{"name":"HEADLESS-2","enabled":false}]"#,
-            "last enabled output",
-        ),
-        (r#"[{"name":"unplugged","enabled":true}]"#, "unknown output"),
-        (
-            r#"[{"name":"HEADLESS-1","position":[-2147483648,0]},{"name":"HEADLESS-2","position":[0,0]}]"#,
-            "exceeds i32 bounds",
-        ),
-    ] {
-        let (out, err) = sess.cli_raw(&["outputs", "configure", "--json", batch]);
-        assert!(!out.status.success());
-        assert!(
-            err["error"]["message"].as_str().unwrap().contains(expected),
-            "{err}"
-        );
-    }
-    assert_eq!(sess.cli(&["get", "outputs"])["result"], layout["result"]);
-
-    // Soft power off and back on.
-    let p_off = sess.cli(&["output", "power", "off", "HEADLESS-1"]);
-    assert!(p_off["ok"].as_bool().unwrap());
-    let p_on = sess.cli(&["output", "power", "on", "HEADLESS-1"]);
-    assert!(p_on["ok"].as_bool().unwrap());
-
-    let ws_switch = sess.cli(&["workspace", "4"]);
+    let ws_switch = sess.cli(&["request", "--json", r#"{"op":"workspace","target":4}"#]);
     assert!(ws_switch["ok"].as_bool().unwrap());
 
     let state = sess.cli(&["get", "state"]);
@@ -256,12 +188,13 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
     let caps = sess.cli(&["get", "capabilities"])["result"].clone();
     assert!(caps["river_layer_shell_v1"].as_u64().unwrap() >= 1);
     assert!(caps["river_xkb_bindings_v1"].as_u64().unwrap() >= 3);
-    assert!(caps["river_input_manager_v1"].as_u64().unwrap() >= 1);
-    assert!(caps["river_xkb_config_v1"].as_u64().unwrap() >= 1);
-    assert!(caps["river_libinput_config_v1"].as_u64().unwrap() >= 1);
 
     // Switch workspace so we can verify reload preserves state.
-    assert!(sess.cli(&["workspace", "4"])["ok"].as_bool().unwrap());
+    assert!(
+        sess.cli(&["request", "--json", r#"{"op":"workspace","target":4}"#])["ok"]
+            .as_bool()
+            .unwrap()
+    );
 
     // Subscribe to passthrough + config events.
     let mut sub_stream = UnixStream::connect(&sess.sock_path).expect("connect subscribe");
@@ -302,7 +235,11 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
 
     // Verify bindings_passthrough toggle and event emission.
     assert!(
-        sess.cli(&["bindings", "passthrough", "toggle"])["ok"]
+        sess.cli(&[
+            "request",
+            "--json",
+            r#"{"op":"bindings_passthrough","mode":"toggle"}"#
+        ])["ok"]
             .as_bool()
             .unwrap()
     );
@@ -313,7 +250,11 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
     assert_eq!(pass_ev["event"], "passthrough");
     assert_eq!(pass_ev["data"]["passthrough"], true);
     assert!(
-        sess.cli(&["bindings", "passthrough", "off"])["ok"]
+        sess.cli(&[
+            "request",
+            "--json",
+            r#"{"op":"bindings_passthrough","mode":"off"}"#
+        ])["ok"]
             .as_bool()
             .unwrap()
     );
@@ -334,7 +275,7 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
     // Verify valid reload preserves workspace, updates generation, and emits config event.
     fs::write(
         &sess.cfg_path,
-        "version = 1\n[cursor]\nsize = 32\n[bindings.press]\n\"Mod+h\" = { command = { op = \"focus\", direction = \"left\" } }\n",
+        "version = 1\n[cursor]\nwarp_on_new_window = true\n[bindings.press]\n\"Mod+h\" = { command = { op = \"focus\", direction = \"left\" } }\n",
     )
     .unwrap();
     let ok_reload = sess.cli(&["reload"]);
@@ -363,7 +304,7 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
 }
 
 #[test]
-fn seat_recreation_reconciles_bindings_and_cursor() {
+fn seat_recreation_reconciles_bindings() {
     use stile::protocol::river_input_management_v1::{
         river_input_device_v1::RiverInputDeviceV1,
         river_input_manager_v1::{self, RiverInputManagerV1},
@@ -419,8 +360,7 @@ fn seat_recreation_reconciles_bindings_and_cursor() {
         &session.cfg_path,
         r#"version = 1
 [cursor]
-theme = "default"
-size = 28
+warp_on_new_window = true
 [bindings.press]
 "F6" = { command = { op = "workspace", target = 2 } }
 "#,
@@ -437,7 +377,12 @@ size = 28
         manager.destroy_seat("temporary".to_owned());
         queue.roundtrip(&mut Probe).unwrap();
         assert_eq!(seat_count(), initial);
-        session.cli(&["workspace", workspace]);
+        session.cli(&[
+            "request",
+            "--json",
+            &serde_json::json!({"op":"workspace","target":workspace.parse::<u32>().unwrap()})
+                .to_string(),
+        ]);
         assert_eq!(
             session.cli(&["get", "state"])["result"]["focused_workspace"],
             workspace.parse::<u32>().unwrap()

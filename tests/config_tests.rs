@@ -13,7 +13,7 @@ mod = "Super"
 
 [keyboard]
 warp = true
-xkb_options = "ctrl:nocaps"
+
 
 [mouse]
 focus_follows_mouse = true
@@ -21,24 +21,6 @@ move = "Mod+LeftButton"
 resize = "Mod+RightButton"
 
 [cursor]
-theme = "Adwaita"
-size = 24
-
-[touchpad]
-tap = true
-natural_scroll = true
-tap_button_map = "lrm"
-click_method = "clickfinger"
-clickfinger_button_map = "lrm"
-
-[session]
-exec = [
-    ["systemctl", "--user", "start", "richclipd.service"],
-]
-exec_always = [
-    ["sh", "-c", "exec \"$HOME/.config/stile/display.sh\""],
-]
-
 [bindings.press]
 "Mod+h" = { command = { op = "focus", direction = "left" }, repeat = true }
 "Mod+Shift+h" = { command = { op = "move", direction = "left" }, repeat = true }
@@ -71,7 +53,6 @@ floating = true
     assert!(!cfg.raw.cursor.warp_on_new_window);
     assert_eq!(cfg.move_binding.button, BTN_LEFT);
     assert_eq!(cfg.resize_binding.button, BTN_RIGHT);
-    assert!(cfg.compiled_keymap.is_some());
 
     let space_chord = parse_key_chord("Mod+Shift+Space", cfg.mod_mask).unwrap();
     assert_eq!(space_chord.modifiers, MOD_MOD4 | MOD_SHIFT);
@@ -220,18 +201,4 @@ fn tree_set_deserializes_weights_and_rejects_unknown_or_mixed_fields() {
 
     let mixed_leaf_and_split = r#"{"version":1,"id":10,"command":{"op":"tree_set","root":{"window":"w1","axis":"horizontal","children":[]}}}"#;
     assert!(serde_json::from_str::<RequestEnvelope>(mixed_leaf_and_split).is_err());
-
-    let r1: RequestEnvelope =
-        serde_json::from_str(r#"{"version":1,"id":11,"command":{"op":"restart"}}"#).unwrap();
-    assert_eq!(r1.command, Command::Restart { binary: None });
-    let r2: RequestEnvelope = serde_json::from_str(
-        r#"{"version":1,"id":12,"command":{"op":"restart","binary":"/usr/bin/stile"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        r2.command,
-        Command::Restart {
-            binary: Some("/usr/bin/stile".into()),
-        }
-    );
 }

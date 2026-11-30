@@ -373,15 +373,6 @@ pub fn parse_request_line(line: &str) -> Result<RequestEnvelope, (u64, &'static 
     req.command
         .validates_non_empty_argv()
         .map_err(|e| (req.id, "invalid_request", e))?;
-    if let Command::OutputsConfigure { outputs } = &req.command
-        && outputs.is_empty()
-    {
-        return Err((
-            req.id,
-            "invalid_request",
-            "outputs array must not be empty".into(),
-        ));
-    }
     Ok(req)
 }
 

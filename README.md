@@ -1,41 +1,25 @@
-# Stile
+# Stile desktop policy experiment
 
-A Rust Wayland window manager client of River (`0.5.2`), separating pure layout/focus/workspace policy from River compositor protocol execution and desktop session integration.
-
-## Requirements
-
-- Rust `1.98.1` (pinned via [rust-toolchain.toml](file:///home/user/stile/rust-toolchain.toml))
-- River `0.5.2` (`river_window_manager_v1` v6, `river_xkb_bindings_v1` v3, `river_layer_shell_v1` v1, `river_input_management_v1`, `river_xkb_config_v1`, `river_libinput_config_v1`)
-- Desktop tools per [examples/](file:///home/user/stile/examples): `kitty`, `fuzzel`, `swayidle`, `swaylock`, `swaync`, `richclip`, `grimshot`, `xdg-desktop-portal-wlr`
-
-## Build & Verify
+Stile manages window layout, focus, floating windows, pointer grabs, multiple outputs, numbered workspaces and JSON IPC on River 0.5.2. This branch measures the size of a window manager with separate display, device and session configuration.
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run -- config check --config examples/config.toml
+cargo build --locked
+stile check --config examples/config.toml
+river -c "stile run"
 ```
 
-In this repository's local headless test setup (see [agent-environment.md](file:///home/user/stile/agent-environment.md)), integration tests spawn `/opt/tools/river-out/bin/river` (`WLR_BACKENDS=headless WLR_RENDERER=pixman`) across isolated temporary runtime directories. Hardware-specific workflows (physical laptop touchpad button maps, custom XKB symbol `custom:hyper` hardware key presses, and portal screen-share dialogs) require live hardware qualification.
+The 19 production Rust files contain 6,170 nonblank, non-comment lines. There are no Stile-specific production helpers. The comparison base is PR #1 at `ec85535` with 9,160 production lines.
 
-## Running
+## Migration from PR #1
 
-Desktop session (see [examples/stile.desktop](file:///home/user/stile/examples/stile.desktop)):
+| Existing workflow | Desktop branch |
+| --- | --- |
+| Host-specific `[[outputs]]`, display shell helper and display subcommands | Set modes, transforms and positions using a Wayland display client such as wlr-randr or kanshi. Stile observes the active logical layout. Mode enumeration, hardware power state, normalized positions, session overrides and the last-output guard are outside Stile. |
+| Display blanking from swayidle | Send power requests through a separate Wayland output-power client such as wlopm. |
+| Touchpad and XKB configuration | Channel is a separate River input client with hotplug and config reload. It documents XKB options, keyboard repeat, natural scroll, tap and click method. Its documented settings do not establish equivalents for Stile's two configurable button maps. Migration of physical devices requires testing on hardware. [Channel](https://codeberg.org/Sivecano/channel) |
+| Cursor theme and size | Set client environment at session launch. The Stile per-seat compositor cursor override is removed. |
+| Startup hooks, service environment, reload hooks | Use the River launch script or a user service for startup, D-Bus/systemd environment import and service supervision. Arrange explicit reload actions for services that need them. `stile reload` only updates WM policy. |
+| Stateful WM binary restart | `stile reload` preserves workspaces. Process replacement loses Stile's private split layout, stash and focus history. |
+| Shell commands for individual operations | Use `stile request --json` for mutations. `get`, `subscribe`, `reload`, and `exit` remain shortcuts. The supported JSON command names are shared with TOML key bindings. |
 
-```sh
-river -c "stile run --session desktop"
-```
-
-Nested development session (skips desktop env import and `exec`/`exec_always`):
-
-```sh
-stile run --session nested --config examples/config.toml
-```
-
-## Documentation & Size Budget
-
-- [Architecture](file:///home/user/stile/docs/architecture.md)
-- [Configuration Reference](file:///home/user/stile/docs/configuration.md)
-- [CLI & IPC Reference](file:///home/user/stile/docs/cli.md)
-- Measured production size: **9,146** Rust code lines across 24 files (**9,835** physical lines; largest handwritten file: 896 physical lines) plus **14** code lines in [examples/display.sh](file:///home/user/stile/examples/display.sh) = **9,160 total production code lines** (cap: 10,000; per-file cap: 1,000).
+See the [CLI and IPC reference](docs/cli.md), [configuration reference](docs/configuration.md), [architecture](docs/architecture.md) and [example bindings](examples/config.toml).

@@ -16,7 +16,6 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use crate::cli::SessionMode;
 use crate::command::{Command, Point, Rect, ResponseEnvelope, SubscribeTopic, ToggleMode};
 use crate::config::{
     KeyChord, PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate,
@@ -24,16 +23,12 @@ use crate::config::{
 };
 use crate::interaction::{ActiveGrab, GestureKind};
 use crate::ipc::{IpcServer, default_server_socket_path};
-use crate::model::checkpoint::{
-    DesktopCheckpoint, checkpoint_path, take_checkpoint, write_checkpoint_atomic,
-};
 use crate::model::query::{RuntimeCapabilities, query_state_json};
 use crate::model::{DesktopState, OutputId};
-use crate::protocol::river_input_management_v1::river_input_manager_v1::RiverInputManagerV1;
 use crate::protocol::river_layer_shell_v1::{
+    river_layer_shell_output_v1::RiverLayerShellOutputV1,
     river_layer_shell_seat_v1::RiverLayerShellSeatV1, river_layer_shell_v1::RiverLayerShellV1,
 };
-use crate::protocol::river_libinput_config_v1::river_libinput_config_v1::RiverLibinputConfigV1;
 use crate::protocol::river_window_management_v1::{
     river_node_v1::RiverNodeV1, river_output_v1::RiverOutputV1,
     river_pointer_binding_v1::RiverPointerBindingV1, river_seat_v1::RiverSeatV1,
@@ -42,15 +37,9 @@ use crate::protocol::river_window_management_v1::{
 use crate::protocol::river_xkb_bindings_v1::{
     river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1, river_xkb_bindings_v1::RiverXkbBindingsV1,
 };
-use crate::protocol::river_xkb_config_v1::river_xkb_config_v1::RiverXkbConfigV1;
 use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use crate::protocol::viewporter::wp_viewporter::WpViewporter;
-use crate::protocol::wlr_output_management::zwlr_output_manager_v1::ZwlrOutputManagerV1;
-use crate::protocol::wlr_output_power_management::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
-use crate::session::SessionController;
-use bindings::{BindingSlot, BindingsController, LayerFocus, LayerShellController};
-use input_ctl::InputController;
-use output_ctl::OutputController;
+use bindings::{BindingSlot, BindingsController, LayerFocus};
 use preview::DropPreview;
 
 macro_rules! river_dispatch {
@@ -71,15 +60,14 @@ macro_rules! river_dispatch {
 
 pub mod bindings;
 pub mod dispatch;
-pub mod input_ctl;
 pub mod manage;
-pub mod output_ctl;
 pub mod preview;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PointerBindingKind {
-    Move,
-    Resize,
+#[derive(Debug, Default)]
+pub struct WindowMetadata {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub parent: Option<ObjectId>,
 }
 
 #[derive(Debug)]
@@ -88,12 +76,9 @@ pub struct WindowProxyEntry {
     pub node: Option<RiverNodeV1>,
     pub identifier: Option<String>,
     pub model_id: Option<String>,
-    pub registered: bool,
     pub closed: bool,
-    pub initialized: bool,
-    pub pending_app_id: Option<Option<String>>,
-    pub pending_title: Option<Option<String>>,
-    pub pending_parent: Option<Option<ObjectId>>,
+    pub pending: WindowMetadata,
+
     pub min_size: (i32, i32),
     pub max_size: (i32, i32),
     pub observed_dimensions: Option<(i32, i32)>,
@@ -112,12 +97,9 @@ impl WindowProxyEntry {
             node: None,
             identifier: None,
             model_id: None,
-            registered: false,
             closed: false,
-            initialized: false,
-            pending_app_id: None,
-            pending_title: None,
-            pending_parent: None,
+            pending: WindowMetadata::default(),
+
             min_size: (0, 0),
             max_size: (0, 0),
             observed_dimensions: None,
@@ -134,6 +116,8 @@ impl WindowProxyEntry {
 #[derive(Debug)]
 pub struct OutputProxyEntry {
     pub proxy: RiverOutputV1,
+    pub layer: Option<RiverLayerShellOutputV1>,
+    pub usable: Option<Rect>,
     pub wl_output_name: Option<u32>,
     pub name: Option<String>,
     pub model_id: Option<OutputId>,
@@ -143,9 +127,11 @@ pub struct OutputProxyEntry {
 }
 
 impl OutputProxyEntry {
-    pub fn new(proxy: RiverOutputV1) -> Self {
+    pub fn new(proxy: RiverOutputV1, layer: Option<RiverLayerShellOutputV1>) -> Self {
         Self {
             proxy,
+            layer,
+            usable: None,
             wl_output_name: None,
             name: None,
             model_id: None,
@@ -156,6 +142,15 @@ impl OutputProxyEntry {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct PointerEvents {
+    pub left_window: bool,
+    pub pointer_changed: bool,
+    pub interacted_window: Option<ObjectId>,
+    pub op_delta: Option<(i32, i32)>,
+    pub op_released: bool,
+}
+
 #[derive(Debug)]
 pub struct SeatProxyEntry {
     pub proxy: RiverSeatV1,
@@ -163,19 +158,11 @@ pub struct SeatProxyEntry {
     pub layer_focus: LayerFocus,
     pub kb_seat: Option<RiverXkbBindingsSeatV1>,
     pub slots: HashMap<KeyChord, BindingSlot>,
-    pub applied_cursor: Option<(String, u32)>,
-    pub wl_seat_name: Option<u32>,
     pub removed: bool,
     pub pointer_pos: Option<Point>,
     pub entered_window: Option<ObjectId>,
-    pub left_window: bool,
-    pub pointer_changed: bool,
-    pub interacted_window: Option<ObjectId>,
-    pub op_delta: Option<(i32, i32)>,
-    pub op_released: bool,
-    pub move_binding: Option<RiverPointerBindingV1>,
-    pub resize_binding: Option<RiverPointerBindingV1>,
-    pub pointer_chords: Option<(PointerChord, PointerChord)>,
+    pub pointer_events: PointerEvents,
+    pub pointer_bindings: Vec<(PointerChord, RiverPointerBindingV1)>,
     pub pointer_enabled: bool,
 }
 
@@ -187,19 +174,11 @@ impl SeatProxyEntry {
             layer_focus: LayerFocus::None,
             kb_seat: None,
             slots: HashMap::new(),
-            applied_cursor: None,
-            wl_seat_name: None,
             removed: false,
             pointer_pos: None,
             entered_window: None,
-            left_window: false,
-            pointer_changed: false,
-            interacted_window: None,
-            op_delta: None,
-            op_released: false,
-            move_binding: None,
-            resize_binding: None,
-            pointer_chords: None,
+            pointer_events: PointerEvents::default(),
+            pointer_bindings: Vec::new(),
             pointer_enabled: false,
         }
     }
@@ -213,11 +192,7 @@ pub enum PendingManageAction {
         command: Command,
         warp: Option<bool>,
     },
-    WindowCmd {
-        window: String,
-        mode: ToggleMode,
-        fullscreen: bool,
-    },
+    Fullscreen(String, ToggleMode),
     StartGrab {
         seat_obj: ObjectId,
         window: String,
@@ -241,17 +216,14 @@ pub struct RiverApp {
     pub loop_handle: LoopHandle<'static, Self>,
     pub loop_signal: LoopSignal,
     pub config_path: Option<PathBuf>,
-    pub session_mode: SessionMode,
     pub socket_path: PathBuf,
-    pub session: SessionController,
     pub state: DesktopState,
     pub caps: RuntimeCapabilities,
     pub ipc: IpcServer,
     pub ipc_tokens: HashMap<u64, RegistrationToken>,
     pub wm: RiverWindowManagerV1,
-    pub output_ctl: OutputController,
-    pub input_ctl: InputController,
-    pub layer_shell: LayerShellController,
+    pub layer_shell: Option<RiverLayerShellV1>,
+    pub default_layer_output: Option<ObjectId>,
     pub bindings: BindingsController,
     pub children: Vec<std::process::Child>,
     pub config_gen: u64,
@@ -259,10 +231,10 @@ pub struct RiverApp {
     pub outputs: HashMap<ObjectId, OutputProxyEntry>,
     pub seats: HashMap<ObjectId, SeatProxyEntry>,
     pub windows: HashMap<ObjectId, WindowProxyEntry>,
-    pub preview: Option<DropPreview>,
+    pub preview: DropPreview,
     pub active_grab: Option<(ObjectId, ActiveGrab)>,
     pub pending_actions: Vec<PendingManageAction>,
-    pub pending_pointer_press: Option<PointerBindingKind>,
+    pub pending_pointer_press: Option<GestureKind>,
     pub pending_lock_change: Option<bool>,
     pub(crate) pending_responses: Vec<PendingResponse>,
     pub(crate) warp_ready_for_manage: bool,
@@ -270,12 +242,7 @@ pub struct RiverApp {
     pub(crate) next_temp_wid: u64,
     pub fatal_error: Option<String>,
     pub stopped: bool,
-    pub exec_path: Option<PathBuf>,
-    pub restart_binary: Option<PathBuf>,
-    pub(crate) pending_checkpoint: Option<DesktopCheckpoint>,
-    pub(crate) restored_from_restart: bool,
     pub(crate) initial_adopted: bool,
-    pub(crate) had_existing_windows_on_adopt: bool,
     prev_focused_win: Option<String>,
     prev_focused_ws: Option<u32>,
     prev_locked: bool,
@@ -285,16 +252,18 @@ pub struct RiverApp {
 }
 
 impl RiverApp {
-    pub fn run(config_path: Option<PathBuf>, session_mode: SessionMode) -> Result<(), String> {
-        let exec_path = resolve_launch_binary();
-        let cfg = match &config_path {
-            Some(p) => load_and_validate(p)?,
+    fn load_config(path: &Option<PathBuf>) -> Result<ValidatedConfig, String> {
+        match path {
+            Some(p) => load_and_validate(p),
             None => match resolve_config_path(None) {
-                Ok(p) if p.exists() => load_and_validate(&p)?,
-                _ => ValidatedConfig::default(),
+                Ok(p) if p.exists() => load_and_validate(&p),
+                _ => Ok(ValidatedConfig::default()),
             },
-        };
+        }
+    }
 
+    pub fn run(config_path: Option<PathBuf>) -> Result<(), String> {
+        let cfg = Self::load_config(&config_path)?;
         let wayland_display =
             std::env::var("WAYLAND_DISPLAY").map_err(|_| "WAYLAND_DISPLAY is not set")?;
         let conn = Connection::connect_to_env()
@@ -319,10 +288,6 @@ impl RiverApp {
         let mut caps = RuntimeCapabilities {
             river_wm_version: wm.version(),
             xwayland_enabled: std::env::var_os("DISPLAY").is_some(),
-            session_mode: match session_mode {
-                SessionMode::Desktop => "desktop".into(),
-                SessionMode::Nested => "nested".into(),
-            },
             ..Default::default()
         };
         globals.contents().with_list(|list| {
@@ -330,26 +295,10 @@ impl RiverApp {
                 match g.interface.as_str() {
                     "river_xkb_bindings_v1" => caps.xkb_bindings_version = g.version,
                     "river_layer_shell_v1" => caps.layer_shell_version = g.version,
-                    "river_input_manager_v1" => caps.input_manager_version = g.version,
-                    "river_xkb_config_v1" => caps.xkb_config_version = g.version,
-                    "river_libinput_config_v1" => caps.libinput_config_version = g.version,
-                    "zwlr_output_manager_v1" => caps.output_manager_version = g.version,
-                    "zwlr_output_power_manager_v1" => caps.output_power_version = g.version,
                     _ => {}
                 }
             }
         });
-
-        let mut output_ctl = OutputController {
-            manager: globals
-                .bind::<ZwlrOutputManagerV1, _, _>(&qh, 1..=4, ())
-                .ok(),
-            power_manager: globals
-                .bind::<ZwlrOutputPowerManagerV1, _, _>(&qh, 1..=1, ())
-                .ok(),
-            defaults_pending: !cfg.raw.outputs.is_empty(),
-            ..Default::default()
-        };
 
         let mut wl_outputs = HashMap::new();
         globals.contents().with_list(|list| {
@@ -361,26 +310,12 @@ impl RiverApp {
                         &qh,
                         g.name,
                     );
-                    output_ctl.bind_power_for_wl_output(g.name, &out, &qh);
                     wl_outputs.insert(g.name, (out, None));
                 }
             }
         });
 
-        let input_ctl = InputController {
-            input_manager: globals
-                .bind::<RiverInputManagerV1, _, _>(&qh, 1..=2, ())
-                .ok(),
-            xkb_config: globals.bind::<RiverXkbConfigV1, _, _>(&qh, 1..=3, ()).ok(),
-            libinput_config: globals
-                .bind::<RiverLibinputConfigV1, _, _>(&qh, 1..=2, ())
-                .ok(),
-            ..Default::default()
-        };
-        let layer_shell = LayerShellController {
-            global: globals.bind::<RiverLayerShellV1, _, _>(&qh, 1..=1, ()).ok(),
-            ..Default::default()
-        };
+        let layer_shell = globals.bind::<RiverLayerShellV1, _, _>(&qh, 1..=1, ()).ok();
         let bindings = BindingsController {
             global: globals
                 .bind::<RiverXkbBindingsV1, _, _>(&qh, 1..=3, ())
@@ -390,27 +325,14 @@ impl RiverApp {
 
         let socket_path = default_server_socket_path(&wayland_display)?;
         let ipc = IpcServer::bind(socket_path.clone())?;
-        let pending_checkpoint = match take_checkpoint(&checkpoint_path(&socket_path)) {
-            Some(Ok(cp)) => {
-                output_ctl.defaults_pending = false;
-                Some(cp)
-            }
-            Some(Err(e)) => {
-                tracing::warn!("ignoring corrupt restart checkpoint: {e}");
-                None
-            }
-            None => None,
-        };
         let instance_id = format!("stile-{}", std::process::id());
         let state = DesktopState::new(instance_id, cfg);
-        let preview = Some(DropPreview::new(&qh, &compositor, &spbm, &viewporter, &wm));
+        let preview = DropPreview::new(&qh, &compositor, &spbm, &viewporter, &wm);
 
         let mut event_loop: EventLoop<'static, Self> =
             EventLoop::try_new().map_err(|e| format!("event loop init error: {e}"))?;
         let loop_handle = event_loop.handle();
         let loop_signal = event_loop.get_signal();
-
-        let session = SessionController::new(session_mode, socket_path.clone());
 
         loop_handle
             .insert_source(
@@ -442,17 +364,14 @@ impl RiverApp {
             loop_handle: loop_handle.clone(),
             loop_signal,
             config_path,
-            session_mode,
             socket_path,
-            session,
             state,
             caps,
             ipc,
             ipc_tokens: HashMap::new(),
             wm,
-            output_ctl,
-            input_ctl,
             layer_shell,
+            default_layer_output: None,
             bindings,
             children: Vec::new(),
             config_gen: 1,
@@ -471,12 +390,7 @@ impl RiverApp {
             next_temp_wid: 1,
             fatal_error: None,
             stopped: false,
-            exec_path,
-            restart_binary: None,
-            pending_checkpoint,
-            restored_from_restart: false,
             initial_adopted: false,
-            had_existing_windows_on_adopt: false,
             prev_focused_win: None,
             prev_focused_ws: None,
             prev_locked: false,
@@ -491,10 +405,6 @@ impl RiverApp {
         if let Some(err) = app.fatal_error.take() {
             return Err(err);
         }
-        app.input_ctl
-            .apply_config(&app.state.config, &mut app.seats, &app.qh);
-        app.session
-            .import_activation_env(&app.state.config, &mut app.children);
 
         WaylandSource::new(conn.clone(), queue)
             .insert(loop_handle)
@@ -512,77 +422,7 @@ impl RiverApp {
         if let Some(err) = app.fatal_error {
             return Err(err);
         }
-        if let Some(bin) = app.restart_binary.take() {
-            let mut args = vec![
-                "run".to_owned(),
-                "--session".to_owned(),
-                match app.session_mode {
-                    SessionMode::Desktop => "desktop",
-                    SessionMode::Nested => "nested",
-                }
-                .to_owned(),
-            ];
-            if let Some(cfg_path) = &app.config_path {
-                args.push("--config".to_owned());
-                args.push(cfg_path.to_string_lossy().into_owned());
-            }
-            drop(app);
-            drop(event_loop);
-            drop(conn);
-            let err = std::process::Command::new(&bin).args(&args).exec();
-            return Err(format!("failed to exec '{}': {err}", bin.display()));
-        }
         Ok(())
-    }
-
-    pub(crate) fn initiate_restart(
-        &mut self,
-        client_id: u64,
-        req_id: u64,
-        binary: Option<String>,
-    ) -> bool {
-        if self.state.locked {
-            self.send_ipc_err(client_id, req_id, "locked", "session is locked");
-            return false;
-        }
-        let Some(target) = binary.map(PathBuf::from).or_else(|| self.exec_path.clone()) else {
-            self.send_ipc_err(
-                client_id,
-                req_id,
-                "invalid_binary",
-                "could not resolve Stile executable path",
-            );
-            return false;
-        };
-        if let Err(msg) = validate_executable(&target) {
-            self.send_ipc_err(client_id, req_id, "invalid_binary", msg);
-            return false;
-        }
-
-        self.cancel_active_grab();
-        let cp = self.state.to_checkpoint();
-        if let Err(msg) = write_checkpoint_atomic(&checkpoint_path(&self.socket_path), &cp) {
-            self.send_ipc_err(client_id, req_id, "checkpoint_failed", msg);
-            return false;
-        }
-
-        self.drain_armed_cleanups();
-        self.flush_pending_responses();
-
-        let resp = ResponseEnvelope::ok(
-            req_id,
-            &self.state.instance_id,
-            self.state.revision,
-            json!({
-                "changed": true,
-                "restarting": true,
-                "binary": target.to_string_lossy(),
-            }),
-        );
-        self.ipc.send_response(client_id, &resp);
-        self.restart_binary = Some(target);
-        self.wm.stop();
-        true
     }
 
     fn register_ipc_client(&mut self, id: u64, stream: Arc<UnixStream>) {
@@ -616,10 +456,7 @@ impl RiverApp {
         for req in batch.requests {
             match req.request.command {
                 Command::Get { what } => {
-                    let eff = self
-                        .output_ctl
-                        .effective_outputs(&self.wl_outputs, &self.state.outputs);
-                    let data = query_state_json(&self.state, what, &self.caps, &eff);
+                    let data = query_state_json(&self.state, what, &self.caps);
                     let resp = ResponseEnvelope::ok(
                         req.request.id,
                         &self.state.instance_id,
@@ -629,15 +466,8 @@ impl RiverApp {
                     self.ipc.send_response(req.client_id, &resp);
                 }
                 Command::Subscribe { topics } => {
-                    let eff = self
-                        .output_ctl
-                        .effective_outputs(&self.wl_outputs, &self.state.outputs);
-                    let snap = query_state_json(
-                        &self.state,
-                        crate::command::QueryKind::State,
-                        &self.caps,
-                        &eff,
-                    );
+                    let snap =
+                        query_state_json(&self.state, crate::command::QueryKind::State, &self.caps);
                     self.ipc.register_subscription(
                         req.client_id,
                         topics,
@@ -645,12 +475,6 @@ impl RiverApp {
                         self.state.revision,
                         snap,
                     );
-                }
-                Command::OutputConfigure { output } => {
-                    self.handle_ipc_outputs(req.client_id, req.request.id, vec![output]);
-                }
-                Command::OutputsConfigure { outputs } => {
-                    self.handle_ipc_outputs(req.client_id, req.request.id, outputs);
                 }
                 cmd => {
                     self.pending_actions.push(PendingManageAction::Ipc {
@@ -682,13 +506,7 @@ impl RiverApp {
 
     pub(crate) fn spawn_detached(&mut self, argv: &[String]) -> Result<(), String> {
         self.reap_children();
-        spawn_detached_cmd(
-            argv,
-            &self.socket_path,
-            self.session_mode,
-            &self.state.config,
-            &mut self.children,
-        )
+        spawn_detached_cmd(argv, &self.socket_path, &mut self.children)
     }
 
     pub(crate) fn run_cleanup_bindings(&mut self, cleanups: Vec<ResolvedKeyBinding>) {
@@ -703,99 +521,40 @@ impl RiverApp {
         }
     }
 
-    fn send_ipc_err(&mut self, client_id: u64, req_id: u64, code: &str, msg: impl Into<String>) {
-        let resp = ResponseEnvelope::err(
-            req_id,
-            &self.state.instance_id,
-            self.state.revision,
-            code,
-            msg,
-        );
-        self.ipc.send_response(client_id, &resp);
-    }
-
-    fn handle_ipc_outputs(
-        &mut self,
-        client_id: u64,
-        req_id: u64,
-        patches: Vec<crate::command::OutputConfigPatch>,
-    ) {
-        if self.state.locked {
-            self.send_ipc_err(client_id, req_id, "locked", "session is locked");
-            return;
-        }
-        if let Err(msg) = self.output_ctl.start_configure(
-            patches,
-            Some((client_id, req_id)),
-            true,
-            self.caps.xwayland_enabled,
-            &self.qh,
-        ) {
-            self.send_ipc_err(client_id, req_id, "invalid_output_config", msg);
-        }
-    }
-
     pub(crate) fn publish_changes(&mut self) {
-        let rev = self.state.revision;
-        let inst = &self.state.instance_id;
-        let mut emit = |topic, name, field: &str, val| {
-            self.ipc
-                .publish_event(topic, name, inst, rev, json!({ field: val }));
+        use SubscribeTopic::*;
+        let mut emit = |topic, name, data| {
+            self.ipc.publish_event(
+                topic,
+                name,
+                &self.state.instance_id,
+                self.state.revision,
+                data,
+            )
         };
-        if self.prev_focused_win != self.state.focused_window {
-            self.prev_focused_win = self.state.focused_window.clone();
-            emit(
-                SubscribeTopic::Focus,
-                "focus",
-                "focused_window",
-                json!(&self.prev_focused_win),
-            );
+        // Each row defines the typed state to compare and its wire representation.
+        macro_rules! events {
+            ($( $old:ident: $new:expr => $topic:ident, $name:literal, $key:literal; )*) => {$(
+                if self.$old != $new {
+                    self.$old.clone_from(&$new);
+                    emit($topic, $name, json!({$key: self.$old}));
+                }
+            )*};
         }
         let ws = self.state.focused_workspace_num();
-        if self.prev_focused_ws != ws {
-            self.prev_focused_ws = ws;
-            emit(
-                SubscribeTopic::Workspace,
-                "workspace",
-                "focused_workspace",
-                json!(ws),
-            );
-        }
-        if self.prev_locked != self.state.locked {
-            self.prev_locked = self.state.locked;
-            emit(
-                SubscribeTopic::Lock,
-                "lock",
-                "locked",
-                json!(self.prev_locked),
-            );
-        }
-        if self.prev_passthrough != self.state.passthrough {
-            self.prev_passthrough = self.state.passthrough;
-            emit(
-                SubscribeTopic::Passthrough,
-                "passthrough",
-                "passthrough",
-                json!(self.prev_passthrough),
-            );
-        }
-        if self.prev_config_gen != self.config_gen {
-            self.prev_config_gen = self.config_gen;
-            emit(
-                SubscribeTopic::Config,
-                "config",
-                "config_generation",
-                json!(self.prev_config_gen),
-            );
+        events! {
+            prev_focused_win: self.state.focused_window => Focus, "focus", "focused_window";
+            prev_focused_ws: ws => Workspace, "workspace", "focused_workspace";
+            prev_locked: self.state.locked => Lock, "lock", "locked";
+            prev_passthrough: self.state.passthrough => Passthrough, "passthrough", "passthrough";
+            prev_config_gen: self.config_gen => Config, "config", "config_generation";
         }
         if self.prev_active_modifiers != self.state.active_modifiers {
             self.prev_active_modifiers = self.state.active_modifiers;
-            self.ipc.publish_event(
-                SubscribeTopic::Modifiers,
+            emit(
+                Modifiers,
                 "modifiers",
-                inst,
-                rev,
-                json!({ "active_modifiers": self.prev_active_modifiers, "mod_mask": self.state.config.mod_mask }),
+                json!({"active_modifiers": self.prev_active_modifiers, "mod_mask": self.state.config.mod_mask}),
             );
         }
     }
@@ -804,8 +563,6 @@ impl RiverApp {
 pub(crate) fn spawn_detached_cmd(
     argv: &[String],
     socket_path: &Path,
-    mode: SessionMode,
-    cfg: &ValidatedConfig,
     children: &mut Vec<std::process::Child>,
 ) -> Result<(), String> {
     if argv.is_empty() || argv[0].is_empty() {
@@ -817,53 +574,10 @@ pub(crate) fn spawn_detached_cmd(
         .stdin(Stdio::null())
         .env("STILE_SOCKET", socket_path)
         .env_remove("SWAYSOCK");
-    if mode == SessionMode::Desktop {
-        cmd.env("XDG_CURRENT_DESKTOP", "stile");
-    }
-    if let Some(theme) = &cfg.raw.cursor.theme {
-        cmd.env("XCURSOR_THEME", theme)
-            .env("XCURSOR_SIZE", cfg.raw.cursor.size.to_string());
-    }
     cmd.process_group(0);
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn '{}': {e}", argv[0]))?;
     children.push(child);
-    Ok(())
-}
-
-fn resolve_launch_binary() -> Option<PathBuf> {
-    if let Some(arg0) = std::env::args_os().next() {
-        let p = PathBuf::from(&arg0);
-        if p.components().count() > 1 {
-            if let Ok(abs) =
-                std::env::current_dir().map(|cwd| if p.is_absolute() { p } else { cwd.join(p) })
-                && validate_executable(&abs).is_ok()
-            {
-                return Some(abs);
-            }
-        } else if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let cand = dir.join(&p);
-                if validate_executable(&cand).is_ok() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    std::env::current_exe().ok()
-}
-
-fn validate_executable(path: &Path) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
-        return Err("restart binary path is empty".into());
-    }
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("'{}' is not a regular file", path.display()));
-    }
-    rustix::fs::access(path, rustix::fs::Access::EXEC_OK)
-        .map_err(|e| format!("'{}' is not executable: {e}", path.display()))?;
     Ok(())
 }
