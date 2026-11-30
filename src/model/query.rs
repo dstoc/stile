@@ -1,38 +1,30 @@
 use serde_json::{Value, json};
 
-use crate::command::{OutputTransform, QueryKind};
+use crate::command::{OutputModeSpec, OutputTransform, QueryKind};
 use crate::model::{DesktopState, Placement, WindowRecord};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct RuntimeCapabilities {
-    pub river_wm_version: u32,
-    pub xkb_bindings_version: u32,
-    pub layer_shell_version: u32,
-    pub input_manager_version: u32,
-    pub xkb_config_version: u32,
-    pub libinput_config_version: u32,
-    pub output_manager_version: u32,
-    pub output_power_version: u32,
+    #[serde(flatten)]
+    pub versions: std::collections::BTreeMap<&'static str, u32>,
+    #[serde(rename = "xwayland")]
     pub xwayland_enabled: bool,
-    pub shortcuts_inhibit_available: bool,
-    pub session_mode: String,
+    pub shortcuts_inhibit: bool,
+    pub session_mode: crate::cli::SessionMode,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct EffectiveOutputInfo {
     pub name: String,
     pub description: String,
     pub enabled: bool,
     pub power_on: bool,
-    pub width: i32,
-    pub height: i32,
-    pub refresh_mhz: i32,
-    pub x: i32,
-    pub y: i32,
+    pub mode: OutputModeSpec,
+    pub position: [i32; 2],
     pub scale: f64,
-    pub transform: Option<OutputTransform>,
+    pub transform: OutputTransform,
     pub adaptive_sync: bool,
-    pub modes: Vec<(i32, i32, i32)>,
+    pub modes: Vec<OutputModeSpec>,
 }
 
 pub fn query_state_json(
@@ -41,9 +33,10 @@ pub fn query_state_json(
     caps: &RuntimeCapabilities,
     eff_outputs: &[EffectiveOutputInfo],
 ) -> Value {
-    let plan = state.compute_frame_plan();
-    let allocs: std::collections::BTreeMap<_, _> =
-        plan.windows.iter().map(|p| (p.window.clone(), p)).collect();
+    let focused_output = state
+        .focused_output
+        .and_then(|id| state.outputs.get(&id))
+        .map(|o| &o.name);
 
     match what {
         QueryKind::State => json!({
@@ -54,88 +47,67 @@ pub fn query_state_json(
             "exclusive_layer_focus": state.exclusive_layer_focus,
             "active_modifiers": state.active_modifiers,
             "mod_mask": state.config.mod_mask,
-            "focused_output": state.focused_output.and_then(|id| state.outputs.get(&id)).map(|o| &o.name),
+            "focused_output": focused_output,
             "focused_workspace": state.focused_workspace_num(),
             "focused_window": state.focused_window,
             "next_split_axis": state.next_split_axis,
             "window_count": state.windows.len(),
             "stash_count": state.stash.len(),
         }),
-        QueryKind::Windows => Value::Array(
+        QueryKind::Windows => {
+            let plan = state.compute_frame_plan();
+            let allocs: std::collections::BTreeMap<_, _> =
+                plan.windows.iter().map(|p| (&p.window, p)).collect();
             state
                 .windows
                 .values()
                 .map(|w| window_json(w, allocs.get(&w.id).copied(), state))
-                .collect(),
-        ),
-        QueryKind::Workspaces => Value::Array(
-            state
-                .workspaces
-                .values()
-                .map(|ws| {
-                    let output_name = ws
-                        .assigned_output
-                        .and_then(|oid| state.outputs.get(&oid))
-                        .map(|o| o.name.clone());
-                    let visible = ws
-                        .assigned_output
-                        .and_then(|oid| state.outputs.get(&oid))
-                        .is_some_and(|o| o.visible_workspace == ws.number);
-                    json!({
-                        "number": ws.number,
-                        "output": output_name,
-                        "visible": visible,
-                        "tiled_count": ws.tree.leaves().len(),
-                        "float_count": ws.floats.len(),
-                        "focus_history": ws.focus_history,
-                    })
+                .collect()
+        }
+        QueryKind::Workspaces => state
+            .workspaces
+            .values()
+            .map(|ws| {
+                let output = ws.assigned_output.and_then(|id| state.outputs.get(&id));
+                json!({
+                    "number": ws.number,
+                    "output": output.map(|o| &o.name),
+                    "visible": output.is_some_and(|o| o.visible_workspace == ws.number),
+                    "tiled_count": ws.tree.leaves().len(),
+                    "float_count": ws.floats.len(),
+                    "focus_history": ws.focus_history,
                 })
-                .collect(),
-        ),
+            })
+            .collect(),
         QueryKind::Outputs => {
             if !eff_outputs.is_empty() {
-                Value::Array(
-                    eff_outputs
-                        .iter()
-                        .map(|eo| {
-                            let logical = state.outputs.values().find(|o| o.name == eo.name);
-                            json!({
-                                "name": eo.name,
-                                "description": eo.description,
-                                "enabled": eo.enabled,
-                                "power_on": eo.power_on,
-                                "visible_workspace": logical.map(|o| o.visible_workspace),
-                                "focused": logical.is_some_and(|o| state.focused_output == Some(o.id)),
-                                "position": [eo.x, eo.y],
-                                "mode": { "width": eo.width, "height": eo.height, "refresh_mhz": eo.refresh_mhz },
-                                "scale": eo.scale,
-                                "transform": eo.transform,
-                                "adaptive_sync": eo.adaptive_sync,
-                                "usable_rect": logical.map(|o| o.usable_rect),
-                                "modes": eo.modes.iter().map(|&(w, h, r)| json!({
-                                    "width": w, "height": h, "refresh_mhz": r
-                                })).collect::<Vec<_>>(),
-                            })
-                        })
-                        .collect(),
-                )
+                eff_outputs
+                    .iter()
+                    .map(|eo| {
+                        let logical = state.outputs.values().find(|o| o.name == eo.name);
+                        let mut output = json!(eo);
+                        output["visible_workspace"] = json!(logical.map(|o| o.visible_workspace));
+                        output["focused"] =
+                            json!(logical.is_some_and(|o| state.focused_output == Some(o.id)));
+                        output["usable_rect"] = json!(logical.map(|o| o.usable_rect));
+                        output
+                    })
+                    .collect()
             } else {
-                Value::Array(
-                    state
-                        .outputs
-                        .values()
-                        .map(|o| {
-                            json!({
-                                "name": o.name,
-                                "enabled": true,
-                                "visible_workspace": o.visible_workspace,
-                                "focused": state.focused_output == Some(o.id),
-                                "full_rect": o.full_rect,
-                                "usable_rect": o.usable_rect,
-                            })
+                state
+                    .outputs
+                    .values()
+                    .map(|o| {
+                        json!({
+                            "name": o.name,
+                            "enabled": true,
+                            "visible_workspace": o.visible_workspace,
+                            "focused": state.focused_output == Some(o.id),
+                            "full_rect": o.full_rect,
+                            "usable_rect": o.usable_rect,
                         })
-                        .collect(),
-                )
+                    })
+                    .collect()
             }
         }
         QueryKind::Tree => {
@@ -157,14 +129,15 @@ pub fn query_state_json(
             })
         }
         QueryKind::Focused => {
+            let plan = state.compute_frame_plan();
             let fwin = state
                 .focused_window
                 .as_ref()
                 .and_then(|id| state.windows.get(id));
             json!({
-                "output": state.focused_output.and_then(|id| state.outputs.get(&id)).map(|o| &o.name),
+                "output": focused_output,
                 "workspace": state.focused_workspace_num(),
-                "window": fwin.map(|w| window_json(w, allocs.get(&w.id).copied(), state)),
+                "window": fwin.map(|w| window_json(w, plan.windows.iter().find(|p| p.window == w.id), state)),
             })
         }
         QueryKind::Floats => {
@@ -193,19 +166,7 @@ pub fn query_state_json(
             "window_rules": state.config.raw.window_rules,
             "outputs": state.config.raw.outputs,
         }),
-        QueryKind::Capabilities => json!({
-            "river_window_manager_v1": caps.river_wm_version,
-            "river_xkb_bindings_v1": caps.xkb_bindings_version,
-            "river_layer_shell_v1": caps.layer_shell_version,
-            "river_input_manager_v1": caps.input_manager_version,
-            "river_xkb_config_v1": caps.xkb_config_version,
-            "river_libinput_config_v1": caps.libinput_config_version,
-            "zwlr_output_manager_v1": caps.output_manager_version,
-            "zwlr_output_power_manager_v1": caps.output_power_version,
-            "xwayland": caps.xwayland_enabled,
-            "shortcuts_inhibit": caps.shortcuts_inhibit_available,
-            "session_mode": caps.session_mode,
-        }),
+        QueryKind::Capabilities => json!(caps),
     }
 }
 

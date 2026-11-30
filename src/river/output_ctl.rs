@@ -28,7 +28,6 @@ use crate::river::RiverApp;
 pub struct WlrModeInfo {
     pub proxy: ZwlrOutputModeV1,
     pub spec: OutputModeSpec,
-    pub preferred: bool,
 }
 
 #[derive(Debug)]
@@ -118,14 +117,18 @@ impl OutputController {
                     .current_mode
                     .as_ref()
                     .and_then(|mid| h.modes.get(mid))
-                    .map(|m| (m.spec.width, m.spec.height, m.spec.refresh_mhz))
+                    .map(|m| m.spec.clone())
                     .or_else(|| {
                         logical_outputs
                             .values()
                             .find(|lo| lo.name == name)
-                            .map(|lo| (lo.full_rect.width, lo.full_rect.height, 0))
+                            .map(|lo| OutputModeSpec {
+                                width: lo.full_rect.width,
+                                height: lo.full_rect.height,
+                                refresh_mhz: 0,
+                            })
                     })
-                    .unwrap_or((0, 0, 0));
+                    .unwrap_or_default();
                 let wl_global = wl_outputs
                     .iter()
                     .find(|(_, (_, n))| n.as_deref() == Some(name.as_str()))
@@ -139,19 +142,12 @@ impl OutputController {
                     description: h.description.clone().unwrap_or_default(),
                     enabled: h.enabled,
                     power_on,
-                    width: mode.0,
-                    height: mode.1,
-                    refresh_mhz: mode.2,
-                    x: h.position[0],
-                    y: h.position[1],
+                    mode,
+                    position: h.position,
                     scale: h.scale,
-                    transform: Some(h.transform),
+                    transform: h.transform,
                     adaptive_sync: h.adaptive_sync,
-                    modes: h
-                        .modes
-                        .values()
-                        .map(|m| (m.spec.width, m.spec.height, m.spec.refresh_mhz))
-                        .collect(),
+                    modes: h.modes.values().map(|m| m.spec.clone()).collect(),
                 })
             })
             .collect();
@@ -407,7 +403,6 @@ river_dispatch!(ZwlrOutputHeadV1, (), |state, proxy, event, _d, _qh| {
                 WlrModeInfo {
                     proxy: mode,
                     spec: OutputModeSpec::default(),
-                    preferred: false,
                 },
             );
             state.output_ctl.mode_to_head.insert(mid, hid);
@@ -450,11 +445,6 @@ river_dispatch!(ZwlrOutputModeV1, (), |state, proxy, event, _d, _qh| {
         zwlr_output_mode_v1::Event::Refresh { refresh } => {
             if let Some(m) = head.modes.get_mut(&mid) {
                 m.spec.refresh_mhz = refresh;
-            }
-        }
-        zwlr_output_mode_v1::Event::Preferred => {
-            if let Some(m) = head.modes.get_mut(&mid) {
-                m.preferred = true;
             }
         }
         zwlr_output_mode_v1::Event::Finished => {
@@ -512,8 +502,8 @@ river_dispatch!(
                         &state.state.instance_id,
                         state.state.revision,
                         json!({ "changed": true, "outputs": eff.iter().map(|o| json!({
-                        "name": o.name, "enabled": o.enabled, "position": [o.x, o.y],
-                        "mode": { "width": o.width, "height": o.height, "refresh_mhz": o.refresh_mhz },
+                        "name": o.name, "enabled": o.enabled, "position": o.position,
+                        "mode": o.mode,
                         "scale": o.scale, "transform": o.transform, "adaptive_sync": o.adaptive_sync
                     })).collect::<Vec<_>>() }),
                     );
@@ -531,23 +521,18 @@ river_dispatch!(
                     let eff = state
                         .output_ctl
                         .effective_outputs(&state.wl_outputs, &state.state.outputs);
-                    let resp = ResponseEnvelope::err(
-                        rid,
-                        &state.state.instance_id,
-                        state.state.revision,
-                        "output_config_rejected",
-                        Value::Object(Default::default()).to_string(),
-                    );
-                    let mut resp = resp;
-                    resp.error.as_mut().unwrap().message = format!(
-                    "output configuration {kind}; surviving effective outputs: {}",
-                    serde_json::to_string(&eff.iter().map(|o| json!({
-                        "name": o.name, "enabled": o.enabled, "position": [o.x, o.y],
+                    let surviving: Value = eff.iter().map(|o| json!({
+                        "name": o.name, "enabled": o.enabled, "position": o.position,
                         "scale": o.scale, "transform": o.transform, "adaptive_sync": o.adaptive_sync
-                    })).collect::<Vec<_>>())
-                    .unwrap_or_default()
-                );
-                    state.ipc.send_response(cid, &resp);
+                    })).collect();
+                    state.send_ipc_err(
+                        cid,
+                        rid,
+                        "output_config_rejected",
+                        format!(
+                            "output configuration {kind}; surviving effective outputs: {surviving}"
+                        ),
+                    );
                 }
             }
             _ => {}

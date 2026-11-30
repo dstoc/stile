@@ -1,107 +1,70 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use stile::cli::{Cli, ConfigSubcommand, RootSubcommand, to_command};
 use stile::command::{Command, IPC_PROTOCOL_VERSION, RequestEnvelope};
 use stile::config::{load_and_validate, resolve_config_path};
 use stile::ipc::{resolve_socket_path, send_request, subscribe_stream, transport_error_json};
 
+fn config_summary(path: Option<&Path>) -> Result<Value, String> {
+    let path = resolve_config_path(path)?;
+    let cfg = load_and_validate(&path)?;
+    Ok(json!({
+        "ok": true,
+        "config": path,
+        "version": cfg.raw.version,
+        "press_bindings": cfg.raw.bindings.press.len(),
+        "release_bindings": cfg.raw.bindings.release.len(),
+        "window_rules": cfg.raw.window_rules.len(),
+        "outputs": cfg.raw.outputs.len(),
+        "keymap_compiled": cfg.compiled_keymap.is_some(),
+    }))
+}
+
+fn send(sub: RootSubcommand, path: Option<&Path>, warp: Option<bool>) -> Result<bool, String> {
+    let command = to_command(sub).map_err(|e| transport_error_json(1, "invalid_arguments", &e))?;
+    let socket = resolve_socket_path(path).map_err(|e| transport_error_json(1, "no_socket", &e))?;
+    let transport = |e: String| transport_error_json(1, "transport_error", &e);
+    if let Command::Subscribe { topics } = command {
+        subscribe_stream(&socket, topics, |line| {
+            println!("{line}");
+            true
+        })
+        .map_err(transport)?;
+        return Ok(true);
+    }
+    let req = RequestEnvelope {
+        version: IPC_PROTOCOL_VERSION,
+        id: 1,
+        command,
+        warp,
+    };
+    let response = send_request(&socket, &req).map_err(transport)?;
+    println!("{}", json!(response));
+    Ok(response.ok)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let socket_override = cli.socket.clone();
-    let warp_override = cli.warp_override();
-
-    match cli.subcommand {
-        RootSubcommand::Config {
-            cmd: ConfigSubcommand::Check { config },
-        } => match resolve_config_path(config.as_deref())
-            .and_then(|p| load_and_validate(&p).map(|cfg| (p, cfg)))
-        {
-            Ok((path, cfg)) => {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "config": path,
-                        "version": cfg.raw.version,
-                        "press_bindings": cfg.raw.bindings.press.len(),
-                        "release_bindings": cfg.raw.bindings.release.len(),
-                        "window_rules": cfg.raw.window_rules.len(),
-                        "outputs": cfg.raw.outputs.len(),
-                        "keymap_compiled": cfg.compiled_keymap.is_some(),
-                    })
-                );
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                println!(
-                    "{}",
-                    json!({ "ok": false, "error": { "code": "invalid_config", "message": err } })
-                );
-                ExitCode::FAILURE
-            }
-        },
-        RootSubcommand::Run { config, session } => {
-            if let Err(err) = stile::river::RiverApp::run(config, session) {
-                eprintln!("stile run failed: {err}");
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
+    let warp = cli.warp_override();
+    let ok = match cli.subcommand {
+        RootSubcommand::Config(ConfigSubcommand::Check { config }) => {
+            let result = config_summary(config.as_deref()).unwrap_or_else(
+                |e| json!({ "ok": false, "error": { "code": "invalid_config", "message": e } }),
+            );
+            println!("{result}");
+            result["ok"] == true
         }
-        other => {
-            let cmd = match to_command(other) {
-                Ok(c) => c,
-                Err(msg) => {
-                    println!("{}", transport_error_json(1, "invalid_arguments", &msg));
-                    return ExitCode::FAILURE;
-                }
-            };
-            let socket = match resolve_socket_path(socket_override.as_deref()) {
-                Ok(p) => p,
-                Err(msg) => {
-                    println!("{}", transport_error_json(1, "no_socket", &msg));
-                    return ExitCode::FAILURE;
-                }
-            };
-
-            if let Command::Subscribe { topics } = cmd {
-                return match subscribe_stream(&socket, topics, |line| {
-                    println!("{line}");
-                    true
-                }) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(msg) => {
-                        println!("{}", transport_error_json(1, "transport_error", &msg));
-                        ExitCode::FAILURE
-                    }
-                };
-            }
-
-            let req = RequestEnvelope {
-                version: IPC_PROTOCOL_VERSION,
-                id: 1,
-                command: cmd,
-                warp: warp_override,
-            };
-            match send_request(&socket, &req) {
-                Ok(resp) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_owned())
-                    );
-                    if resp.ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(msg) => {
-                    println!("{}", transport_error_json(req.id, "transport_error", &msg));
-                    ExitCode::FAILURE
-                }
-            }
-        }
-    }
+        RootSubcommand::Run { config, session } => stile::river::RiverApp::run(config, session)
+            .inspect_err(|e| eprintln!("stile run failed: {e}"))
+            .is_ok(),
+        sub => send(sub, cli.socket.as_deref(), warp).unwrap_or_else(|error| {
+            println!("{error}");
+            false
+        }),
+    };
+    ExitCode::from(u8::from(!ok))
 }

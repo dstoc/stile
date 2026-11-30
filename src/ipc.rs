@@ -30,17 +30,16 @@ pub fn resolve_socket_path(cli_socket: Option<&Path>) -> Result<PathBuf, String>
         .map_err(|_| "XDG_RUNTIME_DIR is not set (pass --socket or set STILE_SOCKET)")?;
     let display = env::var("WAYLAND_DISPLAY")
         .map_err(|_| "WAYLAND_DISPLAY is not set (pass --socket or set STILE_SOCKET)")?;
-    if display.is_empty() || display.contains('/') {
-        return Err(format!("invalid WAYLAND_DISPLAY '{display}'"));
-    }
-    Ok(PathBuf::from(runtime)
-        .join(format!("stile-{display}"))
-        .join("stile.sock"))
+    socket_path(&runtime, &display)
 }
 
 pub fn default_server_socket_path(wayland_display: &str) -> Result<PathBuf, String> {
     let runtime = env::var("XDG_RUNTIME_DIR")
         .map_err(|_| "XDG_RUNTIME_DIR must be set to create the Stile socket".to_owned())?;
+    socket_path(&runtime, wayland_display)
+}
+
+fn socket_path(runtime: &str, wayland_display: &str) -> Result<PathBuf, String> {
     if wayland_display.is_empty() || wayland_display.contains('/') {
         return Err(format!("invalid WAYLAND_DISPLAY '{wayland_display}'"));
     }
@@ -222,18 +221,12 @@ impl IpcServer {
 
     pub fn accept_pending(&mut self) -> Vec<(u64, Arc<UnixStream>)> {
         let mut accepted = Vec::new();
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let id = self.next_client_id;
-                    self.next_client_id += 1;
-                    if let Ok(conn) = IpcClientConn::new(id, stream) {
-                        accepted.push((id, Arc::clone(&conn.stream)));
-                        self.clients.push(conn);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+        while let Ok((stream, _)) = self.listener.accept() {
+            let id = self.next_client_id;
+            self.next_client_id += 1;
+            if let Ok(conn) = IpcClientConn::new(id, stream) {
+                accepted.push((id, Arc::clone(&conn.stream)));
+                self.clients.push(conn);
             }
         }
         accepted
@@ -244,20 +237,17 @@ impl IpcServer {
         let mut requests = Vec::new();
         for conn in &mut self.clients {
             for item in conn.read_lines() {
-                match item {
-                    Ok(line) => match parse_request_line(&line) {
-                        Ok(req) => requests.push(IncomingRequest {
-                            client_id: conn.id,
-                            request: req,
-                        }),
-                        Err((req_id, code, msg)) => enqueue_json(
-                            conn,
-                            &ResponseEnvelope::err(req_id, instance_id, revision, code, msg),
-                        ),
-                    },
-                    Err(msg) => enqueue_json(
+                let parsed = item
+                    .map_err(|msg| (0, "invalid_request", msg))
+                    .and_then(|line| parse_request_line(&line));
+                match parsed {
+                    Ok(request) => requests.push(IncomingRequest {
+                        client_id: conn.id,
+                        request,
+                    }),
+                    Err((id, code, message)) => enqueue_json(
                         conn,
-                        &ResponseEnvelope::err(0, instance_id, revision, "invalid_request", msg),
+                        &ResponseEnvelope::err(id, instance_id, revision, code, message),
                     ),
                 }
             }
@@ -354,12 +344,13 @@ impl Drop for IpcServer {
 }
 
 pub fn parse_request_line(line: &str) -> Result<RequestEnvelope, (u64, &'static str, String)> {
-    let raw_id = serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|v| v.get("id").and_then(Value::as_u64))
-        .unwrap_or(0);
-    let req: RequestEnvelope = serde_json::from_str(line)
-        .map_err(|e| (raw_id, "invalid_request", format!("malformed request: {e}")))?;
+    let req: RequestEnvelope = serde_json::from_str(line).map_err(|e| {
+        let id = serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v["id"].as_u64())
+            .unwrap_or(0);
+        (id, "invalid_request", format!("malformed request: {e}"))
+    })?;
     if req.version != IPC_PROTOCOL_VERSION {
         return Err((
             req.id,
@@ -430,18 +421,10 @@ pub fn subscribe_stream(
         command: Command::Subscribe { topics },
         warp: None,
     };
-    let mut reader = connect_and_write(socket, &req)?;
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        let n = reader
-            .read_line(&mut buf)
-            .map_err(|e| format!("subscription read error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = buf.trim_end_matches(['\r', '\n']);
-        if !trimmed.is_empty() && !on_line(trimmed) {
+    for line in connect_and_write(socket, &req)?.lines() {
+        let line = line.map_err(|e| format!("subscription read error: {e}"))?;
+        let record = line.trim_end_matches('\r');
+        if !record.is_empty() && !on_line(record) {
             break;
         }
     }

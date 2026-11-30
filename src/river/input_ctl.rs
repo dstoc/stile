@@ -81,7 +81,6 @@ pub struct InputController {
     pub libinput_devices: HashMap<ObjectId, LibinputDeviceEntry>,
     pub active_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
     pub pending_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
-    pub pending_results: HashMap<ObjectId, &'static str>,
 }
 
 impl InputController {
@@ -96,9 +95,8 @@ impl InputController {
         for dev in self.devices.values_mut() {
             apply_device_repeat(dev, repeat);
         }
-        let ids: Vec<ObjectId> = self.libinput_devices.keys().cloned().collect();
-        for id in ids {
-            self.apply_touchpad_by_id(&id, cfg, qh);
+        for dev in self.libinput_devices.values_mut() {
+            dev.apply_touchpad(cfg, qh);
         }
         for seat in seats.values_mut() {
             if !seat.removed {
@@ -151,17 +149,11 @@ impl InputController {
             Err(e) => tracing::warn!("failed to create keymap memfd: {e}"),
         }
     }
+}
 
-    fn apply_touchpad_by_id(
-        &mut self,
-        id: &ObjectId,
-        cfg: &ValidatedConfig,
-        qh: &QueueHandle<RiverApp>,
-    ) {
-        let Some(dev) = self.libinput_devices.get_mut(id) else {
-            return;
-        };
-        if !dev.done || !dev.is_touchpad() {
+impl LibinputDeviceEntry {
+    fn apply_touchpad(&mut self, cfg: &ValidatedConfig, qh: &QueueHandle<RiverApp>) {
+        if !self.done || !self.is_touchpad() {
             return;
         }
         let tp = &cfg.raw.touchpad;
@@ -174,21 +166,21 @@ impl InputController {
             CfgClickMethod::ButtonAreas => 1,
             CfgClickMethod::Clickfinger => 2,
         };
-        let cf_supported = (dev.click_methods_supported & ClickMethods::Clickfinger.bits()) != 0;
+        let cf_supported = (self.click_methods_supported & ClickMethods::Clickfinger.bits()) != 0;
         let targets = [
-            (dev.tap_finger_count > 0, tp.tap.map(u32::from), "set_tap"),
+            (self.tap_finger_count > 0, tp.tap.map(u32::from), "set_tap"),
             (
-                dev.tap_finger_count > 0,
+                self.tap_finger_count > 0,
                 tp.tap_button_map.map(bmap),
                 "set_tap_button_map",
             ),
             (
-                dev.natural_scroll_supported,
+                self.natural_scroll_supported,
                 tp.natural_scroll.map(u32::from),
                 "set_natural_scroll",
             ),
             (
-                dev.click_methods_supported != 0,
+                self.click_methods_supported != 0,
                 tp.click_method.map(cmethod),
                 "set_click_method",
             ),
@@ -202,7 +194,7 @@ impl InputController {
             if !supported {
                 continue;
             }
-            let (def, applied) = &mut dev.props[idx];
+            let (def, applied) = &mut self.props[idx];
             let send = match want {
                 Some(v) if *applied != Some(v) => {
                     *applied = Some(v);
@@ -214,10 +206,8 @@ impl InputController {
                 }
                 _ => None,
             };
-            if let Some(val) = send
-                && let Some(res) = send_libinput_prop(&dev.proxy, idx, val, qh)
-            {
-                self.pending_results.insert(res.id(), label);
+            if let Some(val) = send {
+                send_libinput_prop(&self.proxy, idx, val, qh, label);
             }
         }
     }
@@ -248,13 +238,14 @@ fn send_libinput_prop(
     idx: usize,
     val: u32,
     qh: &QueueHandle<RiverApp>,
+    label: &'static str,
 ) -> Option<RiverLibinputResultV1> {
     Some(match idx {
-        P_TAP => px.set_tap(TapState::try_from(val).ok()?, qh, ()),
-        P_TAP_MAP => px.set_tap_button_map(TapButtonMap::try_from(val).ok()?, qh, ()),
-        P_NAT_SCROLL => px.set_natural_scroll(NaturalScrollState::try_from(val).ok()?, qh, ()),
-        P_CLICK_METHOD => px.set_click_method(ClickMethod::try_from(val).ok()?, qh, ()),
-        _ => px.set_clickfinger_button_map(ClickfingerButtonMap::try_from(val).ok()?, qh, ()),
+        P_TAP => px.set_tap(TapState::try_from(val).ok()?, qh, label),
+        P_TAP_MAP => px.set_tap_button_map(TapButtonMap::try_from(val).ok()?, qh, label),
+        P_NAT_SCROLL => px.set_natural_scroll(NaturalScrollState::try_from(val).ok()?, qh, label),
+        P_CLICK_METHOD => px.set_click_method(ClickMethod::try_from(val).ok()?, qh, label),
+        _ => px.set_clickfinger_button_map(ClickfingerButtonMap::try_from(val).ok()?, qh, label),
     })
 }
 
@@ -400,13 +391,9 @@ river_dispatch!(RiverXkbKeyboardV1, (), |state, proxy, event, _d, _qh| {
 river_dispatch!(RiverLibinputConfigV1, (), |state, _p, event, _d, qh| {
     if let river_libinput_config_v1::Event::LibinputDevice { id } = event {
         let oid = id.id();
-        let entry = LibinputDeviceEntry::new(id);
-        let done = entry.done;
-        state.input_ctl.libinput_devices.insert(oid.clone(), entry);
-        if done {
-            let cfg = state.state.config.clone();
-            state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
-        }
+        let mut entry = LibinputDeviceEntry::new(id);
+        entry.apply_touchpad(&state.state.config, qh);
+        state.input_ctl.libinput_devices.insert(oid, entry);
     }
 }, children: [
     river_libinput_config_v1::EVT_LIBINPUT_DEVICE_OPCODE => (RiverLibinputDeviceV1, ()),
@@ -448,24 +435,22 @@ river_dispatch!(RiverLibinputDeviceV1, (), |state, proxy, event, _d, qh| {
             let first_done = !dev.done;
             dev.done = true;
             if first_done {
-                let cfg = state.state.config.clone();
-                state.input_ctl.apply_touchpad_by_id(&oid, &cfg, qh);
+                dev.apply_touchpad(&state.state.config, qh);
             }
         }
         _ => {}
     }
 });
 
-river_dispatch!(RiverLibinputResultV1, (), |state, proxy, event, _d, _qh| {
-    use river_libinput_result_v1::Event as E;
-    let label = state
-        .input_ctl
-        .pending_results
-        .remove(&proxy.id())
-        .unwrap_or("libinput");
-    match event {
-        E::Unsupported => tracing::debug!("libinput setting {label} unsupported on device"),
-        E::Invalid => tracing::warn!("libinput setting {label} rejected as invalid"),
-        E::Success => {}
+river_dispatch!(
+    RiverLibinputResultV1,
+    &'static str,
+    |_state, _proxy, event, label, _qh| {
+        use river_libinput_result_v1::Event as E;
+        match event {
+            E::Unsupported => tracing::debug!("libinput setting {label} unsupported on device"),
+            E::Invalid => tracing::warn!("libinput setting {label} rejected as invalid"),
+            E::Success => {}
+        }
     }
-});
+);

@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::command::{
-    Axis, Command, Direction, FloatsOp, LayerTarget, PowerMode, QueryKind, SplitOp, SubscribeTopic,
-    ToggleMode, TreeNodeSpec, WarpTarget,
+    Axis, Command, Direction, LayerTarget, PowerMode, SplitOp, ToggleMode, TreeNodeSpec, WarpTarget,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionMode {
     Desktop,
     Nested,
@@ -47,6 +47,8 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum RootSubcommand {
+    #[command(flatten)]
+    Direct(Command),
     /// Run the Stile window manager client against River.
     Run {
         #[arg(long)]
@@ -54,33 +56,10 @@ pub enum RootSubcommand {
         #[arg(long, value_enum, default_value_t = SessionMode::Desktop)]
         session: SessionMode,
     },
-    /// Query current window manager state as JSON.
-    Get { what: QueryKind },
     /// Focus a direction, layer, or explicit window ID.
     Focus(FocusArgs),
-    /// Move the focused window in a direction.
-    Move { direction: Direction },
     /// Manage split orientation.
     Split(SplitArgs),
-    /// Control floating state.
-    Floating {
-        #[arg(value_enum, default_value_t = ToggleMode::Toggle)]
-        mode: ToggleMode,
-        #[arg(long)]
-        window: Option<String>,
-    },
-    /// Control fullscreen state.
-    Fullscreen {
-        #[arg(value_enum, default_value_t = ToggleMode::Toggle)]
-        mode: ToggleMode,
-        #[arg(long)]
-        window: Option<String>,
-    },
-    /// Close the focused or specified window.
-    Close {
-        #[arg(long)]
-        window: Option<String>,
-    },
     /// Switch workspaces or move the current workspace to another output.
     Workspace(WorkspaceArgs),
     /// Move the focused window to a workspace.
@@ -90,61 +69,36 @@ pub enum RootSubcommand {
         follow: bool,
     },
     /// Focus, power, or configure a single output.
-    Output {
-        #[command(subcommand)]
-        cmd: OutputSubcommand,
-    },
+    #[command(subcommand)]
+    Output(OutputSubcommand),
     /// Swap visible workspaces or configure multiple outputs in one batch.
-    Outputs {
-        #[command(subcommand)]
-        cmd: OutputsSubcommand,
-    },
-    /// Toggle, stash, or restore the global floating stash.
-    Floats {
-        #[arg(value_enum, default_value_t = FloatsOp::Toggle)]
-        mode: FloatsOp,
-    },
+    #[command(subcommand)]
+    Outputs(OutputsSubcommand),
     /// Warp the cursor to a target.
-    Cursor {
-        #[command(subcommand)]
-        cmd: CursorSubcommand,
-    },
+    #[command(subcommand)]
+    Cursor(CursorSubcommand),
     /// Window operations (such as floating geometry override).
-    Window {
-        #[command(subcommand)]
-        cmd: WindowSubcommand,
-    },
+    #[command(subcommand)]
+    Window(WindowSubcommand),
     /// Replace a workspace's tiled layout tree atomically from JSON.
-    Tree {
-        #[command(subcommand)]
-        cmd: TreeSubcommand,
-    },
+    #[command(subcommand)]
+    Tree(TreeSubcommand),
     /// Execute a raw JSON command object.
     Request {
         #[arg(long)]
         json: String,
     },
-    /// Subscribe to ordered revisioned state events.
-    Subscribe { topics: Vec<SubscribeTopic> },
     /// Manage keyboard/mouse binding passthrough mode.
-    Bindings {
-        #[command(subcommand)]
-        cmd: BindingsSubcommand,
-    },
+    #[command(subcommand)]
+    Bindings(BindingsSubcommand),
     /// Offline config validation.
-    Config {
-        #[command(subcommand)]
-        cmd: ConfigSubcommand,
-    },
-    /// Reload configuration live.
-    Reload,
+    #[command(subcommand)]
+    Config(ConfigSubcommand),
     /// Checkpoint layout state and re-exec Stile in place.
     Restart {
         #[arg(long)]
         binary: Option<PathBuf>,
     },
-    /// Exit the River Wayland session cleanly.
-    Exit,
 }
 
 #[derive(Debug, Args)]
@@ -254,7 +208,7 @@ fn parse_json_arg<T: serde::de::DeserializeOwned>(arg: &str, label: &str) -> Res
 
 pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
     Ok(match sub {
-        RootSubcommand::Get { what } => Command::Get { what },
+        RootSubcommand::Direct(cmd) => cmd,
         RootSubcommand::Focus(args) => {
             if let Some(window) = args.window {
                 Command::FocusWindow { window }
@@ -275,7 +229,6 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 }
             }
         }
-        RootSubcommand::Move { direction } => Command::Move { direction },
         RootSubcommand::Split(args) => match args.action.as_str() {
             "next" => Command::SplitNext {
                 axis: args
@@ -287,9 +240,6 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                     .map_err(|_| format!("unknown split subcommand '{other}'"))?,
             },
         },
-        RootSubcommand::Floating { mode, window } => Command::Floating { mode, window },
-        RootSubcommand::Fullscreen { mode, window } => Command::Fullscreen { mode, window },
-        RootSubcommand::Close { window } => Command::Close { window },
         RootSubcommand::Workspace(args) => {
             if args.action == "move-to-output" {
                 Command::WorkspaceMoveToOutput {
@@ -306,14 +256,14 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
             target: target.parse()?,
             follow,
         },
-        RootSubcommand::Output { cmd } => match cmd {
+        RootSubcommand::Output(cmd) => match cmd {
             OutputSubcommand::Focus { direction } => Command::OutputFocus { direction },
             OutputSubcommand::Power { mode, output } => Command::OutputPower { mode, output },
             OutputSubcommand::Configure { json } => Command::OutputConfigure {
                 output: parse_json_arg(&json, "output")?,
             },
         },
-        RootSubcommand::Outputs { cmd } => match cmd {
+        RootSubcommand::Outputs(cmd) => match cmd {
             OutputsSubcommand::SwapWorkspaces { outputs } => {
                 let pair = match outputs.len() {
                     0 => None,
@@ -326,28 +276,21 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 outputs: parse_json_arg(&json, "outputs")?,
             },
         },
-        RootSubcommand::Floats { mode } => Command::Floats { mode },
-        RootSubcommand::Cursor {
-            cmd: CursorSubcommand::Warp { target },
-        } => Command::CursorWarp { target },
-        RootSubcommand::Window {
-            cmd: WindowSubcommand::Geometry { window, json },
-        } => Command::WindowGeometry {
-            window,
-            rect: parse_json_arg(&json, "rect")?,
-        },
-        RootSubcommand::Tree {
-            cmd: TreeSubcommand::Set { workspace, json },
-        } => {
+        RootSubcommand::Cursor(CursorSubcommand::Warp { target }) => Command::CursorWarp { target },
+        RootSubcommand::Window(WindowSubcommand::Geometry { window, json }) => {
+            Command::WindowGeometry {
+                window,
+                rect: parse_json_arg(&json, "rect")?,
+            }
+        }
+        RootSubcommand::Tree(TreeSubcommand::Set { workspace, json }) => {
             let root: TreeNodeSpec = parse_json_arg(&json, "tree")?;
             Command::TreeSet { workspace, root }
         }
         RootSubcommand::Request { json } => parse_json_arg(&json, "command")?,
-        RootSubcommand::Subscribe { topics } => Command::Subscribe { topics },
-        RootSubcommand::Bindings {
-            cmd: BindingsSubcommand::Passthrough { mode },
-        } => Command::BindingsPassthrough { mode },
-        RootSubcommand::Reload => Command::Reload {},
+        RootSubcommand::Bindings(BindingsSubcommand::Passthrough { mode }) => {
+            Command::BindingsPassthrough { mode }
+        }
         RootSubcommand::Restart { binary } => Command::Restart {
             binary: binary
                 .map(|p| {
@@ -364,8 +307,7 @@ pub fn to_command(sub: RootSubcommand) -> Result<Command, String> {
                 .transpose()?
                 .map(|p| p.to_string_lossy().into_owned()),
         },
-        RootSubcommand::Exit => Command::Exit {},
-        RootSubcommand::Run { .. } | RootSubcommand::Config { .. } => {
+        RootSubcommand::Run { .. } | RootSubcommand::Config(_) => {
             return Err("internal subcommand does not serialize to IPC Command".into());
         }
     })

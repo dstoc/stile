@@ -82,6 +82,13 @@ impl WindowRecord {
         }
     }
 
+    pub(crate) fn tiled_node_on(&self, ws: u32) -> Option<NodeId> {
+        match self.placement {
+            Placement::Tiled { workspace, node } if ws == workspace => Some(node),
+            _ => None,
+        }
+    }
+
     pub fn is_floating(&self) -> bool {
         matches!(self.placement, Placement::Floating { .. })
     }

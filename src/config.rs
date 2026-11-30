@@ -48,28 +48,16 @@ fn default_mod() -> String {
     "Super".to_owned()
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct KeyboardConfig {
-    #[serde(default = "default_true")]
     pub warp: bool,
-    #[serde(default)]
     pub xkb_rules: Option<String>,
-    #[serde(default)]
     pub xkb_model: Option<String>,
-    #[serde(default)]
     pub xkb_layout: Option<String>,
-    #[serde(default)]
     pub xkb_variant: Option<String>,
-    #[serde(default)]
     pub xkb_options: Option<String>,
-    #[serde(default)]
     pub repeat_rate: Option<i32>,
-    #[serde(default)]
     pub repeat_delay: Option<i32>,
 }
 
@@ -89,54 +77,36 @@ impl Default for KeyboardConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct MouseConfig {
-    #[serde(default = "default_true")]
     pub focus_follows_mouse: bool,
-    #[serde(default = "default_move_binding")]
     pub r#move: String,
-    #[serde(default = "default_resize_binding")]
     pub resize: String,
-}
-
-fn default_move_binding() -> String {
-    "Mod+LeftButton".to_owned()
-}
-
-fn default_resize_binding() -> String {
-    "Mod+RightButton".to_owned()
 }
 
 impl Default for MouseConfig {
     fn default() -> Self {
         Self {
             focus_follows_mouse: true,
-            r#move: default_move_binding(),
-            resize: default_resize_binding(),
+            r#move: "Mod+LeftButton".to_owned(),
+            resize: "Mod+RightButton".to_owned(),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct CursorConfig {
-    #[serde(default)]
     pub theme: Option<String>,
-    #[serde(default = "default_cursor_size")]
     pub size: u32,
-    #[serde(default)]
     pub warp_on_new_window: bool,
-}
-
-fn default_cursor_size() -> u32 {
-    24
 }
 
 impl Default for CursorConfig {
     fn default() -> Self {
         Self {
             theme: None,
-            size: default_cursor_size(),
+            size: 24,
             warp_on_new_window: false,
         }
     }
@@ -158,26 +128,19 @@ pub enum ClickMethod {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct TouchpadConfig {
-    #[serde(default)]
     pub tap: Option<bool>,
-    #[serde(default)]
     pub natural_scroll: Option<bool>,
-    #[serde(default)]
     pub tap_button_map: Option<TapButtonMap>,
-    #[serde(default)]
     pub click_method: Option<ClickMethod>,
-    #[serde(default)]
     pub clickfinger_button_map: Option<TapButtonMap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SessionConfig {
-    #[serde(default)]
     pub exec: Vec<Vec<String>>,
-    #[serde(default)]
     pub exec_always: Vec<Vec<String>>,
 }
 
@@ -185,7 +148,6 @@ pub struct SessionConfig {
 #[serde(deny_unknown_fields)]
 pub struct BindingSpec {
     pub command: Command,
-    #[serde(default)]
     pub warp: Option<bool>,
     #[serde(default)]
     pub repeat: bool,
@@ -194,13 +156,10 @@ pub struct BindingSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct BindingsConfig {
-    #[serde(default)]
     pub press: BTreeMap<String, BindingSpec>,
-    #[serde(default)]
     pub release: BTreeMap<String, BindingSpec>,
-    #[serde(default)]
     pub passthrough_chord: Option<String>,
 }
 
@@ -208,7 +167,6 @@ pub struct BindingsConfig {
 #[serde(deny_unknown_fields)]
 pub struct WindowRule {
     pub app_id: String,
-    #[serde(default)]
     pub floating: Option<bool>,
 }
 

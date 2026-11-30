@@ -56,24 +56,10 @@ impl DesktopState {
         ws.focus_history
             .iter()
             .rev()
+            .chain(ws.floats.iter().rev())
             .find(|w| eligible(w))
             .cloned()
-            .or_else(|| {
-                (floating_filter != Some(false))
-                    .then(|| ws.floats.iter().rev().find(|w| eligible(w)).cloned())
-                    .flatten()
-            })
-            .or_else(|| {
-                (floating_filter != Some(true))
-                    .then(|| {
-                        ws.tree
-                            .leaves()
-                            .into_iter()
-                            .map(|(_, w)| w)
-                            .find(|w| eligible(w))
-                    })
-                    .flatten()
-            })
+            .or_else(|| ws.tree.leaves().into_iter().map(|(_, w)| w).find(eligible))
     }
 
     pub(crate) fn focus_workspace_mru(&mut self, ws_num: u32) {
@@ -168,69 +154,32 @@ impl DesktopState {
             return false;
         };
 
-        let others: Vec<(usize, Rect)> = local
-            .iter()
-            .enumerate()
-            .filter(|(_, (w, _))| *w != fwin)
-            .map(|(i, (_, r))| (i, *r))
-            .collect();
-
-        if let Some(idx) = pick_directional_rect(src_rect, dir, &others, |i| local[i].0.clone()) {
-            let wid = local[idx].0.clone();
-            self.focus_window_direct(&wid);
-            return true;
-        }
-
-        if let Some(noid) = self.neighbor_output_in_direction(fout, dir) {
-            let nws = self.outputs[&noid].visible_workspace;
-            let remote = self.layer_rects_on_workspace(nws, floating);
-            let r_cands: Vec<(usize, Rect)> = remote
+        let pick = |from, rects: &[(WindowId, Rect)]| {
+            let candidates = rects
                 .iter()
-                .enumerate()
-                .map(|(i, (_, r))| (i, *r))
-                .collect();
-            if let Some(idx) =
-                pick_directional_rect(src_rect, dir, &r_cands, |i| remote[i].0.clone())
-            {
-                let wid = remote[idx].0.clone();
-                self.focus_window_direct(&wid);
-                return true;
-            }
-        }
-
-        if others.is_empty() {
-            return false;
-        }
-        let usable = self.workspace_usable_rect(ws_num);
-        let virtual_src = match dir {
-            Direction::Left => Rect::new(
-                usable.right() + 1,
-                src_rect.y,
-                src_rect.width,
-                src_rect.height,
-            ),
-            Direction::Right => Rect::new(
-                usable.x - src_rect.width - 1,
-                src_rect.y,
-                src_rect.width,
-                src_rect.height,
-            ),
-            Direction::Up => Rect::new(
-                src_rect.x,
-                usable.bottom() + 1,
-                src_rect.width,
-                src_rect.height,
-            ),
-            Direction::Down => Rect::new(
-                src_rect.x,
-                usable.y - src_rect.height - 1,
-                src_rect.width,
-                src_rect.height,
-            ),
+                .filter(|(w, _)| *w != fwin)
+                .map(|(w, r)| (w, *r));
+            pick_directional_rect(from, dir, candidates, |w| (*w).clone()).cloned()
         };
-        if let Some(idx) = pick_directional_rect(virtual_src, dir, &others, |i| local[i].0.clone())
-        {
-            let wid = local[idx].0.clone();
+        let target = pick(src_rect, &local)
+            .or_else(|| {
+                let next = self.neighbor_output_in_direction(fout, dir)?;
+                let remote =
+                    self.layer_rects_on_workspace(self.outputs[&next].visible_workspace, floating);
+                pick(src_rect, &remote)
+            })
+            .or_else(|| {
+                let usable = self.workspace_usable_rect(ws_num);
+                let mut wrapped = src_rect;
+                match dir {
+                    Direction::Left => wrapped.x = usable.right() + 1,
+                    Direction::Right => wrapped.x = usable.x - wrapped.width - 1,
+                    Direction::Up => wrapped.y = usable.bottom() + 1,
+                    Direction::Down => wrapped.y = usable.y - wrapped.height - 1,
+                }
+                pick(wrapped, &local)
+            });
+        if let Some(wid) = target {
             self.focus_window_direct(&wid);
             return true;
         }
@@ -248,14 +197,13 @@ impl DesktopState {
             let cur = self.windows[&fwin]
                 .float_rect
                 .unwrap_or_else(|| centered_float_rect(usable));
-            let moved = match dir {
-                Direction::Left => Rect::new(cur.x - FLOAT_MOVE_STEP, cur.y, cur.width, cur.height),
-                Direction::Right => {
-                    Rect::new(cur.x + FLOAT_MOVE_STEP, cur.y, cur.width, cur.height)
-                }
-                Direction::Up => Rect::new(cur.x, cur.y - FLOAT_MOVE_STEP, cur.width, cur.height),
-                Direction::Down => Rect::new(cur.x, cur.y + FLOAT_MOVE_STEP, cur.width, cur.height),
-            };
+            let mut moved = cur;
+            match dir {
+                Direction::Left => moved.x -= FLOAT_MOVE_STEP,
+                Direction::Right => moved.x += FLOAT_MOVE_STEP,
+                Direction::Up => moved.y -= FLOAT_MOVE_STEP,
+                Direction::Down => moved.y += FLOAT_MOVE_STEP,
+            }
             let clamped = clamp_rect_to_usable(moved, usable);
             if clamped == cur {
                 return Ok(false);
@@ -299,12 +247,10 @@ impl DesktopState {
             return Ok(false);
         };
         let local_leaves = self.workspaces[&ws_num].tree.leaves();
-        let eligible: Vec<(usize, Rect)> = local_leaves
+        let eligible = local_leaves
             .iter()
-            .enumerate()
-            .filter(|(_, (nid, _))| *nid != leaf)
-            .filter_map(|(i, (nid, _))| rects.get(nid).copied().map(|r| (i, r)))
-            .collect();
+            .filter(|(nid, _)| *nid != leaf)
+            .filter_map(|(nid, w)| Some(((nid, w), *rects.get(nid)?)));
 
         let near_edge = match dir {
             Direction::Left => DropEdge::Right,
@@ -313,10 +259,9 @@ impl DesktopState {
             Direction::Down => DropEdge::Top,
         };
 
-        if let Some(idx) =
-            pick_directional_rect(src_rect, dir, &eligible, |i| local_leaves[i].1.clone())
+        if let Some((&target_node, _)) =
+            pick_directional_rect(src_rect, dir, eligible, |(_, wid)| (*wid).clone())
         {
-            let target_node = local_leaves[idx].0;
             return self.place_leaf_beside(ws_num, leaf, ws_num, target_node, near_edge);
         }
 

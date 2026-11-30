@@ -17,9 +17,7 @@ use crate::protocol::river_layer_shell_v1::{
     river_layer_shell_seat_v1::{self, RiverLayerShellSeatV1},
     river_layer_shell_v1::RiverLayerShellV1,
 };
-use crate::protocol::river_window_management_v1::{
-    river_output_v1::RiverOutputV1, river_seat_v1::Modifiers,
-};
+use crate::protocol::river_window_management_v1::river_seat_v1::Modifiers;
 use crate::protocol::river_xkb_bindings_v1::{
     river_xkb_binding_v1::{self, RiverXkbBindingV1},
     river_xkb_bindings_seat_v1::{self, RiverXkbBindingsSeatV1},
@@ -40,60 +38,6 @@ pub enum LayerFocus {
 }
 
 #[derive(Debug)]
-pub struct LayerOutputEntry {
-    pub proxy: RiverLayerShellOutputV1,
-    pub non_exclusive: Option<Rect>,
-}
-
-#[derive(Default)]
-pub struct LayerShellController {
-    pub global: Option<RiverLayerShellV1>,
-    pub outputs: HashMap<ObjectId, LayerOutputEntry>,
-    pub last_default_output: Option<ObjectId>,
-}
-
-impl LayerShellController {
-    pub fn attach_output(&mut self, output: &RiverOutputV1, qh: &QueueHandle<RiverApp>) {
-        if let Some(ls) = &self.global
-            && !self.outputs.contains_key(&output.id())
-        {
-            let oid = output.id();
-            let proxy = ls.get_output(output, qh, oid.clone());
-            self.outputs.insert(
-                oid,
-                LayerOutputEntry {
-                    proxy,
-                    non_exclusive: None,
-                },
-            );
-        }
-    }
-
-    pub fn remove_output(&mut self, output_id: &ObjectId) {
-        if let Some(entry) = self.outputs.remove(output_id) {
-            entry.proxy.destroy();
-        }
-        if self.last_default_output.as_ref() == Some(output_id) {
-            self.last_default_output = None;
-        }
-    }
-
-    pub fn non_exclusive_area(&self, output_id: &ObjectId) -> Option<Rect> {
-        self.outputs.get(output_id).and_then(|o| o.non_exclusive)
-    }
-
-    pub fn sync_default_output(&mut self, focused_output_obj: Option<&ObjectId>) {
-        if let Some(oid) = focused_output_obj
-            && self.last_default_output.as_ref() != Some(oid)
-            && let Some(entry) = self.outputs.get(oid)
-        {
-            entry.proxy.set_default();
-            self.last_default_output = Some(oid.clone());
-        }
-    }
-}
-
-#[derive(Debug)]
 pub struct BindingSlot {
     pub proxy: RiverXkbBindingV1,
     pub enabled: bool,
@@ -103,10 +47,8 @@ pub struct BindingSlot {
 
 #[derive(Debug)]
 pub enum PendingKeyEvent {
-    Pressed { seat_id: ObjectId, chord: KeyChord },
-    StopRepeat { seat_id: ObjectId, chord: KeyChord },
-    Released { seat_id: ObjectId, chord: KeyChord },
-    ModifiersUpdate { new_mods: u32 },
+    Binding((ObjectId, KeyChord), river_xkb_binding_v1::Event),
+    ModifiersUpdate(u32),
 }
 
 #[derive(Debug)]
@@ -309,10 +251,7 @@ impl SeatProxyEntry {
         if let Some(layer) = self.layer_seat {
             layer.destroy();
         }
-        for binding in [self.move_binding, self.resize_binding]
-            .into_iter()
-            .flatten()
-        {
+        for (_, binding) in self.pointer_bindings {
             binding.destroy();
         }
         self.proxy.destroy();
@@ -337,14 +276,9 @@ river_dispatch!(
             width,
             height,
         } = event
-            && let Some(entry) = state.layer_shell.outputs.get_mut(oid)
+            && let Some(entry) = state.outputs.get_mut(oid)
         {
-            entry.non_exclusive = Some(Rect {
-                x,
-                y,
-                width,
-                height,
-            });
+            entry.usable = Some(Rect::new(x, y, width, height));
         }
     }
 );
@@ -378,9 +312,7 @@ river_dispatch!(
             state
                 .bindings
                 .pending_events
-                .push(PendingKeyEvent::ModifiersUpdate {
-                    new_mods: new_mods.bits(),
-                });
+                .push(PendingKeyEvent::ModifiersUpdate(new_mods.bits()));
         }
     }
 );
@@ -389,24 +321,10 @@ river_dispatch!(
     RiverXkbBindingV1,
     (ObjectId, KeyChord),
     |state, _p, event, data, _qh| {
-        use river_xkb_binding_v1::Event as E;
-        let (seat_id, chord) = data;
-        let (sid, ch) = (seat_id.clone(), chord.clone());
-        let ev = match event {
-            E::Pressed => PendingKeyEvent::Pressed {
-                seat_id: sid,
-                chord: ch,
-            },
-            E::StopRepeat => PendingKeyEvent::StopRepeat {
-                seat_id: sid,
-                chord: ch,
-            },
-            E::Released => PendingKeyEvent::Released {
-                seat_id: sid,
-                chord: ch,
-            },
-        };
-        state.bindings.pending_events.push(ev);
+        state
+            .bindings
+            .pending_events
+            .push(PendingKeyEvent::Binding(data.clone(), event));
     }
 );
 

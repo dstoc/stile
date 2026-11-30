@@ -193,19 +193,19 @@ impl DesktopState {
 
             let mut ws = WorkspaceState::new(ws_cp.number, assigned_output);
             ws.evacuated_from = evacuated_from;
-            ws.was_visible_when_parked = if self.outputs.is_empty() {
-                ws_cp.was_visible_when_parked
-            } else {
-                false
-            };
+            ws.was_visible_when_parked = self.outputs.is_empty() && ws_cp.was_visible_when_parked;
 
-            if let Some(root_spec) = &ws_cp.root
-                && let Some(pruned) = prune_spec(root_spec, &live_ids, &mut claimed)
-            {
-                let mut leaf_ids = BTreeMap::new();
-                collect_spec_leaves(&pruned, &mut |wid| {
+            let mut leaf_ids = BTreeMap::new();
+            let root = ws_cp.root.and_then(|root| {
+                prune_spec(root, &mut |wid| {
+                    if !live_ids.contains(wid) || !claimed.insert(wid.to_owned()) {
+                        return false;
+                    }
                     leaf_ids.insert(wid.to_owned(), self.alloc_node_id());
-                });
+                    true
+                })
+            });
+            if let Some(pruned) = root {
                 ws.tree = SplitTree::from_spec(
                     &pruned,
                     &leaf_ids,
@@ -256,13 +256,12 @@ impl DesktopState {
             .into_iter()
             .map(|o| (o.name, o.visible_workspace))
             .collect();
-        let mut out_order: Vec<(String, OutputId)> = self
+        let mut out_order: Vec<_> = self
             .outputs
             .values()
             .map(|o| (o.name.clone(), o.id))
             .collect();
         out_order.sort();
-
         let mut used_visible = BTreeSet::new();
         for (name, oid) in out_order {
             let preferred = cp_vis.get(&name).copied().filter(|&n| n >= 1);
@@ -279,13 +278,12 @@ impl DesktopState {
                 .unwrap_or_else(|| self.lowest_unused_workspace_number());
             used_visible.insert(chosen);
             self.outputs.get_mut(&oid).unwrap().visible_workspace = chosen;
-            if let Some(ws) = self.workspaces.get_mut(&chosen) {
-                ws.assigned_output = Some(oid);
-                ws.evacuated_from = None;
-            } else {
-                self.workspaces
-                    .insert(chosen, WorkspaceState::new(chosen, Some(oid)));
-            }
+            let ws = self
+                .workspaces
+                .entry(chosen)
+                .or_insert_with(|| WorkspaceState::new(chosen, Some(oid)));
+            ws.assigned_output = Some(oid);
+            ws.evacuated_from = None;
         }
 
         for wid in &claimed {
@@ -351,68 +349,30 @@ impl DesktopState {
     }
 }
 
-fn valid_weight(w: Option<f64>) -> Option<f64> {
-    w.filter(|v| v.is_finite() && *v > 0.0)
-}
-
 fn prune_spec(
-    spec: &TreeNodeSpec,
-    live: &BTreeSet<WindowId>,
-    claimed: &mut BTreeSet<WindowId>,
+    mut spec: TreeNodeSpec,
+    claim: &mut impl FnMut(&str) -> bool,
 ) -> Option<TreeNodeSpec> {
-    match spec {
-        TreeNodeSpec::Leaf { window, weight } => {
-            if live.contains(window) && claimed.insert(window.clone()) {
-                Some(TreeNodeSpec::Leaf {
-                    window: window.clone(),
-                    weight: valid_weight(*weight),
-                })
-            } else {
-                None
-            }
-        }
-        TreeNodeSpec::Split {
-            axis,
-            children,
-            weight,
-        } => {
-            let mut kept: Vec<TreeNodeSpec> = children
-                .iter()
-                .filter_map(|ch| prune_spec(ch, live, claimed))
-                .collect();
-            let w = valid_weight(*weight);
-            match kept.len() {
-                0 => None,
-                1 => {
-                    let only = kept.pop().unwrap();
-                    Some(match only {
-                        TreeNodeSpec::Leaf { window, .. } => {
-                            TreeNodeSpec::Leaf { window, weight: w }
-                        }
-                        TreeNodeSpec::Split { axis, children, .. } => TreeNodeSpec::Split {
-                            axis,
-                            children,
-                            weight: w,
-                        },
-                    })
-                }
-                _ => Some(TreeNodeSpec::Split {
-                    axis: *axis,
-                    children: kept,
-                    weight: w,
-                }),
-            }
-        }
-    }
-}
-
-fn collect_spec_leaves<'a>(spec: &'a TreeNodeSpec, f: &mut impl FnMut(&'a str)) {
-    match spec {
-        TreeNodeSpec::Leaf { window, .. } => f(window),
+    let valid_weight = spec.weight().filter(|w| w.is_finite() && *w > 0.0);
+    match &mut spec {
+        TreeNodeSpec::Leaf { window, .. } if !claim(window) => return None,
         TreeNodeSpec::Split { children, .. } => {
-            for ch in children {
-                collect_spec_leaves(ch, f);
+            *children = std::mem::take(children)
+                .into_iter()
+                .filter_map(|child| prune_spec(child, claim))
+                .collect();
+            match children.len() {
+                0 => return None,
+                1 => spec = children.pop().unwrap(),
+                _ => {}
             }
         }
+        _ => {}
     }
+    match &mut spec {
+        TreeNodeSpec::Leaf { weight, .. } | TreeNodeSpec::Split { weight, .. } => {
+            *weight = valid_weight
+        }
+    }
+    Some(spec)
 }

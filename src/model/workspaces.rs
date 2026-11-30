@@ -90,47 +90,35 @@ impl DesktopState {
             self.pending_warp = None;
         }
 
-        let fallback_id = if self.focused_output == Some(id) {
-            self.first_output_by_name()
-        } else {
-            self.focused_output.or_else(|| self.first_output_by_name())
-        };
-
-        if let Some(fb) = fallback_id {
-            for ws in self.workspaces.values_mut() {
-                if ws.assigned_output == Some(id) {
-                    ws.evacuated_from = Some(removed.name.clone());
-                    ws.assigned_output = Some(fb);
-                }
+        let fallback = self
+            .focused_output
+            .filter(|&oid| oid != id)
+            .or_else(|| self.first_output_by_name());
+        for (&num, ws) in &mut self.workspaces {
+            if ws.assigned_output == Some(id) {
+                ws.evacuated_from = Some(removed.name.clone());
+                ws.assigned_output = fallback;
             }
-            if self.focused_output == Some(id) {
-                self.focused_output = Some(fb);
-                // Keep global focus on the same window if the removed output held focus.
-                let removed_had_focused = self
+            if fallback.is_none() && num == removed.visible_workspace {
+                ws.was_visible_when_parked = true;
+            }
+        }
+        if self.focused_output == Some(id) {
+            self.focused_output = fallback;
+            if let Some(out) = fallback.and_then(|oid| self.outputs.get_mut(&oid))
+                && self
                     .focused_window
                     .as_ref()
                     .and_then(|wid| self.windows.get(wid))
-                    .and_then(|r| r.workspace())
-                    == Some(removed.visible_workspace);
-                if removed_had_focused && let Some(fb_out) = self.outputs.get_mut(&fb) {
-                    fb_out.visible_workspace = removed.visible_workspace;
-                }
+                    .and_then(|w| w.workspace())
+                    == Some(removed.visible_workspace)
+            {
+                out.visible_workspace = removed.visible_workspace;
             }
-        } else {
-            // Last output removed: park all workspaces.
-            self.focused_output = None;
-            for (&ws_num, ws) in &mut self.workspaces {
-                if ws.assigned_output == Some(id) {
-                    ws.evacuated_from = Some(removed.name.clone());
-                    ws.assigned_output = None;
-                }
-                if ws_num == removed.visible_workspace {
-                    ws.was_visible_when_parked = true;
-                }
-            }
+        }
+        if fallback.is_none() {
             self.focused_window = None;
         }
-
         self.repair_focus_after_change();
         self.prune_empty_workspaces();
     }
@@ -171,14 +159,12 @@ impl DesktopState {
     }
 
     pub(crate) fn replacement_workspace_for_output(&mut self, oid: OutputId, leaving: u32) -> u32 {
-        let candidates: Vec<u32> = self
-            .workspaces
-            .iter()
-            .filter(|&(&n, ws)| n != leaving && ws.assigned_output == Some(oid))
-            .map(|(&n, _)| n)
-            .collect();
-
-        if let Some(best) = candidates.into_iter().max_by_key(|&n| self.mru_rank(n)) {
+        if let Some(best) = self
+            .output_workspaces_sorted(oid)
+            .into_iter()
+            .filter(|&n| n != leaving)
+            .max_by_key(|&n| self.mru_rank(n))
+        {
             return best;
         }
         let n = self.lowest_unused_workspace_number();
@@ -210,6 +196,38 @@ impl DesktopState {
         }
     }
 
+    fn assign_if_new(&mut self, num: u32, fallback: OutputId) -> OutputId {
+        let ws = self
+            .workspaces
+            .entry(num)
+            .or_insert_with(|| WorkspaceState::new(num, Some(fallback)));
+        ws.evacuated_from = None;
+        ws.assigned_output.unwrap_or(fallback)
+    }
+
+    fn show_on_output(&mut self, workspace: u32, oid: OutputId) {
+        let out = self.outputs.get_mut(&oid).unwrap();
+        out.visible_workspace = workspace;
+        let ws = self.workspaces.get_mut(&workspace).unwrap();
+        ws.assigned_output = Some(oid);
+        ws.evacuated_from = None;
+        for wid in &ws.floats {
+            if let Some(rec) = self.windows.get_mut(wid) {
+                rec.float_rect = rec
+                    .float_rect
+                    .map(|r| clamp_rect_to_usable(r, out.usable_rect));
+            }
+        }
+    }
+
+    fn output_named(&self, name: &str) -> Result<OutputId, String> {
+        self.outputs
+            .values()
+            .find(|o| o.name == name)
+            .map(|o| o.id)
+            .ok_or_else(|| format!("output '{name}' not found"))
+    }
+
     pub fn switch_workspace(&mut self, target: WorkspaceTarget) -> Result<bool, String> {
         let Some(fout) = self.focused_output else {
             return Err("no active output".into());
@@ -226,14 +244,7 @@ impl DesktopState {
             return Ok(false);
         }
 
-        let dest_oid = if let Some(ws) = self.workspaces.get_mut(&dest_num) {
-            ws.evacuated_from = None;
-            ws.assigned_output.unwrap_or(fout)
-        } else {
-            self.workspaces
-                .insert(dest_num, WorkspaceState::new(dest_num, Some(fout)));
-            fout
-        };
+        let dest_oid = self.assign_if_new(dest_num, fout);
 
         if let Some(out) = self.outputs.get_mut(&dest_oid) {
             out.visible_workspace = dest_num;
@@ -265,14 +276,7 @@ impl DesktopState {
             return Ok(false);
         }
 
-        let dest_oid = if let Some(ws) = self.workspaces.get_mut(&dest_num) {
-            ws.evacuated_from = None;
-            ws.assigned_output.unwrap_or(src_oid)
-        } else {
-            self.workspaces
-                .insert(dest_num, WorkspaceState::new(dest_num, Some(src_oid)));
-            src_oid
-        };
+        let dest_oid = self.assign_if_new(dest_num, src_oid);
 
         match self.windows[&fwin].placement {
             Placement::Tiled { node, .. } => {
@@ -307,12 +311,7 @@ impl DesktopState {
             return Err("no active output".into());
         };
         let dest_oid = match (output_name, direction) {
-            (Some(name), None) => self
-                .outputs
-                .values()
-                .find(|o| o.name == name)
-                .map(|o| o.id)
-                .ok_or_else(|| format!("output '{name}' not found"))?,
+            (Some(name), None) => self.output_named(name)?,
             (None, Some(dir)) => match self.neighbor_output_in_direction(src_oid, dir) {
                 Some(oid) => oid,
                 None => return Ok(false),
@@ -331,23 +330,8 @@ impl DesktopState {
         let moved_ws = self.outputs[&src_oid].visible_workspace;
         let replacement = self.replacement_workspace_for_output(src_oid, moved_ws);
 
-        if let Some(ws) = self.workspaces.get_mut(&moved_ws) {
-            ws.assigned_output = Some(dest_oid);
-            ws.evacuated_from = None;
-        }
-
-        let dest_usable = self.outputs[&dest_oid].usable_rect;
-        let float_ids: Vec<String> = self.workspaces[&moved_ws].floats.clone();
-        for wid in float_ids {
-            if let Some(rec) = self.windows.get_mut(&wid)
-                && let Some(rect) = rec.float_rect
-            {
-                rec.float_rect = Some(clamp_rect_to_usable(rect, dest_usable));
-            }
-        }
-
         self.outputs.get_mut(&src_oid).unwrap().visible_workspace = replacement;
-        self.outputs.get_mut(&dest_oid).unwrap().visible_workspace = moved_ws;
+        self.show_on_output(moved_ws, dest_oid);
         self.focused_output = Some(dest_oid);
         self.touch_workspace_mru(moved_ws);
         self.touch_workspace_mru(replacement);
@@ -379,18 +363,7 @@ impl DesktopState {
     ) -> Result<(bool, Option<OutputId>), String> {
         let (oid_a, oid_b) = match pair {
             Some([a, b]) => {
-                let oa = self
-                    .outputs
-                    .values()
-                    .find(|o| o.name == *a)
-                    .map(|o| o.id)
-                    .ok_or_else(|| format!("output '{a}' not found"))?;
-                let ob = self
-                    .outputs
-                    .values()
-                    .find(|o| o.name == *b)
-                    .map(|o| o.id)
-                    .ok_or_else(|| format!("output '{b}' not found"))?;
+                let (oa, ob) = (self.output_named(a)?, self.output_named(b)?);
                 if oa == ob {
                     return Ok((false, self.focused_output));
                 }
@@ -412,33 +385,8 @@ impl DesktopState {
 
         let ws_a = self.outputs[&oid_a].visible_workspace;
         let ws_b = self.outputs[&oid_b].visible_workspace;
-        let usable_a = self.outputs[&oid_a].usable_rect;
-        let usable_b = self.outputs[&oid_b].usable_rect;
-
-        self.outputs.get_mut(&oid_a).unwrap().visible_workspace = ws_b;
-        self.outputs.get_mut(&oid_b).unwrap().visible_workspace = ws_a;
-        if let Some(wsa) = self.workspaces.get_mut(&ws_a) {
-            wsa.assigned_output = Some(oid_b);
-            wsa.evacuated_from = None;
-            for wid in wsa.floats.clone() {
-                if let Some(rec) = self.windows.get_mut(&wid)
-                    && let Some(r) = rec.float_rect
-                {
-                    rec.float_rect = Some(clamp_rect_to_usable(r, usable_b));
-                }
-            }
-        }
-        if let Some(wsb) = self.workspaces.get_mut(&ws_b) {
-            wsb.assigned_output = Some(oid_a);
-            wsb.evacuated_from = None;
-            for wid in wsb.floats.clone() {
-                if let Some(rec) = self.windows.get_mut(&wid)
-                    && let Some(r) = rec.float_rect
-                {
-                    rec.float_rect = Some(clamp_rect_to_usable(r, usable_a));
-                }
-            }
-        }
+        self.show_on_output(ws_a, oid_b);
+        self.show_on_output(ws_b, oid_a);
 
         if self.focused_output == Some(oid_a) {
             self.focused_output = Some(oid_b);
@@ -457,13 +405,12 @@ impl DesktopState {
         dir: Direction,
     ) -> Option<OutputId> {
         let src = self.outputs.get(&src_oid)?.full_rect;
-        let candidates: Vec<(OutputId, Rect)> = self
+        let candidates = self
             .outputs
             .values()
             .filter(|o| o.id != src_oid)
-            .map(|o| (o.id, o.full_rect))
-            .collect();
-        pick_directional_rect(src, dir, &candidates, |id| id.to_string())
+            .map(|o| (o.id, o.full_rect));
+        pick_directional_rect(src, dir, candidates, |id| id.to_string())
     }
 
     pub(crate) fn prune_empty_workspaces(&mut self) {
@@ -495,48 +442,45 @@ pub(crate) fn centered_float_rect(usable: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-pub(crate) fn pick_directional_rect<K: Copy>(
+pub(crate) fn pick_directional_rect<K, T: Ord>(
     src: Rect,
     dir: Direction,
-    candidates: &[(K, Rect)],
-    tie_key: impl Fn(K) -> String,
+    candidates: impl IntoIterator<Item = (K, Rect)>,
+    tie_key: impl Fn(&K) -> T,
 ) -> Option<K> {
     let sc = src.center();
-    let mut best: Option<((u8, i32, i32, String), K)> = None;
-
-    for &(key, r) in candidates {
-        let rc = r.center();
-        let in_dir = match dir {
-            Direction::Left => rc.x < sc.x && r.x < src.x,
-            Direction::Right => rc.x > sc.x && r.right() > src.right(),
-            Direction::Up => rc.y < sc.y && r.y < src.y,
-            Direction::Down => rc.y > sc.y && r.bottom() > src.bottom(),
-        };
-        if !in_dir {
-            continue;
-        }
-        let edge_dist = match dir {
-            Direction::Left => (src.x - r.right()).max(0),
-            Direction::Right => (r.x - src.right()).max(0),
-            Direction::Up => (src.y - r.bottom()).max(0),
-            Direction::Down => (r.y - src.bottom()).max(0),
-        };
-        let (s0, s1, c0, c1) = match dir.axis() {
-            crate::command::Axis::Horizontal => (src.y, src.bottom(), r.y, r.bottom()),
-            crate::command::Axis::Vertical => (src.x, src.right(), r.x, r.right()),
-        };
-        let overlaps = s0 < c1 && c0 < s1;
-        let overlap_rank = if overlaps { 0u8 } else { 1u8 };
-        let perp_dist = if overlaps {
-            0
-        } else {
-            (c0 - s1).max(s0 - c1).max(0)
-        };
-        let rank = (overlap_rank, edge_dist, perp_dist, tie_key(key));
-        if best.as_ref().is_none_or(|(b, _)| rank < *b) {
-            best = Some((rank, key));
-        }
-    }
-
-    best.map(|(_, k)| k)
+    candidates
+        .into_iter()
+        .filter_map(|(key, r)| {
+            let rc = r.center();
+            let in_dir = match dir {
+                Direction::Left => rc.x < sc.x && r.x < src.x,
+                Direction::Right => rc.x > sc.x && r.right() > src.right(),
+                Direction::Up => rc.y < sc.y && r.y < src.y,
+                Direction::Down => rc.y > sc.y && r.bottom() > src.bottom(),
+            };
+            if !in_dir {
+                return None;
+            }
+            let edge_dist = match dir {
+                Direction::Left => (src.x - r.right()).max(0),
+                Direction::Right => (r.x - src.right()).max(0),
+                Direction::Up => (src.y - r.bottom()).max(0),
+                Direction::Down => (r.y - src.bottom()).max(0),
+            };
+            let (s0, s1, c0, c1) = match dir.axis() {
+                crate::command::Axis::Horizontal => (src.y, src.bottom(), r.y, r.bottom()),
+                crate::command::Axis::Vertical => (src.x, src.right(), r.x, r.right()),
+            };
+            let overlaps = s0 < c1 && c0 < s1;
+            let overlap_rank = if overlaps { 0u8 } else { 1u8 };
+            let perp_dist = if overlaps {
+                0
+            } else {
+                (c0 - s1).max(s0 - c1).max(0)
+            };
+            Some(((overlap_rank, edge_dist, perp_dist, tie_key(&key)), key))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, key)| key)
 }

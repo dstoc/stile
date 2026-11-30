@@ -235,8 +235,7 @@ impl Serialize for WorkspaceTarget {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match *self {
             Self::Number(n) => serializer.serialize_u32(n),
-            Self::NextOnOutput => serializer.serialize_str("next-on-output"),
-            Self::PrevOnOutput => serializer.serialize_str("prev-on-output"),
+            _ => serializer.collect_str(self),
         }
     }
 }
@@ -263,36 +262,16 @@ impl std::str::FromStr for WorkspaceTarget {
 
 impl<'de> Deserialize<'de> for WorkspaceTarget {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = WorkspaceTarget;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(
-                    "a positive workspace number or \"next-on-output\" / \"prev-on-output\"",
-                )
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                let n = u32::try_from(v).map_err(|_| E::custom("workspace number overflow"))?;
-                if n == 0 {
-                    return Err(E::custom("workspace number must be >= 1"));
-                }
-                Ok(WorkspaceTarget::Number(n))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v <= 0 {
-                    return Err(E::custom("workspace number must be >= 1"));
-                }
-                self.visit_u64(v as u64)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-                s.parse().map_err(E::custom)
-            }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Target {
+            Number(std::num::NonZeroU32),
+            Text(String),
         }
-        deserializer.deserialize_any(Visitor)
+        match Target::deserialize(deserializer)? {
+            Target::Number(n) => Ok(Self::Number(n.get())),
+            Target::Text(s) => s.parse().map_err(serde::de::Error::custom),
+        }
     }
 }
 
@@ -359,110 +338,105 @@ impl TreeNodeSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, clap::Subcommand)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Get {
-        what: QueryKind,
-    },
-    Focus {
-        direction: Direction,
-    },
-    FocusWindow {
-        window: String,
-    },
-    FocusLayer {
-        layer: LayerTarget,
-    },
-    Move {
-        direction: Direction,
-    },
-    Split {
-        axis: SplitOp,
-    },
-    SplitNext {
-        axis: Axis,
-    },
+    /// Query current window manager state as JSON.
+    Get { what: QueryKind },
+    #[command(skip)]
+    Focus { direction: Direction },
+    #[command(skip)]
+    FocusWindow { window: String },
+    #[command(skip)]
+    FocusLayer { layer: LayerTarget },
+    /// Move the focused window in a direction.
+    Move { direction: Direction },
+    #[command(skip)]
+    Split { axis: SplitOp },
+    #[command(skip)]
+    SplitNext { axis: Axis },
+    /// Control floating state.
     Floating {
         #[serde(default)]
+        #[arg(value_enum, default_value_t)]
         mode: ToggleMode,
-        #[serde(default)]
+        #[arg(long)]
         window: Option<String>,
     },
+    /// Control fullscreen state.
     Fullscreen {
         #[serde(default)]
+        #[arg(value_enum, default_value_t)]
         mode: ToggleMode,
-        #[serde(default)]
+        #[arg(long)]
         window: Option<String>,
     },
+    /// Close the focused or specified window.
     Close {
-        #[serde(default)]
+        #[arg(long)]
         window: Option<String>,
     },
-    Workspace {
-        target: WorkspaceTarget,
-    },
+    #[command(skip)]
+    Workspace { target: WorkspaceTarget },
+    #[command(skip)]
     MoveToWorkspace {
         target: WorkspaceTarget,
         #[serde(default)]
         follow: bool,
     },
+    #[command(skip)]
     WorkspaceMoveToOutput {
-        #[serde(default)]
         output: Option<String>,
-        #[serde(default)]
         direction: Option<Direction>,
     },
-    OutputFocus {
-        direction: Direction,
-    },
-    OutputsSwapWorkspaces {
-        #[serde(default)]
-        outputs: Option<[String; 2]>,
-    },
+    #[command(skip)]
+    OutputFocus { direction: Direction },
+    #[command(skip)]
+    OutputsSwapWorkspaces { outputs: Option<[String; 2]> },
+    #[command(skip)]
     OutputPower {
         mode: PowerMode,
-        #[serde(default)]
         output: Option<String>,
     },
-    OutputConfigure {
-        output: OutputConfigPatch,
-    },
-    OutputsConfigure {
-        outputs: Vec<OutputConfigPatch>,
-    },
+    #[command(skip)]
+    OutputConfigure { output: OutputConfigPatch },
+    #[command(skip)]
+    OutputsConfigure { outputs: Vec<OutputConfigPatch> },
+    /// Toggle, stash, or restore the global floating stash.
     Floats {
         #[serde(default)]
+        #[arg(value_enum, default_value_t)]
         mode: FloatsOp,
     },
+    #[command(skip)]
     CursorWarp {
         #[serde(default)]
         target: WarpTarget,
     },
-    WindowGeometry {
-        window: String,
-        rect: Rect,
-    },
+    #[command(skip)]
+    WindowGeometry { window: String, rect: Rect },
+    #[command(skip)]
     TreeSet {
-        #[serde(default)]
         workspace: Option<u32>,
         root: TreeNodeSpec,
     },
+    #[command(skip)]
     BindingsPassthrough {
         #[serde(default)]
         mode: ToggleMode,
     },
-    Spawn {
-        argv: Vec<String>,
-    },
-    Subscribe {
-        topics: Vec<SubscribeTopic>,
-    },
+    #[command(skip)]
+    Spawn { argv: Vec<String> },
+    /// Subscribe to ordered revisioned state events.
+    Subscribe { topics: Vec<SubscribeTopic> },
+    /// Reload configuration live.
     Reload {},
+    #[command(skip)]
     Restart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary: Option<String>,
     },
+    /// Exit the River Wayland session cleanly.
     Exit {},
 }
 
