@@ -240,7 +240,10 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
         ));
     }
 
-    let mod_mask = parse_primary_mod(&raw.mod_key)?;
+    let primary = raw.mod_key.trim().to_ascii_lowercase();
+    let mod_mask = primary_bit(&primary).ok_or_else(|| {
+        format!("invalid primary mod '{primary}' (expected Super/Mod4, Alt/Mod1, Mod3, or Mod5)")
+    })?;
 
     for (name, value) in [
         ("repeat_rate", raw.keyboard.repeat_rate),
@@ -283,7 +286,7 @@ pub fn validate_config(raw: Config) -> Result<ValidatedConfig, String> {
     }
 
     let bindings = resolve_bindings(&raw.bindings, mod_mask, raw.keyboard.warp)?;
-    let compiled_keymap = compile_xkb_keymap(&raw.keyboard)?;
+    let compiled_keymap = raw.keyboard.custom_keymap()?;
 
     Ok(ValidatedConfig {
         raw,
@@ -345,15 +348,14 @@ fn resolve_bindings(
             }
         }
     }
-    if let Some(name) = raw.passthrough_chord.as_deref() {
+    let recovery = raw
+        .passthrough_chord
+        .as_deref()
+        .or_else(|| (!bindings.values().any(|b| b.passthrough)).then_some("Mod+Shift+Escape"));
+    if let Some(name) = recovery {
         let chord = parse_key_chord(name, mod_mask)
             .map_err(|e| format!("bindings.passthrough_chord '{name}': {e}"))?;
         bindings.entry(chord).or_default().passthrough = true;
-    } else if !bindings.values().any(|b| b.passthrough) {
-        bindings
-            .entry(parse_key_chord("Mod+Shift+Escape", mod_mask)?)
-            .or_default()
-            .passthrough = true;
     }
     Ok(bindings)
 }
@@ -390,46 +392,36 @@ pub(crate) fn validate_output_patches(outputs: &[OutputConfigPatch]) -> Result<(
     Ok(())
 }
 
-fn parse_primary_mod(name: &str) -> Result<u32, String> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "super" | "logo" | "mod4" => Ok(MOD_MOD4),
-        "alt" | "mod1" => Ok(MOD_MOD1),
-        "mod3" => Ok(MOD_MOD3),
-        "mod5" => Ok(MOD_MOD5),
-        other => Err(format!(
-            "invalid primary mod '{other}' (expected Super/Mod4, Alt/Mod1, Mod3, or Mod5)"
-        )),
+fn primary_bit(name: &str) -> Option<u32> {
+    match name {
+        "super" | "logo" | "mod4" => Some(MOD_MOD4),
+        "alt" | "mod1" => Some(MOD_MOD1),
+        "mod3" => Some(MOD_MOD3),
+        "mod5" => Some(MOD_MOD5),
+        _ => None,
     }
 }
 
-fn parse_modifiers(parts: &[&str], mod_mask: u32) -> Result<u32, String> {
-    let mut mask = 0u32;
-    for &part in parts {
-        let bit = match part.trim().to_ascii_lowercase().as_str() {
+fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
+    let mut parts = raw.split('+').map(str::trim);
+    let key = parts.next_back().unwrap_or_default();
+    if key.is_empty() || parts.clone().any(str::is_empty) {
+        return Err("empty chord component".into());
+    }
+    let mut mask = 0;
+    for part in parts {
+        let bit = match part.to_ascii_lowercase().as_str() {
             "mod" => mod_mask,
             "shift" => MOD_SHIFT,
             "ctrl" | "control" => MOD_CTRL,
-            "alt" | "mod1" => MOD_MOD1,
-            "mod3" => MOD_MOD3,
-            "super" | "logo" | "mod4" => MOD_MOD4,
-            "mod5" => MOD_MOD5,
-            other => return Err(format!("unknown modifier '{other}'")),
+            other => primary_bit(other).ok_or_else(|| format!("unknown modifier '{other}'"))?,
         };
         if mask & bit != 0 {
             return Err(format!("duplicate modifier '{part}' in chord"));
         }
         mask |= bit;
     }
-    Ok(mask)
-}
-
-fn split_chord(raw: &str, mod_mask: u32) -> Result<(u32, &str), String> {
-    let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
-    if parts.contains(&"") {
-        return Err("empty chord component".into());
-    }
-    let (&last, mod_parts) = parts.split_last().unwrap();
-    Ok((parse_modifiers(mod_parts, mod_mask)?, last))
+    Ok((mask, key))
 }
 
 pub fn parse_key_chord(raw: &str, mod_mask: u32) -> Result<KeyChord, String> {
@@ -467,24 +459,25 @@ pub fn parse_pointer_chord(raw: &str, mod_mask: u32) -> Result<PointerChord, Str
     Ok(PointerChord { modifiers, button })
 }
 
-fn compile_xkb_keymap(kb: &KeyboardConfig) -> Result<Option<String>, String> {
-    let any_xkb = kb.xkb_rules.is_some()
-        || kb.xkb_model.is_some()
-        || kb.xkb_layout.is_some()
-        || kb.xkb_variant.is_some()
-        || kb.xkb_options.is_some();
-    if !any_xkb {
-        return Ok(None);
+impl KeyboardConfig {
+    fn custom_keymap(&self) -> Result<Option<String>, String> {
+        let any_xkb = self.xkb_rules.is_some()
+            || self.xkb_model.is_some()
+            || self.xkb_layout.is_some()
+            || self.xkb_variant.is_some()
+            || self.xkb_options.is_some();
+        any_xkb.then(|| self.compile_keymap()).transpose()
     }
 
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let keymap = xkb::Keymap::new_from_names(
+    pub(crate) fn compile_keymap(&self) -> Result<String, String> {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
         &ctx,
-        kb.xkb_rules.as_deref().unwrap_or(""),
-        kb.xkb_model.as_deref().unwrap_or(""),
-        kb.xkb_layout.as_deref().unwrap_or(""),
-        kb.xkb_variant.as_deref().unwrap_or(""),
-        kb.xkb_options.clone(),
+        self.xkb_rules.as_deref().unwrap_or(""),
+        self.xkb_model.as_deref().unwrap_or(""),
+        self.xkb_layout.as_deref().unwrap_or(""),
+        self.xkb_variant.as_deref().unwrap_or(""),
+        self.xkb_options.clone(),
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
     .ok_or_else(|| {
@@ -492,5 +485,6 @@ fn compile_xkb_keymap(kb: &KeyboardConfig) -> Result<Option<String>, String> {
             .to_owned()
     })?;
 
-    Ok(Some(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)))
+        Ok(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
+    }
 }

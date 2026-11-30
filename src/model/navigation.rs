@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::command::{Axis, Direction, DropEdge, LayerTarget, Rect, SplitOp, TreeNodeSpec};
-use crate::model::tree::{NodeId, NodeKind, SplitTree, WindowId};
+use crate::model::tree::{NodeId, SplitTree, WindowId};
 use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable, pick_directional_rect};
 use crate::model::{DesktopState, Placement};
 
@@ -34,13 +34,7 @@ impl DesktopState {
     }
 
     pub(crate) fn focus_window_by_id(&mut self, wid: &str) -> Result<bool, String> {
-        let rec = self
-            .windows
-            .get(wid)
-            .ok_or_else(|| format!("window '{wid}' not found"))?;
-        let ws_num = rec
-            .workspace()
-            .ok_or_else(|| format!("window '{wid}' is stashed"))?;
+        let (_, ws_num) = self.placed_window(wid)?;
         let changed = self.focused_window.as_deref() != Some(wid);
         self.exit_unrelated_fullscreen_if_needed(ws_num, wid);
         self.focus_window_direct(wid);
@@ -243,29 +237,14 @@ impl DesktopState {
             unreachable!()
         };
 
-        if let Some(parent_id) = self.workspaces[&ws_num]
+        if self
+            .workspaces
+            .get_mut(&ws_num)
+            .unwrap()
             .tree
-            .node(leaf)
-            .and_then(|n| n.parent)
-            && let NodeKind::Split { axis, children } =
-                &self.workspaces[&ws_num].tree.nodes[&parent_id].kind
-            && *axis == dir.axis()
-            && let Some(pos) = children.iter().position(|c| c.node == leaf)
+            .move_sibling(leaf, dir)
         {
-            let adj = if dir.is_positive() {
-                (pos + 1 < children.len()).then_some(pos + 1)
-            } else {
-                pos.checked_sub(1)
-            };
-            if let Some(adj_pos) = adj {
-                let adj_node = children[adj_pos].node;
-                self.workspaces
-                    .get_mut(&ws_num)
-                    .unwrap()
-                    .tree
-                    .swap_nodes(leaf, adj_node)?;
-                return Ok(true);
-            }
+            return Ok(true);
         }
 
         let usable = self.workspace_usable_rect(ws_num);
@@ -321,10 +300,7 @@ impl DesktopState {
             .ok_or_else(|| format!("workspace {dst} not found"))?;
         let anchor = match drop {
             Some((target, edge)) => {
-                if !matches!(
-                    ws.tree.node(target).map(|n| &n.kind),
-                    Some(NodeKind::Leaf { .. })
-                ) {
+                if ws.tree.node(target).and_then(|n| n.window()).is_none() {
                     return Err(format!("node {} is not a leaf", target.0));
                 }
                 if src == dst && edge == DropEdge::Center {
@@ -374,27 +350,11 @@ impl DesktopState {
         let Placement::Tiled { workspace, node } = self.windows[fwin].placement else {
             return false;
         };
-        let Some(split_id) = self.workspaces[&workspace]
-            .tree
-            .node(node)
-            .and_then(|n| n.parent)
-        else {
+        let tree = &mut self.workspaces.get_mut(&workspace).unwrap().tree;
+        let Some(axis) = tree.parent_axis_mut(node) else {
             let cur = self.next_split_axis.unwrap_or(Axis::Horizontal);
             self.next_split_axis = Some(apply_split_op(op, cur));
             return true;
-        };
-
-        let NodeKind::Split { axis, .. } = &mut self
-            .workspaces
-            .get_mut(&workspace)
-            .unwrap()
-            .tree
-            .nodes
-            .get_mut(&split_id)
-            .unwrap()
-            .kind
-        else {
-            return false;
         };
         let new_axis = apply_split_op(op, *axis);
         if *axis == new_axis {

@@ -2,10 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Seek, Write};
 use std::os::fd::AsFd;
 
+use crate::protocol::river_window_management_v1::river_seat_v1::RiverSeatV1;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-use wayland_client::backend::ObjectId;
 use wayland_client::{Proxy, QueueHandle, WEnum};
-use xkbcommon::xkb;
 
 use crate::config::{ClickMethod as CfgClickMethod, TapButtonMap as CfgButtonMap, ValidatedConfig};
 use crate::protocol::river_input_management_v1::{
@@ -85,7 +84,7 @@ impl InputController {
     pub fn apply_config(
         &mut self,
         cfg: &ValidatedConfig,
-        seats: &mut HashMap<ObjectId, SeatProxyEntry>,
+        seats: &mut HashMap<RiverSeatV1, SeatProxyEntry>,
         qh: &QueueHandle<RiverApp>,
     ) {
         self.sync_keymap(cfg, qh);
@@ -96,9 +95,9 @@ impl InputController {
         for (proxy, dev) in &mut self.libinput_devices {
             dev.apply_touchpad(proxy, cfg, qh);
         }
-        for seat in seats.values_mut() {
+        for (proxy, seat) in seats {
             if !seat.removed {
-                seat.apply_cursor(cfg);
+                seat.apply_cursor(proxy, cfg);
             }
         }
     }
@@ -116,20 +115,13 @@ impl InputController {
         let text = if let Some(text) = want {
             text
         } else {
-            let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-            let Some(km) = xkb::Keymap::new_from_names(
-                &ctx,
-                "",
-                "",
-                "",
-                "",
-                None,
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            ) else {
-                tracing::warn!("failed to compile default XKB keymap on reload");
-                return;
-            };
-            default_text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+            match cfg.raw.keyboard.compile_keymap() {
+                Ok(text) => default_text = text,
+                Err(e) => {
+                    tracing::warn!("failed to compile default XKB keymap on reload: {e}");
+                    return;
+                }
+            }
             &default_text
         };
         match create_sealed_keymap_fd(text) {
@@ -191,8 +183,8 @@ impl LibinputDeviceEntry {
 }
 
 impl SeatProxyEntry {
-    pub(crate) fn apply_cursor(&mut self, cfg: &ValidatedConfig) {
-        if self.proxy.version() < 2 {
+    pub(crate) fn apply_cursor(&mut self, proxy: &RiverSeatV1, cfg: &ValidatedConfig) {
+        if proxy.version() < 2 {
             return;
         }
         let cursor = &cfg.raw.cursor;
@@ -201,7 +193,7 @@ impl SeatProxyEntry {
             .as_ref()
             .map(|theme| (theme.clone(), cursor.size));
         if self.applied_cursor != want {
-            self.proxy.set_xcursor_theme(
+            proxy.set_xcursor_theme(
                 cursor.theme.as_deref().unwrap_or("default").to_owned(),
                 cursor.size,
             );

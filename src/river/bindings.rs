@@ -1,16 +1,13 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
+use calloop::RegistrationToken;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{LoopHandle, RegistrationToken};
-use wayland_client::backend::ObjectId;
-use wayland_client::{Proxy, QueueHandle, WEnum};
+use wayland_client::{Proxy, WEnum};
 use xkbcommon::xkb;
 
 use crate::command::Rect;
 use crate::config::{
     KeyChord, MOD_CTRL, MOD_MOD1, MOD_MOD3, MOD_MOD4, MOD_MOD5, MOD_SHIFT, ResolvedKeyBinding,
-    ValidatedConfig,
 };
 use crate::protocol::river_layer_shell_v1::{
     river_layer_shell_output_v1::{self, RiverLayerShellOutputV1},
@@ -18,7 +15,7 @@ use crate::protocol::river_layer_shell_v1::{
     river_layer_shell_v1::RiverLayerShellV1,
 };
 use crate::protocol::river_window_management_v1::river_output_v1::RiverOutputV1;
-use crate::protocol::river_window_management_v1::river_seat_v1::Modifiers;
+use crate::protocol::river_window_management_v1::river_seat_v1::{Modifiers, RiverSeatV1};
 use crate::protocol::river_xkb_bindings_v1::{
     river_xkb_binding_v1::{self, RiverXkbBindingV1},
     river_xkb_bindings_seat_v1::{self, RiverXkbBindingsSeatV1},
@@ -46,46 +43,32 @@ pub struct BindingSlot {
     pub held_release: Option<ResolvedKeyBinding>,
 }
 
-#[derive(Debug)]
-pub enum PendingKeyEvent {
-    Binding((ObjectId, KeyChord), river_xkb_binding_v1::Event),
-    ModifiersUpdate(u32),
-}
+pub type BindingId = (RiverSeatV1, KeyChord);
 
 #[derive(Debug)]
-pub struct ActiveRepeat {
-    pub gen_id: u64,
-    pub seat_id: ObjectId,
-    pub chord: KeyChord,
-    pub token: RegistrationToken,
+pub enum PendingKeyEvent {
+    Binding(BindingId, river_xkb_binding_v1::Event),
+    ModifiersUpdate(u32),
 }
 
 #[derive(Default)]
 pub struct BindingsController {
     pub global: Option<RiverXkbBindingsV1>,
     pub pending_events: Vec<PendingKeyEvent>,
-    pub active_repeat: Option<ActiveRepeat>,
-    pub(crate) next_repeat_gen: u64,
+    pub active_repeat: Option<(BindingId, RegistrationToken)>,
 }
 
-impl BindingsController {
-    pub fn reconcile(
-        &mut self,
-        seats: &mut HashMap<ObjectId, SeatProxyEntry>,
-        cfg: &ValidatedConfig,
-        locked: bool,
-        passthrough: bool,
-        grab_active: bool,
-        qh: &QueueHandle<RiverApp>,
-    ) {
-        let Some(xb) = &self.global else {
+impl RiverApp {
+    pub(super) fn reconcile_keys(&mut self) {
+        let Some(xb) = &self.bindings.global else {
             return;
         };
+        let cfg = &self.state.config;
+        let grab_active = self.active_grab.is_some();
         let esc = escape_chord();
-
-        for (sid, seat) in seats {
+        for (sid, seat) in &mut self.seats {
             if xb.version() >= 2 && seat.kb_seat.is_none() {
-                let kb_seat = xb.get_seat(&seat.proxy, qh, sid.clone());
+                let kb_seat = xb.get_seat(sid, &self.qh, sid.clone());
                 if kb_seat.version() >= 3 {
                     kb_seat.modifiers_watch(Modifiers::from_bits_truncate(WATCHED_MOD_BITS));
                 }
@@ -96,10 +79,10 @@ impl BindingsController {
                     .entry(chord.clone())
                     .or_insert_with(|| BindingSlot {
                         proxy: xb.get_xkb_binding(
-                            &seat.proxy,
+                            sid,
                             chord.keysym,
                             Modifiers::from_bits_truncate(chord.modifiers),
-                            qh,
+                            &self.qh,
                             (sid.clone(), chord.clone()),
                         ),
                         enabled: false,
@@ -111,9 +94,11 @@ impl BindingsController {
                 let binding = cfg.bindings.get(chord);
                 let active_esc = grab_active && *chord == esc;
                 let configured = binding.is_some() || active_esc;
-                let want = !locked
+                let want = !self.state.locked
                     && configured
-                    && (!passthrough || active_esc || binding.is_some_and(|b| b.passthrough));
+                    && (!self.state.passthrough
+                        || active_esc
+                        || binding.is_some_and(|b| b.passthrough));
                 if slot.enabled != want {
                     if want {
                         slot.proxy.enable();
@@ -122,9 +107,7 @@ impl BindingsController {
                     }
                     slot.enabled = want;
                 }
-                let keep = configured
-                    || slot.held
-                    || slot.held_release.as_ref().is_some_and(|b| b.cleanup);
+                let keep = configured || slot.held;
                 if !keep {
                     slot.proxy.destroy();
                 }
@@ -133,37 +116,14 @@ impl BindingsController {
         }
     }
 
-    pub fn cancel_repeat(&mut self, loop_handle: &LoopHandle<'static, RiverApp>) {
-        self.next_repeat_gen = self.next_repeat_gen.wrapping_add(1);
-        if let Some(rep) = self.active_repeat.take() {
-            loop_handle.remove(rep.token);
+    pub(super) fn cancel_repeat(&mut self) {
+        if let Some((_, token)) = self.bindings.active_repeat.take() {
+            self.loop_handle.remove(token);
         }
     }
 
-    pub fn cancel_repeat_if_matching(
-        &mut self,
-        seat_id: &ObjectId,
-        chord: &KeyChord,
-        loop_handle: &LoopHandle<'static, RiverApp>,
-    ) {
-        if self
-            .active_repeat
-            .as_ref()
-            .is_some_and(|r| &r.seat_id == seat_id && &r.chord == chord)
-        {
-            self.cancel_repeat(loop_handle);
-        }
-    }
-}
-
-impl RiverApp {
-    pub(super) fn start_repeat(
-        &mut self,
-        seat_id: ObjectId,
-        chord: KeyChord,
-        binding: ResolvedKeyBinding,
-    ) {
-        self.bindings.cancel_repeat(&self.loop_handle);
+    pub(super) fn start_repeat(&mut self, key: BindingId, binding: ResolvedKeyBinding) {
+        self.cancel_repeat();
         let keyboard = &self.state.config.raw.keyboard;
         let rate = keyboard.repeat_rate;
         if rate == Some(0) {
@@ -177,32 +137,19 @@ impl RiverApp {
         let interval = Duration::from_millis(rate.map_or(DEFAULT_REPEAT_INTERVAL_MS, |r| {
             (1000 / r.max(1) as u64).max(1)
         }));
-        let gen_id = self.bindings.next_repeat_gen;
         if let Ok(token) =
             self.loop_handle
                 .insert_source(Timer::from_duration(delay), move |_, _, app| {
-                    let ok = app
-                        .bindings
-                        .active_repeat
-                        .as_ref()
-                        .is_some_and(|r| r.gen_id == gen_id);
-                    if !ok || app.state.locked || app.state.passthrough {
+                    if app.state.locked || app.state.passthrough {
                         return TimeoutAction::Drop;
                     }
-                    app.pending_actions.push(PendingManageAction::KeyRepeat {
-                        command: binding.command.clone(),
-                        warp: binding.warp,
-                    });
+                    app.pending_actions
+                        .push(PendingManageAction::KeyRepeat(binding.clone()));
                     app.wm.manage_dirty();
                     TimeoutAction::ToDuration(interval)
                 })
         {
-            self.bindings.active_repeat = Some(ActiveRepeat {
-                gen_id,
-                seat_id,
-                chord,
-                token,
-            });
+            self.bindings.active_repeat = Some((key, token));
         }
     }
 
@@ -222,7 +169,7 @@ impl RiverApp {
     }
 
     pub(crate) fn drain_armed_cleanups(&mut self) {
-        self.bindings.cancel_repeat(&self.loop_handle);
+        self.cancel_repeat();
         let cleanups = self
             .seats
             .values_mut()
@@ -234,7 +181,7 @@ impl RiverApp {
 }
 
 impl SeatProxyEntry {
-    pub(crate) fn destroy(self) -> Vec<ResolvedKeyBinding> {
+    pub(crate) fn destroy(self, proxy: &RiverSeatV1) -> Vec<ResolvedKeyBinding> {
         let cleanups = self
             .slots
             .into_values()
@@ -252,7 +199,7 @@ impl SeatProxyEntry {
         for (_, binding) in self.pointer_bindings {
             binding.destroy();
         }
-        self.proxy.destroy();
+        proxy.destroy();
         cleanups
     }
 }
@@ -283,7 +230,7 @@ river_dispatch!(
 
 river_dispatch!(
     RiverLayerShellSeatV1,
-    ObjectId,
+    RiverSeatV1,
     |state, _p, event, sid, _qh| {
         use river_layer_shell_seat_v1::Event as E;
         let Some(entry) = state.seats.get_mut(sid) else {
@@ -300,7 +247,7 @@ river_dispatch!(
 
 river_dispatch!(
     RiverXkbBindingsSeatV1,
-    ObjectId,
+    RiverSeatV1,
     |state, _p, event, _sid, _qh| {
         if let river_xkb_bindings_seat_v1::Event::ModifiersUpdate {
             new: WEnum::Value(new_mods),
@@ -317,7 +264,7 @@ river_dispatch!(
 
 river_dispatch!(
     RiverXkbBindingV1,
-    (ObjectId, KeyChord),
+    (RiverSeatV1, KeyChord),
     |state, _p, event, data, _qh| {
         state
             .bindings

@@ -675,6 +675,24 @@ fn accumulating_stash_across_workspaces_and_stashed_transient() {
 }
 
 #[test]
+fn learning_a_stashed_parent_unlinks_the_previous_tile() {
+    let mut s = setup_two_outputs();
+    s.add_window("parent".into(), Some("google-chrome".into()), None, None);
+    s.apply_command(
+        &Command::Floats {
+            mode: FloatsOp::Stash,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.add_window("child".into(), None, None, None);
+    s.update_window_metadata("child", None, None, Some("parent".into()));
+    assert_eq!(s.stash, ["parent", "child"]);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
 fn directional_focus_wrapping_and_monitor_swap_warp() {
     let mut s = setup_two_outputs();
     s.add_window("l1".into(), None, None, None);
@@ -705,10 +723,7 @@ fn directional_focus_wrapping_and_monitor_swap_warp() {
     assert_eq!(s.outputs[&2].visible_workspace, 1);
     assert_eq!(s.focused_output, Some(2));
     assert_eq!(s.focused_window.as_deref(), Some("l1"));
-    assert_eq!(
-        s.pending_warp.as_ref().map(|w| &w.goal),
-        Some(&WarpGoal::OutputCenter(2))
-    );
+    assert_eq!(s.pending_warp.as_ref(), Some(&WarpGoal::OutputCenter(2)));
     let warp_pt = s.take_ready_warp_target().unwrap();
     assert_eq!(warp_pt, Rect::new(1920, 0, 1280, 1024).center());
     common::check_invariants(&s).unwrap();
@@ -1188,20 +1203,14 @@ floating = true
 
     // Visible tiled window schedules warp to its tiled center.
     s.add_window("t1".into(), None, None, None);
-    assert_eq!(
-        s.pending_warp.as_ref().map(|w| &w.goal),
-        Some(&WarpGoal::FocusedWindow)
-    );
+    assert_eq!(s.pending_warp.as_ref(), Some(&WarpGoal::FocusedWindow));
     let plan = s.compute_frame_plan();
     let t1_rect = plan.windows.iter().find(|w| w.window == "t1").unwrap().rect;
     assert_eq!(s.take_ready_warp_target(), Some(t1_rect.center()));
 
     // Visible floating window schedules warp to its float rect center.
     s.add_window("f1".into(), Some("google-chrome".into()), None, None);
-    assert_eq!(
-        s.pending_warp.as_ref().map(|w| &w.goal),
-        Some(&WarpGoal::FocusedWindow)
-    );
+    assert_eq!(s.pending_warp.as_ref(), Some(&WarpGoal::FocusedWindow));
     let f1_rect = s.windows["f1"].float_rect.unwrap();
     assert_eq!(s.take_ready_warp_target(), Some(f1_rect.center()));
 

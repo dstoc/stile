@@ -24,14 +24,20 @@ pub struct TilingAnchor {
     pub axis: Option<Axis>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Placement {
-    Tiled { workspace: u32, node: NodeId },
-    Floating { workspace: u32 },
+    Tiled {
+        workspace: u32,
+        node: NodeId,
+    },
+    Floating {
+        workspace: u32,
+    },
+    #[default]
     Stashed,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct WindowRecord {
     pub id: WindowId,
     pub app_id: Option<String>,
@@ -48,31 +54,6 @@ pub struct WindowRecord {
 }
 
 impl WindowRecord {
-    pub fn new(
-        id: WindowId,
-        app_id: Option<String>,
-        title: Option<String>,
-        parent: Option<WindowId>,
-        placement: Placement,
-        float_rect: Option<Rect>,
-    ) -> Self {
-        let rules_applied = app_id.is_some();
-        Self {
-            id,
-            app_id,
-            title,
-            parent,
-            placement,
-            float_rect,
-            tiling_anchor: None,
-            desired_fullscreen: false,
-            observed_dimensions: None,
-            min_size: (0, 0),
-            max_size: (0, 0),
-            rules_applied,
-        }
-    }
-
     pub fn workspace(&self) -> Option<u32> {
         match self.placement {
             Placement::Tiled { workspace, .. } | Placement::Floating { workspace } => {
@@ -98,7 +79,7 @@ impl WindowRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct WorkspaceState {
     pub number: u32,
     pub assigned_output: Option<OutputId>,
@@ -116,11 +97,18 @@ impl WorkspaceState {
         Self {
             number,
             assigned_output,
-            evacuated_from: None,
-            was_visible_when_parked: false,
-            tree: SplitTree::default(),
-            floats: Vec::new(),
-            focus_history: Vec::new(),
+            ..Self::default()
+        }
+    }
+
+    fn remove_member(&mut self, wid: &str, placement: &Placement) {
+        self.focus_history.retain(|w| w != wid);
+        match placement {
+            Placement::Tiled { node, .. } => {
+                let _ = self.tree.remove_leaf(*node);
+            }
+            Placement::Floating { .. } => self.floats.retain(|w| w != wid),
+            Placement::Stashed => {}
         }
     }
 
@@ -142,11 +130,6 @@ pub struct OutputState {
 pub enum WarpGoal {
     FocusedWindow,
     OutputCenter(OutputId),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingWarp {
-    pub goal: WarpGoal,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -190,7 +173,7 @@ pub struct DesktopState {
     pub grab_active: bool,
     pub active_modifiers: u32,
     pub hover: HoverState,
-    pub pending_warp: Option<PendingWarp>,
+    pub pending_warp: Option<WarpGoal>,
     pub revision: u64,
     next_node_id: u64,
     workspace_mru: Vec<u32>,

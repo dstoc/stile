@@ -1,4 +1,5 @@
 use std::fmt;
+use wayland_client::protocol::wl_output::Transform;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -54,13 +55,93 @@ pub struct Point {
     pub y: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
+// These values share one naming convention in CLI arguments, IPC and config files.
+macro_rules! command_keywords {
+    ($( $(#[$extra:meta])* pub enum $name:ident $variants:tt )+) => {
+        $(
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+            #[serde(rename_all = "snake_case")]
+            $(#[$extra])*
+            pub enum $name $variants
+        )+
+    };
+}
+
+command_keywords! {
+    pub enum Direction {
+        Left,
+        Right,
+        Up,
+        Down,
+    }
+
+    pub enum Axis {
+        Horizontal,
+        Vertical,
+    }
+
+    pub enum SplitOp {
+        Horizontal,
+        Vertical,
+        Toggle,
+    }
+
+    #[derive(Default)]
+    pub enum ToggleMode {
+        #[default]
+        Toggle,
+        On,
+        Off,
+    }
+
+    pub enum LayerTarget {
+        Tiled,
+        Floating,
+        Other,
+    }
+
+    #[derive(Default)]
+    pub enum FloatsOp {
+        #[default]
+        Toggle,
+        Stash,
+        Restore,
+    }
+
+    pub enum PowerMode {
+        On,
+        Off,
+    }
+
+    #[derive(Default)]
+    pub enum WarpTarget {
+        #[default]
+        Focused,
+    }
+
+    pub enum QueryKind {
+        State,
+        Windows,
+        Workspaces,
+        Outputs,
+        Tree,
+        Focused,
+        Floats,
+        Config,
+        Capabilities,
+    }
+
+    #[derive(PartialOrd, Ord)]
+    pub enum SubscribeTopic {
+        Focus,
+        Workspace,
+        Output,
+        Window,
+        Modifiers,
+        Lock,
+        Passthrough,
+        Config,
+    }
 }
 
 impl Direction {
@@ -76,13 +157,6 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Axis {
-    Horizontal,
-    Vertical,
-}
-
 impl Axis {
     pub const fn toggled(self) -> Self {
         match self {
@@ -90,60 +164,6 @@ impl Axis {
             Self::Vertical => Self::Horizontal,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum SplitOp {
-    Horizontal,
-    Vertical,
-    Toggle,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ToggleMode {
-    #[default]
-    Toggle,
-    On,
-    Off,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerTarget {
-    Tiled,
-    Floating,
-    Other,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FloatsOp {
-    #[default]
-    Toggle,
-    Stash,
-    Restore,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum PowerMode {
-    On,
-    Off,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum WarpTarget {
-    #[default]
-    Focused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,63 +175,25 @@ pub enum DropEdge {
     Bottom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum QueryKind {
-    State,
-    Windows,
-    Workspaces,
-    Outputs,
-    Tree,
-    Focused,
-    Floats,
-    Config,
-    Capabilities,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    clap::ValueEnum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SubscribeTopic {
-    Focus,
-    Workspace,
-    Output,
-    Window,
-    Modifiers,
-    Lock,
-    Passthrough,
-    Config,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
 pub enum OutputTransform {
     #[serde(rename = "normal")]
-    Normal,
+    Normal = Transform::Normal as u32,
     #[serde(rename = "90")]
-    Rotate90,
+    Rotate90 = Transform::_90 as u32,
     #[serde(rename = "180")]
-    Rotate180,
+    Rotate180 = Transform::_180 as u32,
     #[serde(rename = "270")]
-    Rotate270,
+    Rotate270 = Transform::_270 as u32,
     #[serde(rename = "flipped")]
-    Flipped,
+    Flipped = Transform::Flipped as u32,
     #[serde(rename = "flipped-90")]
-    Flipped90,
+    Flipped90 = Transform::Flipped90 as u32,
     #[serde(rename = "flipped-180")]
-    Flipped180,
+    Flipped180 = Transform::Flipped180 as u32,
     #[serde(rename = "flipped-270")]
-    Flipped270,
+    Flipped270 = Transform::Flipped270 as u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -276,7 +258,7 @@ pub struct OutputModeSpec {
     pub refresh_mhz: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputConfigPatch {
     pub name: String,

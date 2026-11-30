@@ -1,7 +1,7 @@
 use crate::command::{Axis, FloatsOp, Rect, ToggleMode};
-use crate::model::tree::{NodeKind, WindowId};
+use crate::model::tree::WindowId;
 use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable};
-use crate::model::{DesktopState, OutputId, Placement, TilingAnchor};
+use crate::model::{DesktopState, Placement, TilingAnchor};
 
 impl DesktopState {
     pub(crate) fn move_floating_family_to_workspace(
@@ -9,23 +9,17 @@ impl DesktopState {
         root_wid: &str,
         src_ws: u32,
         dest_ws: u32,
-        dest_oid: OutputId,
-    ) -> Result<(), String> {
-        let usable = self
-            .outputs
-            .get(&dest_oid)
-            .map(|o| o.usable_rect)
-            .unwrap_or_else(|| self.workspace_usable_rect(dest_ws));
+    ) {
+        let usable = self.workspace_usable_rect(dest_ws);
         for wid in self.collect_floating_family(src_ws, root_wid) {
-            let src = self.workspaces.get_mut(&src_ws).unwrap();
-            src.floats.retain(|w| w != &wid);
-            src.focus_history.retain(|w| w != &wid);
-            let rect = self.windows[&wid]
-                .float_rect
-                .map(|r| clamp_rect_to_usable(r, usable));
+            let rec = &self.windows[&wid];
+            self.workspaces
+                .get_mut(&src_ws)
+                .unwrap()
+                .remove_member(&wid, &rec.placement);
+            let rect = rec.float_rect.map(|r| clamp_rect_to_usable(r, usable));
             self.attach_float(dest_ws, wid, rect);
         }
-        Ok(())
     }
 
     fn attach_float(&mut self, workspace: u32, wid: WindowId, rect: Option<Rect>) {
@@ -51,24 +45,12 @@ impl DesktopState {
         wid: &str,
         mode: ToggleMode,
     ) -> Result<bool, String> {
-        let rec = self
-            .windows
-            .get(wid)
-            .ok_or_else(|| format!("window '{wid}' not found"))?
-            .clone();
-        let ws_num = rec
-            .workspace()
-            .ok_or_else(|| format!("window '{wid}' is stashed"))?;
-        let cur_float = rec.is_floating();
-        let want_float = match mode {
-            ToggleMode::Toggle => !cur_float,
-            ToggleMode::On => true,
-            ToggleMode::Off => false,
-        };
-        if want_float == cur_float {
+        let (rec, ws_num) = self.placed_window(wid)?;
+        let want_float = mode.resolve(rec.is_floating());
+        if want_float == rec.is_floating() {
             return Ok(false);
         }
-
+        let rec = rec.clone();
         if want_float {
             let Placement::Tiled { node, .. } = rec.placement else {
                 unreachable!()
@@ -78,16 +60,11 @@ impl DesktopState {
             let (_, fallback) = tree.remove_leaf(node)?;
             let sibling_window = fallback
                 .and_then(|id| tree.first_leaf_under(id))
-                .and_then(|id| match &tree.nodes[&id].kind {
-                    NodeKind::Leaf { window } => Some(window.clone()),
-                    _ => None,
-                });
+                .and_then(|id| tree.node(id)?.window())
+                .map(str::to_owned);
 
             let usable = self.workspace_usable_rect(ws_num);
-            let float_rect = rec
-                .float_rect
-                .map(|r| clamp_rect_to_usable(r, usable))
-                .unwrap_or_else(|| centered_float_rect(usable));
+            let float_rect = restored_float_rect(rec.float_rect, usable, true);
 
             self.workspaces
                 .get_mut(&ws_num)
@@ -139,23 +116,13 @@ impl DesktopState {
     }
 
     pub fn set_window_fullscreen(&mut self, wid: &str, mode: ToggleMode) -> Result<bool, String> {
-        let cur = self
-            .windows
-            .get(wid)
-            .ok_or_else(|| format!("window '{wid}' not found"))?
-            .desired_fullscreen;
-        if self.windows[wid].is_stashed() {
-            return Err(format!("window '{wid}' is stashed"));
-        }
-        let next = match mode {
-            ToggleMode::Toggle => !cur,
-            ToggleMode::On => true,
-            ToggleMode::Off => false,
-        };
+        let (rec, ws_num) = self.placed_window(wid)?;
+        let cur = rec.desired_fullscreen;
+        let next = mode.resolve(cur);
         if next == cur {
             return Ok(false);
         }
-        if next && let Some(ws_num) = self.windows[wid].workspace() {
+        if next {
             for window in self
                 .windows
                 .values_mut()
@@ -188,19 +155,13 @@ impl DesktopState {
         let Some(ws_num) = self.focused_workspace_num() else {
             return false;
         };
-        let has_floats = !self.workspaces[&ws_num].floats.is_empty();
-        let do_stash = match op {
-            FloatsOp::Toggle => has_floats,
-            FloatsOp::Stash => true,
-            FloatsOp::Restore => false,
-        };
-
+        let floats = &self.workspaces[&ws_num].floats;
+        let do_stash = op == FloatsOp::Stash || (op == FloatsOp::Toggle && !floats.is_empty());
         if do_stash {
-            if !has_floats {
+            if floats.is_empty() {
                 return false;
             }
-            let floats = self.workspaces[&ws_num].floats.clone();
-            for wid in floats {
+            for wid in floats.clone() {
                 self.stash_window_and_family(&wid);
             }
             self.repair_focus_after_change();
@@ -211,23 +172,12 @@ impl DesktopState {
             }
             let usable = self.workspace_usable_rect(ws_num);
             let restored = std::mem::take(&mut self.stash);
-            let last = restored
-                .iter()
-                .rev()
-                .find(|w| self.windows.contains_key(*w))
-                .cloned();
+            let last = restored.last().unwrap().clone();
             for wid in restored {
-                if let Some(rec) = self.windows.get(&wid) {
-                    let rect = rec
-                        .float_rect
-                        .map(|r| clamp_rect_to_usable(r, usable))
-                        .unwrap_or_else(|| centered_float_rect(usable));
-                    self.attach_float(ws_num, wid, Some(rect));
-                }
+                let rect = restored_float_rect(self.windows[&wid].float_rect, usable, true);
+                self.attach_float(ws_num, wid, Some(rect));
             }
-            if let Some(mru) = last {
-                self.focus_window_direct(&mru);
-            }
+            self.focus_window_direct(&last);
             self.prune_empty_workspaces();
             true
         }
@@ -241,17 +191,32 @@ impl DesktopState {
         let ws = self.workspaces.get_mut(&ws_num).unwrap();
         for target in std::iter::once(wid.to_owned()).chain(family.into_iter().filter(|w| w != wid))
         {
-            ws.floats.retain(|w| w != &target);
-            ws.focus_history.retain(|w| w != &target);
             let mrec = self.windows.get_mut(&target).unwrap();
+            ws.remove_member(&target, &mrec.placement);
             mrec.placement = Placement::Stashed;
             mrec.desired_fullscreen = false;
             if self.focused_window.as_deref() == Some(target.as_str()) {
                 self.focused_window = None;
             }
-            if !self.stash.contains(&target) {
-                self.stash.push(target);
-            }
+            self.stash.push(target);
+        }
+    }
+}
+
+pub(super) fn restored_float_rect(rect: Option<Rect>, usable: Rect, clamp: bool) -> Rect {
+    match rect {
+        Some(r) if clamp => clamp_rect_to_usable(r, usable),
+        Some(r) => r,
+        None => centered_float_rect(usable),
+    }
+}
+
+impl ToggleMode {
+    pub(super) fn resolve(self, current: bool) -> bool {
+        match self {
+            Self::Toggle => !current,
+            Self::On => true,
+            Self::Off => false,
         }
     }
 }

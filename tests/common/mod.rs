@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use stile::model::tree::{NodeId, NodeKind, SplitTree, WindowId};
+use stile::model::tree::{Node, NodeId, NodeKind, SplitTree, WindowId};
 use stile::model::{DesktopState, Placement};
 
 pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
@@ -60,7 +60,7 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
                     workspace,
                     node: nid,
                 } if workspace == ws_num => {
-                    if !ws.tree.nodes.contains_key(&nid) {
+                    if ws.tree.node(nid).and_then(Node::window) != Some(&wid) {
                         return Err(format!("tiled window '{wid}' node missing in tree"));
                     }
                 }
@@ -140,47 +140,28 @@ pub fn check_invariants(state: &DesktopState) -> Result<(), String> {
 
 fn check_tree_invariants(tree: &SplitTree) -> Result<BTreeSet<WindowId>, String> {
     let mut seen_windows = BTreeSet::new();
-    let Some(root) = tree.root else {
-        if !tree.nodes.is_empty() {
-            return Err("empty root with non-empty nodes map".into());
-        }
-        return Ok(seen_windows);
-    };
-    let mut visited = BTreeSet::new();
-    check_node(tree, root, None, &mut visited, &mut seen_windows)?;
-    if visited.len() != tree.nodes.len() {
-        return Err("unreachable orphan nodes in SplitTree".into());
+    if let Some(root) = &tree.root {
+        check_node(root, &mut BTreeSet::new(), &mut seen_windows)?;
     }
     Ok(seen_windows)
 }
 
 fn check_node(
-    tree: &SplitTree,
-    id: NodeId,
-    expected_parent: Option<NodeId>,
+    node: &Node,
     visited: &mut BTreeSet<NodeId>,
     seen_windows: &mut BTreeSet<WindowId>,
 ) -> Result<(), String> {
+    let id = node.id;
     if !visited.insert(id) {
-        return Err(format!("cycle detected at node {}", id.0));
-    }
-    let node = tree
-        .nodes
-        .get(&id)
-        .ok_or_else(|| format!("missing node {}", id.0))?;
-    if node.id != id {
-        return Err(format!("node key/id mismatch at {}", id.0));
-    }
-    if node.parent != expected_parent {
-        return Err(format!("parent link mismatch at {}", id.0));
+        return Err(format!("duplicate node id {}", id.0));
     }
     match &node.kind {
-        NodeKind::Leaf { window } => {
+        NodeKind::Leaf(window) => {
             if !seen_windows.insert(window.clone()) {
                 return Err(format!("duplicate window '{window}' in tree"));
             }
         }
-        NodeKind::Split { children, .. } => {
+        NodeKind::Split(_, children) => {
             if children.len() < 2 {
                 return Err(format!(
                     "split {} has {} children (expected >= 2)",
@@ -195,7 +176,7 @@ fn check_node(
                         id.0
                     ));
                 }
-                check_node(tree, ch.node, Some(id), visited, seen_windows)?;
+                check_node(ch, visited, seen_windows)?;
             }
         }
     }

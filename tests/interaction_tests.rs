@@ -1,10 +1,8 @@
 mod common;
 
-use stile::command::{Axis, Command, DropEdge, Point, Rect, WorkspaceTarget};
+use stile::command::{Axis, Command, Point, Rect, WorkspaceTarget};
 use stile::config::ValidatedConfig;
-use stile::interaction::{
-    ActiveGrab, DropTarget, GestureKind, begin_grab, cancel_grab, finish_grab, update_grab,
-};
+use stile::interaction::{GestureKind, begin_grab, cancel_grab, finish_grab, update_grab};
 use stile::model::{DesktopState, Placement};
 
 fn setup_state() -> DesktopState {
@@ -45,17 +43,8 @@ fn tiled_drag_center_and_edge_drop_keeps_tree_unchanged_until_release() {
     assert!(update_grab(&mut s, &mut grab, 1240, 40));
     // Tree remains unchanged until release.
     assert_eq!(s.workspaces[&1].tree, tree_before);
-    if let ActiveGrab::TiledDrag {
-        drop_target: Some(DropTarget::Node { edge, .. }),
-        preview_rect: Some(pr),
-        ..
-    } = &grab
-    {
-        assert_eq!(*edge, DropEdge::Center);
-        assert_eq!(*pr, Rect::new(960, 0, 960, 1080));
-    } else {
-        panic!("expected center drop target");
-    }
+    // A center drop previews the entire target, then exchanges both leaves on release.
+    assert_eq!(grab.preview_rect(), Some(Rect::new(960, 0, 960, 1080)));
 
     assert!(finish_grab(&mut s, grab));
     common::check_invariants(&s).unwrap();
@@ -209,4 +198,50 @@ fn float_move_and_resize_from_chosen_corner() {
     );
     let _ = finish_grab(&mut s, rgrab);
     common::check_invariants(&s).unwrap();
+}
+
+#[test]
+fn resize_tracks_a_moved_split_and_rejects_its_replacement() {
+    use stile::command::TreeNodeSpec;
+    let leaf = |s: &str| TreeNodeSpec::Leaf {
+        window: s.into(),
+        weight: None,
+    };
+    let split = |children| TreeNodeSpec::Split {
+        children,
+        axis: Axis::Horizontal,
+        weight: None,
+    };
+    let mut s = setup_state();
+    for w in ["a", "b", "c", "d"] {
+        s.add_window(w.into(), None, None, None);
+    }
+    s.set_workspace_tree(
+        Some(1),
+        &split(vec![
+            leaf("a"),
+            leaf("b"),
+            split(vec![leaf("c"), leaf("d")]),
+        ]),
+    )
+    .unwrap();
+    let pointer = Point { x: 1601, y: 500 };
+    let mut grab = begin_grab(&s, "d", GestureKind::Resize, pointer, None).unwrap();
+    s.remove_window("a");
+    let before = s.compute_frame_plan();
+    assert!(update_grab(&mut s, &mut grab, -60, 0));
+    assert_ne!(s.compute_frame_plan(), before);
+    cancel_grab(&mut s, grab);
+    assert_eq!(s.compute_frame_plan(), before);
+
+    let mut grab = begin_grab(&s, "d", GestureKind::Resize, pointer, None).unwrap();
+    s.set_workspace_tree(
+        Some(1),
+        &split(vec![leaf("b"), split(vec![leaf("d"), leaf("c")])]),
+    )
+    .unwrap();
+    let replacement = s.compute_frame_plan();
+    assert!(!update_grab(&mut s, &mut grab, 60, 0));
+    cancel_grab(&mut s, grab);
+    assert_eq!(s.compute_frame_plan(), replacement);
 }

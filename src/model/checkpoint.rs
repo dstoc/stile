@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Axis, Rect, TreeNodeSpec};
+use crate::model::floating::restored_float_rect;
 use crate::model::tree::{SplitTree, WindowId};
-use crate::model::workspaces::{centered_float_rect, clamp_rect_to_usable};
 use crate::model::{DesktopState, OutputId, Placement, TilingAnchor, WorkspaceState, next_node};
 
 pub const CHECKPOINT_VERSION: u32 = 1;
@@ -291,16 +291,11 @@ impl DesktopState {
             let usable = self.workspace_usable_rect(ws.number);
             for wid in &ws.floats {
                 let rec = self.windows.get_mut(wid).unwrap();
-                let rect = rec
-                    .float_rect
-                    .unwrap_or_else(|| centered_float_rect(usable));
-                rec.float_rect = Some(
-                    if migrated_workspaces.contains(&ws.number) && rec.float_rect.is_some() {
-                        clamp_rect_to_usable(rect, usable)
-                    } else {
-                        rect
-                    },
-                );
+                rec.float_rect = Some(restored_float_rect(
+                    rec.float_rect,
+                    usable,
+                    migrated_workspaces.contains(&ws.number),
+                ));
             }
         }
 
@@ -324,14 +319,8 @@ impl DesktopState {
         }
 
         // Adopt any brand-new windows that appeared during the handoff.
-        for (_, rec) in live_windows {
-            let (id, app_id, title, parent) = (rec.id, rec.app_id, rec.title, rec.parent);
-            self.add_window(id.clone(), app_id, title, parent);
-            if let Some(added) = self.windows.get_mut(&id) {
-                added.min_size = rec.min_size;
-                added.max_size = rec.max_size;
-                added.observed_dimensions = rec.observed_dimensions;
-            }
+        for record in live_windows.into_values() {
+            self.adopt_window(record);
         }
 
         self.repair_focus_after_change();

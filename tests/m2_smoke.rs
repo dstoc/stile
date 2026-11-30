@@ -444,3 +444,35 @@ size = 28
         );
     }
 }
+
+#[test]
+fn ipc_resumes_large_replies_and_processes_pipelined_requests() {
+    let session = HeadlessSession::start();
+    let app_id = "x".repeat(512 * 1024);
+    let config = format!("version = 1\n[[window_rules]]\napp_id = \"{app_id}\"\nfloating = true\n");
+    fs::write(&session.cfg_path, config).unwrap();
+    session.cli(&["reload"]);
+
+    let mut peer = UnixStream::connect(&session.sock_path).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let padding = " ".repeat(100 * 1024);
+    for id in 1..=3 {
+        writeln!(
+            peer,
+            r#"{{"version":1,"id":{id},"command":{{"op":"get","what":"config"}}}}{padding}"#
+        )
+        .unwrap();
+    }
+    // Another client remains responsive while large replies wait for this reader.
+    session.cli(&["get", "state"]);
+    let mut reader = BufReader::new(peer);
+    for id in 1..=3 {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["window_rules"][0]["app_id"], app_id);
+    }
+}

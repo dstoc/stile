@@ -26,17 +26,8 @@ impl DesktopState {
             .copied()
             .max_by_key(|ws_num| self.mru_rank(*ws_num))
             .or(parked_visible)
-            .or_else(|| {
-                self.workspaces
-                    .iter()
-                    .find(|(_, ws)| ws.assigned_output == Some(id))
-                    .map(|(&n, _)| n)
-            })
-            .unwrap_or_else(|| {
-                let n = self.lowest_unused_workspace_number();
-                self.workspaces.insert(n, WorkspaceState::new(n, Some(id)));
-                n
-            });
+            .or_else(|| self.assigned_workspaces(id).next())
+            .unwrap_or_else(|| self.new_workspace(id));
 
         self.outputs.insert(
             id,
@@ -49,9 +40,7 @@ impl DesktopState {
             },
         );
         self.touch_workspace_mru(chosen_ws);
-        if self.focused_output.is_none() {
-            self.focused_output = Some(id);
-        }
+        self.focused_output.get_or_insert(id);
         self.repair_focus_after_change();
         self.prune_empty_workspaces();
     }
@@ -68,9 +57,7 @@ impl DesktopState {
             return;
         };
 
-        if self.pending_warp.as_ref().is_some_and(
-            |w| matches!(w.goal, crate::model::WarpGoal::OutputCenter(oid) if oid == id),
-        ) {
+        if self.pending_warp == Some(super::WarpGoal::OutputCenter(id)) {
             self.pending_warp = None;
         }
 
@@ -115,11 +102,7 @@ impl DesktopState {
     }
 
     pub(crate) fn lowest_unused_workspace_number(&self) -> u32 {
-        let mut n = 1u32;
-        while self.workspaces.contains_key(&n) {
-            n += 1;
-        }
-        n
+        (1..).find(|n| !self.workspaces.contains_key(n)).unwrap()
     }
 
     pub(crate) fn touch_workspace_mru(&mut self, ws_num: u32) {
@@ -134,26 +117,26 @@ impl DesktopState {
             .unwrap_or(0)
     }
 
-    pub(crate) fn output_workspaces_sorted(&self, oid: OutputId) -> Vec<u32> {
+    fn new_workspace(&mut self, oid: OutputId) -> u32 {
+        let number = self.lowest_unused_workspace_number();
+        self.workspaces
+            .insert(number, WorkspaceState::new(number, Some(oid)));
+        number
+    }
+
+    fn assigned_workspaces(&self, oid: OutputId) -> impl Iterator<Item = u32> + '_ {
         self.workspaces
             .iter()
-            .filter(|(_, ws)| ws.assigned_output == Some(oid))
+            .filter(move |(_, ws)| ws.assigned_output == Some(oid))
             .map(|(&n, _)| n)
-            .collect()
     }
 
     pub(crate) fn replacement_workspace_for_output(&mut self, oid: OutputId, leaving: u32) -> u32 {
-        if let Some(best) = self
-            .output_workspaces_sorted(oid)
-            .into_iter()
+        let best = self
+            .assigned_workspaces(oid)
             .filter(|&n| n != leaving)
-            .max_by_key(|&n| self.mru_rank(n))
-        {
-            return best;
-        }
-        let n = self.lowest_unused_workspace_number();
-        self.workspaces.insert(n, WorkspaceState::new(n, Some(oid)));
-        n
+            .max_by_key(|&n| self.mru_rank(n));
+        best.unwrap_or_else(|| self.new_workspace(oid))
     }
 
     pub fn resolve_workspace_target(
@@ -165,7 +148,7 @@ impl DesktopState {
         match target {
             WorkspaceTarget::Number(n) => (n >= 1).then_some(n),
             WorkspaceTarget::NextOnOutput | WorkspaceTarget::PrevOnOutput => {
-                let list = self.output_workspaces_sorted(oid);
+                let list: Vec<_> = self.assigned_workspaces(oid).collect();
                 if list.len() <= 1 {
                     return None;
                 }
@@ -186,7 +169,7 @@ impl DesktopState {
             .entry(num)
             .or_insert_with(|| WorkspaceState::new(num, Some(fallback)));
         ws.evacuated_from = None;
-        ws.assigned_output.unwrap_or(fallback)
+        *ws.assigned_output.get_or_insert(fallback)
     }
 
     fn show_on_output(&mut self, workspace: u32, oid: OutputId) {
@@ -204,6 +187,13 @@ impl DesktopState {
         }
     }
 
+    fn select_workspace(&mut self, output: OutputId, workspace: u32) {
+        self.outputs.get_mut(&output).unwrap().visible_workspace = workspace;
+        self.focused_output = Some(output);
+        self.touch_workspace_mru(workspace);
+        self.focus_workspace_mru(workspace);
+    }
+
     fn output_named(&self, name: &str) -> Result<OutputId, String> {
         self.outputs
             .values()
@@ -213,29 +203,18 @@ impl DesktopState {
     }
 
     pub fn switch_workspace(&mut self, target: WorkspaceTarget) -> Result<bool, String> {
-        let Some(fout) = self.focused_output else {
-            return Err("no active output".into());
-        };
+        let fout = self.focused_output.ok_or("no active output")?;
         let cur_ws = self.outputs[&fout].visible_workspace;
         let Some(dest_num) = self.resolve_workspace_target(fout, cur_ws, target) else {
             return Ok(false);
         };
 
+        let dest_oid = self.assign_if_new(dest_num, fout);
         if dest_num == cur_ws {
-            if let Some(ws) = self.workspaces.get_mut(&dest_num) {
-                ws.evacuated_from = None;
-            }
             return Ok(false);
         }
 
-        let dest_oid = self.assign_if_new(dest_num, fout);
-
-        if let Some(out) = self.outputs.get_mut(&dest_oid) {
-            out.visible_workspace = dest_num;
-        }
-        self.focused_output = Some(dest_oid);
-        self.touch_workspace_mru(dest_num);
-        self.focus_workspace_mru(dest_num);
+        self.select_workspace(dest_oid, dest_num);
         self.prune_empty_workspaces();
         Ok(true)
     }
@@ -245,9 +224,7 @@ impl DesktopState {
         target: WorkspaceTarget,
         follow: bool,
     ) -> Result<bool, String> {
-        let Some(fout) = self.focused_output else {
-            return Err("no active output".into());
-        };
+        let fout = self.focused_output.ok_or("no active output")?;
         let Some(fwin) = self.focused_window.clone() else {
             return Ok(false);
         };
@@ -260,24 +237,19 @@ impl DesktopState {
             return Ok(false);
         }
 
-        let dest_oid = self.assign_if_new(dest_num, src_oid);
+        self.assign_if_new(dest_num, src_oid);
 
         match self.windows[&fwin].placement {
             Placement::Tiled { node, .. } => {
                 self.move_tile(src_ws, node, dest_num, None)?;
             }
             Placement::Floating { .. } => {
-                self.move_floating_family_to_workspace(&fwin, src_ws, dest_num, dest_oid)?;
+                self.move_floating_family_to_workspace(&fwin, src_ws, dest_num);
             }
             Placement::Stashed => return Ok(false),
         }
 
         if follow {
-            if let Some(out) = self.outputs.get_mut(&dest_oid) {
-                out.visible_workspace = dest_num;
-            }
-            self.focused_output = Some(dest_oid);
-            self.touch_workspace_mru(dest_num);
             self.focus_window_direct(&fwin);
         } else {
             self.repair_focus_after_change();
@@ -291,9 +263,7 @@ impl DesktopState {
         output_name: Option<&str>,
         direction: Option<Direction>,
     ) -> Result<bool, String> {
-        let Some(src_oid) = self.focused_output else {
-            return Err("no active output".into());
-        };
+        let src_oid = self.focused_output.ok_or("no active output")?;
         let dest_oid = match (output_name, direction) {
             (Some(name), None) => self.output_named(name)?,
             (None, Some(dir)) => match self.neighbor_output_in_direction(src_oid, dir) {
@@ -331,13 +301,7 @@ impl DesktopState {
         let Some(dest_oid) = self.neighbor_output_in_direction(src_oid, dir) else {
             return Ok(false);
         };
-        if dest_oid == src_oid {
-            return Ok(false);
-        }
-        self.focused_output = Some(dest_oid);
-        let dest_ws = self.outputs[&dest_oid].visible_workspace;
-        self.touch_workspace_mru(dest_ws);
-        self.focus_workspace_mru(dest_ws);
+        self.select_workspace(dest_oid, self.outputs[&dest_oid].visible_workspace);
         Ok(true)
     }
 

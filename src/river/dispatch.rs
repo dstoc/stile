@@ -1,4 +1,3 @@
-use wayland_client::backend::ObjectId;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -9,9 +8,8 @@ use wayland_client::protocol::{
     wl_seat::WlSeat,
     wl_surface::WlSurface,
 };
-use wayland_client::{Proxy, WEnum};
 
-use crate::command::{Point, ToggleMode};
+use crate::command::Point;
 use crate::interaction::GestureKind;
 use crate::protocol::river_window_management_v1::{
     river_node_v1::RiverNodeV1,
@@ -64,11 +62,9 @@ river_dispatch!(RiverWindowManagerV1, (), |state, _wm, event, _d, qh| {
             state.fatal_error =
                 Some("river_window_manager_v1 is already owned or unavailable".into());
             state.stopped = true;
-            state.loop_signal.stop();
         }
         river_window_manager_v1::Event::Finished => {
             state.stopped = true;
-            state.loop_signal.stop();
         }
         river_window_manager_v1::Event::ManageStart => state.on_manage_start(),
         river_window_manager_v1::Event::RenderStart => state.on_render_start(),
@@ -86,11 +82,10 @@ river_dispatch!(RiverWindowManagerV1, (), |state, _wm, event, _d, qh| {
             state.outputs.insert(id, OutputProxyEntry { layer, ..Default::default() });
         }
         river_window_manager_v1::Event::Seat { id } => {
-            let oid = id.id();
-            let layer_seat = state.layer_shell.as_ref().map(|ls| ls.get_seat(&id, qh, oid.clone()));
-            let mut seat = SeatProxyEntry::new(id, layer_seat);
-            seat.apply_cursor(&state.state.config);
-            state.seats.insert(oid, seat);
+            let layer_seat = state.layer_shell.as_ref().map(|ls| ls.get_seat(&id, qh, id.clone()));
+            let mut seat = SeatProxyEntry { layer_seat, ..Default::default() };
+            seat.apply_cursor(&id, &state.state.config);
+            state.seats.insert(id, seat);
         }
     }
 }, children: [
@@ -132,41 +127,13 @@ river_dispatch!(RiverWindowV1, (), |state, proxy, event, _d, _qh| {
             entry.observed_dimensions = Some((width, height));
         }
         river_window_v1::Event::FullscreenRequested { .. }
-        | river_window_v1::Event::ExitFullscreenRequested => {
-            if let Some(wid) = entry.model_id.clone() {
-                let mode = if matches!(event, river_window_v1::Event::ExitFullscreenRequested) {
-                    ToggleMode::Off
-                } else {
-                    ToggleMode::On
-                };
+        | river_window_v1::Event::ExitFullscreenRequested
+        | river_window_v1::Event::PointerMoveRequested { .. }
+        | river_window_v1::Event::PointerResizeRequested { .. } => {
+            if let Some(wid) = &entry.model_id {
                 state
                     .pending_actions
-                    .push(PendingManageAction::Fullscreen(wid, mode));
-            }
-        }
-        river_window_v1::Event::PointerMoveRequested { seat } => {
-            if let Some(wid) = entry.model_id.clone() {
-                state.pending_actions.push(PendingManageAction::StartGrab {
-                    seat_obj: seat.id(),
-                    window: wid,
-                    kind: GestureKind::Move,
-                    edges: None,
-                });
-            }
-        }
-        river_window_v1::Event::PointerResizeRequested { seat, edges } => {
-            if let Some(wid) = entry.model_id.clone() {
-                let bits = match edges {
-                    WEnum::Value(e) => e.bits(),
-                    WEnum::Unknown(b) => b,
-                };
-                let tuple = (bits & 4 != 0, bits & 8 != 0, bits & 1 != 0, bits & 2 != 0);
-                state.pending_actions.push(PendingManageAction::StartGrab {
-                    seat_obj: seat.id(),
-                    window: wid,
-                    kind: GestureKind::Resize,
-                    edges: Some(tuple),
-                });
+                    .push(PendingManageAction::Window(wid.clone(), event));
             }
         }
         _ => {}
@@ -192,7 +159,7 @@ river_dispatch!(RiverOutputV1, (), |state, proxy, event, _d, _qh| {
 });
 
 river_dispatch!(RiverSeatV1, (), |state, proxy, event, _d, _qh| {
-    let Some(seat) = state.seats.get_mut(&proxy.id()) else {
+    let Some(seat) = state.seats.get_mut(proxy) else {
         return;
     };
     match event {
@@ -225,7 +192,7 @@ river_dispatch!(RiverSeatV1, (), |state, proxy, event, _d, _qh| {
 
 river_dispatch!(
     RiverPointerBindingV1,
-    (ObjectId, GestureKind),
+    (RiverSeatV1, GestureKind),
     |state, _p, event, binding, _qh| {
         if let river_pointer_binding_v1::Event::Pressed = event {
             state.pending_pointer_press = Some(binding.clone());

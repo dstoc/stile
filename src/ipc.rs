@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -8,6 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use calloop::PostAction;
 use rustix::process::getuid;
 use serde_json::{Value, json};
 
@@ -50,20 +51,18 @@ fn socket_path(runtime: &str, wayland_display: &str) -> Result<PathBuf, String> 
 }
 
 pub struct IpcClientConn {
-    pub id: u64,
     pub stream: Arc<UnixStream>,
     read_buf: Vec<u8>,
     write_buf: VecDeque<Arc<[u8]>>,
     write_offset: usize,
-    pub subscribed: Option<BTreeSet<SubscribeTopic>>,
+    subscribed: Option<Vec<SubscribeTopic>>,
     pub closed: bool,
 }
 
 impl IpcClientConn {
-    fn new(id: u64, stream: UnixStream) -> io::Result<Self> {
+    fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self {
-            id,
             stream: Arc::new(stream),
             read_buf: Vec::new(),
             write_buf: VecDeque::new(),
@@ -73,15 +72,15 @@ impl IpcClientConn {
         })
     }
 
-    pub fn enqueue_line(&mut self, line: impl Into<Arc<[u8]>>) -> bool {
+    fn send(&mut self, frame: Arc<[u8]>) {
         if self.write_buf.len() == MAX_OUTBOUND_MESSAGES {
             self.closed = true;
-            // Wake the event loop so it unregisters even an idle, slow subscriber.
+            // Wake the peer's registered source so it can retire the connection.
             let _ = self.stream.shutdown(Shutdown::Both);
-            return false;
+        } else {
+            self.write_buf.push_back(frame);
+            self.flush_writes();
         }
-        self.write_buf.push_back(line.into());
-        true
     }
 
     pub fn flush_writes(&mut self) {
@@ -103,59 +102,67 @@ impl IpcClientConn {
         }
     }
 
-    pub fn read_lines(&mut self) -> Vec<Result<String, String>> {
+    fn receive(
+        &mut self,
+        instance: &str,
+        revision: u64,
+        requests: &mut Vec<RequestEnvelope>,
+    ) -> PostAction {
         let start = self.read_buf.len();
         let mut input = (&*self.stream).take((MAX_RECORD_BYTES - start) as u64);
         match input.read_to_end(&mut self.read_buf) {
-            // Take also reports EOF when this poll consumes its byte budget.
             Ok(_) => self.closed |= input.limit() != 0,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => self.closed = true,
+            Err(e) => self.closed |= e.kind() != io::ErrorKind::WouldBlock,
         }
-        let Some(last) = self.read_buf[start..].iter().rposition(|&b| b == b'\n') else {
-            if self.read_buf.len() == MAX_RECORD_BYTES {
-                self.closed = true;
-                return vec![Err("IPC request exceeds 256 KiB limit".into())];
-            }
-            return Vec::new();
+        let exhausted = input.limit() == 0;
+        let reject = |conn: &mut Self, req_id, code, message: &str| {
+            enqueue_json(
+                conn,
+                &ResponseEnvelope::err(req_id, instance, revision, code, message),
+            );
         };
-        let mut frames = self.read_buf.split_off(start + last + 1);
-        std::mem::swap(&mut frames, &mut self.read_buf);
-        let mut lines = Vec::new();
-        for line in frames.split(|&b| b == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if !line.is_empty() {
-                match std::str::from_utf8(line) {
-                    Ok(line) => lines.push(Ok(line.to_owned())),
-                    Err(_) => {
-                        lines.push(Err("IPC request is not valid UTF-8".into()));
-                        self.closed = true;
-                        break;
-                    }
+        if let Some(last) = self.read_buf[start..].iter().rposition(|&b| b == b'\n') {
+            let tail = self.read_buf.split_off(start + last + 1);
+            let frames = std::mem::replace(&mut self.read_buf, tail);
+            for line in frames.split(|&b| b == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(line) = std::str::from_utf8(line) else {
+                    self.closed = true;
+                    reject(self, 0, "invalid_request", "IPC request is not valid UTF-8");
+                    break;
+                };
+                match parse_request_line(line) {
+                    Ok(request) => requests.push(request),
+                    Err((req_id, code, message)) => reject(self, req_id, code, &message),
                 }
             }
+        } else if exhausted {
+            self.closed = true;
+            reject(
+                self,
+                0,
+                "invalid_request",
+                "IPC request exceeds 256 KiB limit",
+            );
         }
-        lines
+        if self.closed {
+            PostAction::Remove
+        } else if exhausted {
+            // Re-arm after using the read budget: the socket may already hold more records.
+            PostAction::Reregister
+        } else {
+            PostAction::Continue
+        }
     }
-}
-
-#[derive(Debug)]
-pub struct IncomingRequest {
-    pub client_id: u64,
-    pub request: RequestEnvelope,
-}
-
-#[derive(Debug)]
-pub struct PollBatch {
-    pub requests: Vec<IncomingRequest>,
-    pub accepted: Vec<(u64, Arc<UnixStream>)>,
-    pub closed: Vec<u64>,
 }
 
 pub struct IpcServer {
     pub socket_path: PathBuf,
     pub listener: Arc<UnixListener>,
-    pub clients: Vec<IpcClientConn>,
+    pub clients: BTreeMap<u64, IpcClientConn>,
     next_client_id: u64,
 }
 
@@ -199,7 +206,7 @@ impl IpcServer {
         Ok(Self {
             socket_path,
             listener: Arc::new(listener),
-            clients: Vec::new(),
+            clients: BTreeMap::new(),
             next_client_id: 1,
         })
     }
@@ -209,44 +216,40 @@ impl IpcServer {
         while let Ok((stream, _)) = self.listener.accept() {
             let id = self.next_client_id;
             self.next_client_id += 1;
-            if let Ok(conn) = IpcClientConn::new(id, stream) {
+            if let Ok(conn) = IpcClientConn::new(stream) {
                 accepted.push((id, Arc::clone(&conn.stream)));
-                self.clients.push(conn);
+                self.clients.insert(id, conn);
             }
         }
         accepted
     }
 
-    pub fn poll_requests(&mut self, instance_id: &str, revision: u64) -> PollBatch {
-        let accepted = self.accept_pending();
+    pub fn service_client(
+        &mut self,
+        id: u64,
+        instance: &str,
+        revision: u64,
+    ) -> (Vec<RequestEnvelope>, PostAction) {
         let mut requests = Vec::new();
-        for conn in self.clients.iter_mut().filter(|c| !c.closed) {
-            for item in conn.read_lines() {
-                let parsed = item
-                    .map_err(|msg| (0, "invalid_request", msg))
-                    .and_then(|line| parse_request_line(&line));
-                match parsed {
-                    Ok(request) => requests.push(IncomingRequest {
-                        client_id: conn.id,
-                        request,
-                    }),
-                    Err((id, code, message)) => enqueue_json(
-                        conn,
-                        &ResponseEnvelope::err(id, instance_id, revision, code, message),
-                    ),
+        let action = self
+            .clients
+            .get_mut(&id)
+            .map_or(PostAction::Remove, |conn| {
+                conn.flush_writes();
+                if conn.closed {
+                    PostAction::Remove
+                } else {
+                    conn.receive(instance, revision, &mut requests)
                 }
-            }
+            });
+        if action == PostAction::Remove {
+            self.clients.remove(&id);
         }
-        let closed = self.flush_and_prune();
-        PollBatch {
-            requests,
-            accepted,
-            closed,
-        }
+        (requests, action)
     }
 
     pub fn send_response(&mut self, client_id: u64, resp: &ResponseEnvelope) {
-        if let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) {
+        if let Some(conn) = self.clients.get_mut(&client_id) {
             enqueue_json(conn, resp);
         }
     }
@@ -259,8 +262,8 @@ impl IpcServer {
         revision: u64,
         snapshot: Value,
     ) {
-        if let Some(conn) = self.clients.iter_mut().find(|c| c.id == client_id) {
-            conn.subscribed = Some(topics.into_iter().collect());
+        if let Some(conn) = self.clients.get_mut(&client_id) {
+            conn.subscribed = Some(topics);
             enqueue_json(conn, &event(instance_id, revision, "snapshot", snapshot));
         }
     }
@@ -277,27 +280,16 @@ impl IpcServer {
         let Ok(frame) = json_line(&envelope).map(Arc::<[u8]>::from) else {
             return;
         };
-        for conn in &mut self.clients {
+        for conn in self.clients.values_mut() {
             if !conn.closed
                 && conn
                     .subscribed
                     .as_ref()
                     .is_some_and(|topics| topics.is_empty() || topics.contains(&topic))
-                && conn.enqueue_line(frame.clone())
             {
-                conn.flush_writes();
+                conn.send(frame.clone());
             }
         }
-    }
-
-    pub fn flush_and_prune(&mut self) -> Vec<u64> {
-        self.clients
-            .extract_if(.., |c| {
-                c.flush_writes();
-                c.closed
-            })
-            .map(|c| c.id)
-            .collect()
     }
 }
 
@@ -357,10 +349,8 @@ fn json_line(value: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
 }
 
 fn enqueue_json(conn: &mut IpcClientConn, value: &impl serde::Serialize) {
-    if let Ok(bytes) = json_line(value)
-        && conn.enqueue_line(bytes)
-    {
-        conn.flush_writes();
+    if let Ok(bytes) = json_line(value) {
+        conn.send(bytes.into());
     }
 }
 

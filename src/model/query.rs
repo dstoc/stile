@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::command::{OutputModeSpec, OutputTransform, QueryKind};
+use crate::command::{OutputConfigPatch, OutputModeSpec, QueryKind};
 use crate::model::{DesktopState, Placement, WindowRecord};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -15,15 +15,10 @@ pub struct RuntimeCapabilities {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EffectiveOutputInfo {
-    pub name: String,
+    #[serde(flatten)]
+    pub layout: OutputConfigPatch,
     pub description: String,
-    pub enabled: bool,
     pub power_on: bool,
-    pub mode: OutputModeSpec,
-    pub position: [i32; 2],
-    pub scale: f64,
-    pub transform: OutputTransform,
-    pub adaptive_sync: bool,
     pub modes: Vec<OutputModeSpec>,
 }
 
@@ -84,7 +79,7 @@ pub fn query_state_json(
                 eff_outputs
                     .iter()
                     .map(|eo| {
-                        let logical = state.outputs.values().find(|o| o.name == eo.name);
+                        let logical = state.outputs.values().find(|o| o.name == eo.layout.name);
                         let mut output = json!(eo);
                         output["visible_workspace"] = json!(logical.map(|o| o.visible_workspace));
                         output["focused"] =

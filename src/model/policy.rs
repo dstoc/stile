@@ -6,8 +6,8 @@ use crate::command::{Axis, Command, Point, Rect, ToggleMode, WarpTarget};
 use crate::model::tree::{NodeId, WindowId};
 use crate::model::workspaces::centered_float_rect;
 use crate::model::{
-    DesiredFramePlan, DesiredWindowPresentation, DesktopState, OutputId, PendingWarp, Placement,
-    WarpGoal, WindowRecord, WorkspaceState,
+    DesiredFramePlan, DesiredWindowPresentation, DesktopState, OutputId, Placement, WarpGoal,
+    WindowRecord, WorkspaceState,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -18,6 +18,17 @@ pub struct CommandOutcome {
 }
 
 impl DesktopState {
+    pub(super) fn placed_window(&self, wid: &str) -> Result<(&WindowRecord, u32), String> {
+        let rec = self
+            .windows
+            .get(wid)
+            .ok_or_else(|| format!("window '{wid}' not found"))?;
+        let ws = rec
+            .workspace()
+            .ok_or_else(|| format!("window '{wid}' is stashed"))?;
+        Ok((rec, ws))
+    }
+
     pub fn add_window(
         &mut self,
         id: WindowId,
@@ -25,21 +36,33 @@ impl DesktopState {
         title: Option<String>,
         parent: Option<WindowId>,
     ) {
-        if self.windows.contains_key(&id) {
-            return;
+        if !self.windows.contains_key(&id) {
+            self.adopt_window(WindowRecord {
+                id,
+                app_id,
+                title,
+                parent,
+                ..WindowRecord::default()
+            });
         }
+    }
 
-        let target_ws = self.initial_workspace_for_new_window(parent.as_deref());
+    pub(super) fn adopt_window(&mut self, mut record: WindowRecord) {
+        let id = record.id.clone();
+        let parent = record.parent.as_deref();
+        let target_ws = self.initial_workspace_for_new_window(parent);
         let parent_stashed = parent
-            .as_deref()
             .and_then(|pid| self.windows.get(pid))
             .is_some_and(|p| p.is_stashed());
 
-        let rule_float = app_id.as_deref().and_then(|a| self.match_float_rule(a));
+        let rule_float = record
+            .app_id
+            .as_deref()
+            .and_then(|a| self.match_float_rule(a));
         let should_float = parent.is_some() || rule_float == Some(true);
         let usable = self.workspace_usable_rect(target_ws);
 
-        let placement = if parent_stashed {
+        record.placement = if parent_stashed {
             self.stash.push(id.clone());
             Placement::Stashed
         } else if should_float {
@@ -57,8 +80,10 @@ impl DesktopState {
                 node: self.insert_new_tiled_window(target_ws, id.clone()),
             }
         };
-        let rect = should_float.then(|| centered_float_rect(usable));
-        let record = WindowRecord::new(id.clone(), app_id, title, parent, placement, rect);
+        record.float_rect = should_float.then(|| centered_float_rect(usable));
+        record.rules_applied = record.app_id.is_some();
+        record.desired_fullscreen = false;
+        record.tiling_anchor = None;
         self.windows.insert(id.clone(), record);
         if parent_stashed {
             return;
@@ -135,19 +160,12 @@ impl DesktopState {
         self.stash.retain(|w| w != id);
 
         if let Some(ws) = rec.workspace().and_then(|n| self.workspaces.get_mut(&n)) {
-            ws.focus_history.retain(|w| w != id);
-            ws.floats.retain(|w| w != id);
-            if let Placement::Tiled { node, .. } = rec.placement {
-                let _ = ws.tree.remove_leaf(node);
-            }
+            ws.remove_member(id, &rec.placement);
         }
         if self.focused_window.as_deref() == Some(id) {
             self.focused_window = None;
         }
-        if let Some(pw) = &self.pending_warp
-            && pw.goal == WarpGoal::FocusedWindow
-            && self.focused_window.is_none()
-        {
+        if self.pending_warp == Some(WarpGoal::FocusedWindow) && self.focused_window.is_none() {
             self.pending_warp = None;
         }
 
@@ -165,10 +183,9 @@ impl DesktopState {
             return Err("session is locked".into());
         }
 
-        let want_warp = match warp_override {
-            Some(w) => w,
-            None => from_keyboard && self.config.raw.keyboard.warp && cmd.default_keyboard_warp(),
-        };
+        let want_warp = warp_override.unwrap_or_else(|| {
+            from_keyboard && self.config.raw.keyboard.warp && cmd.default_keyboard_warp()
+        });
 
         let mut swap_target_output: Option<OutputId> = None;
         let mut changed = match cmd {
@@ -181,19 +198,17 @@ impl DesktopState {
                 self.next_split_axis = Some(*axis);
                 true
             }
-            Command::Floating { mode, window } => {
-                let target = window
-                    .clone()
-                    .or_else(|| self.focused_window.clone())
-                    .ok_or("no target window")?;
-                self.set_window_floating(&target, *mode)?
-            }
-            Command::Fullscreen { mode, window } => {
-                let target = window
-                    .clone()
-                    .or_else(|| self.focused_window.clone())
-                    .ok_or("no target window")?;
-                self.set_window_fullscreen(&target, *mode)?
+            Command::Floating { mode, window } | Command::Fullscreen { mode, window } => {
+                let id = window
+                    .as_ref()
+                    .or(self.focused_window.as_ref())
+                    .ok_or("no target window")?
+                    .clone();
+                if matches!(cmd, Command::Floating { .. }) {
+                    self.set_window_floating(&id, *mode)?
+                } else {
+                    self.set_window_fullscreen(&id, *mode)?
+                }
             }
             Command::Workspace { target } => self.switch_workspace(*target)?,
             Command::MoveToWorkspace { target, follow } => {
@@ -212,9 +227,7 @@ impl DesktopState {
             Command::CursorWarp {
                 target: WarpTarget::Focused,
             } => {
-                self.pending_warp = Some(PendingWarp {
-                    goal: WarpGoal::FocusedWindow,
-                });
+                self.pending_warp = Some(WarpGoal::FocusedWindow);
                 return Ok(CommandOutcome {
                     changed: true,
                     result: json!({ "changed": true, "warp_scheduled": true }),
@@ -224,11 +237,7 @@ impl DesktopState {
             Command::WindowGeometry { window, rect } => self.set_window_geometry(window, *rect)?,
             Command::TreeSet { workspace, root } => self.set_workspace_tree(*workspace, root)?,
             Command::BindingsPassthrough { mode } => {
-                let next = match mode {
-                    ToggleMode::Toggle => !self.passthrough,
-                    ToggleMode::On => true,
-                    ToggleMode::Off => false,
-                };
+                let next = mode.resolve(self.passthrough);
                 let c = next != self.passthrough;
                 self.passthrough = next;
                 c
@@ -256,14 +265,10 @@ impl DesktopState {
             changed |= self.raise_floating_window(&wid);
         }
 
-        let mut scheduled_warp = false;
-        if changed && want_warp {
-            let goal = match swap_target_output {
-                Some(oid) => WarpGoal::OutputCenter(oid),
-                None => WarpGoal::FocusedWindow,
-            };
-            self.pending_warp = Some(PendingWarp { goal });
-            scheduled_warp = true;
+        let scheduled_warp = changed && want_warp;
+        if scheduled_warp {
+            self.pending_warp =
+                Some(swap_target_output.map_or(WarpGoal::FocusedWindow, WarpGoal::OutputCenter));
         }
 
         Ok(CommandOutcome {
@@ -329,9 +334,7 @@ impl DesktopState {
     /// Schedule a delayed warp to the currently focused window when eligible.
     pub fn schedule_focused_window_warp(&mut self) {
         if !self.locked && !self.grab_active && !self.exclusive_layer_focus {
-            self.pending_warp = Some(PendingWarp {
-                goal: WarpGoal::FocusedWindow,
-            });
+            self.pending_warp = Some(WarpGoal::FocusedWindow);
         }
     }
 
@@ -351,8 +354,8 @@ impl DesktopState {
             self.pending_warp = None;
             return None;
         }
-        let goal = self.pending_warp.take()?.goal;
-        let output = match (goal, self.focused_window.as_ref()) {
+        let goal = self.pending_warp.take()?;
+        let pt = match (goal, self.focused_window.as_ref()) {
             (WarpGoal::FocusedWindow, Some(w)) => {
                 let frame = self
                     .compute_frame_plan()
@@ -366,20 +369,15 @@ impl DesktopState {
                     r.width = width.min(r.width).max(1);
                     r.height = height.min(r.height).max(1);
                 }
-                let p = r.center();
-                self.hover.expected_warp_pos = Some(p);
-                return Some(p);
+                r.center()
             }
-            (WarpGoal::OutputCenter(oid), _) => Some(oid),
-            (WarpGoal::FocusedWindow, None) => self.focused_output,
+            (WarpGoal::OutputCenter(oid), _) => self.outputs.get(&oid)?.full_rect.center(),
+            (WarpGoal::FocusedWindow, None) => {
+                self.outputs.get(&self.focused_output?)?.full_rect.center()
+            }
         };
-        let pt = output
-            .and_then(|id| self.outputs.get(&id))
-            .map(|o| o.full_rect.center());
-        if let Some(p) = pt {
-            self.hover.expected_warp_pos = Some(p);
-        }
-        pt
+        self.hover.expected_warp_pos = Some(pt);
+        Some(pt)
     }
 
     pub fn compute_frame_plan(&self) -> DesiredFramePlan {
