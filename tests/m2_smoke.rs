@@ -321,3 +321,86 @@ fn m4a_capabilities_spawn_passthrough_and_live_reload() {
     }
     panic!("river did not exit after `stile exit`");
 }
+
+#[test]
+fn seat_recreation_reconciles_bindings_and_cursor() {
+    use stile::protocol::river_input_management_v1::{
+        river_input_device_v1::RiverInputDeviceV1,
+        river_input_manager_v1::{self, RiverInputManagerV1},
+    };
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::wl_registry::{self, WlRegistry},
+    };
+
+    struct Probe;
+    impl Dispatch<WlRegistry, GlobalListContents> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<RiverInputManagerV1, ()> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &RiverInputManagerV1,
+            _: river_input_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+        wayland_client::event_created_child!(Probe, RiverInputManagerV1, [
+            river_input_manager_v1::EVT_INPUT_DEVICE_OPCODE => (RiverInputDeviceV1, ())
+        ]);
+    }
+    wayland_client::delegate_noop!(Probe: ignore RiverInputDeviceV1);
+
+    let session = HeadlessSession::start();
+    let sock = UnixStream::connect(session.runtime_dir.join(&session.wayland_display)).unwrap();
+    let conn = Connection::from_socket(sock).unwrap();
+    let (globals, mut queue) = registry_queue_init::<Probe>(&conn).unwrap();
+    let manager: RiverInputManagerV1 = globals.bind(&queue.handle(), 1..=1, ()).unwrap();
+    let seat_count = || {
+        globals
+            .contents()
+            .with_list(|g| g.iter().filter(|g| g.interface == "wl_seat").count())
+    };
+    let initial = seat_count();
+    assert_eq!(initial, 1);
+
+    fs::write(
+        &session.cfg_path,
+        r#"version = 1
+[cursor]
+theme = "default"
+size = 28
+[bindings.press]
+"F6" = { command = { op = "workspace", target = 2 } }
+"#,
+    )
+    .unwrap();
+
+    // Reuse the same name with fresh River objects. Each manage-phase command
+    // gives Stile a chance to handle the preceding seat event.
+    for workspace in ["2", "3"] {
+        manager.create_seat("temporary".to_owned());
+        queue.roundtrip(&mut Probe).unwrap();
+        assert_eq!(seat_count(), initial + 1);
+        session.cli(&["reload"]);
+        manager.destroy_seat("temporary".to_owned());
+        queue.roundtrip(&mut Probe).unwrap();
+        assert_eq!(seat_count(), initial);
+        session.cli(&["workspace", workspace]);
+        assert_eq!(
+            session.cli(&["get", "state"])["result"]["focused_workspace"],
+            workspace.parse::<u32>().unwrap()
+        );
+    }
+}

@@ -19,7 +19,8 @@ use wayland_client::{Connection, Proxy, QueueHandle};
 use crate::cli::SessionMode;
 use crate::command::{Command, Point, Rect, ResponseEnvelope, SubscribeTopic, ToggleMode};
 use crate::config::{
-    PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate, resolve_config_path,
+    KeyChord, PointerChord, ResolvedKeyBinding, ValidatedConfig, load_and_validate,
+    resolve_config_path,
 };
 use crate::interaction::{ActiveGrab, GestureKind};
 use crate::ipc::{IpcServer, default_server_socket_path};
@@ -29,21 +30,25 @@ use crate::model::checkpoint::{
 use crate::model::query::{RuntimeCapabilities, query_state_json};
 use crate::model::{DesktopState, OutputId};
 use crate::protocol::river_input_management_v1::river_input_manager_v1::RiverInputManagerV1;
-use crate::protocol::river_layer_shell_v1::river_layer_shell_v1::RiverLayerShellV1;
+use crate::protocol::river_layer_shell_v1::{
+    river_layer_shell_seat_v1::RiverLayerShellSeatV1, river_layer_shell_v1::RiverLayerShellV1,
+};
 use crate::protocol::river_libinput_config_v1::river_libinput_config_v1::RiverLibinputConfigV1;
 use crate::protocol::river_window_management_v1::{
     river_node_v1::RiverNodeV1, river_output_v1::RiverOutputV1,
     river_pointer_binding_v1::RiverPointerBindingV1, river_seat_v1::RiverSeatV1,
     river_window_manager_v1::RiverWindowManagerV1, river_window_v1::RiverWindowV1,
 };
-use crate::protocol::river_xkb_bindings_v1::river_xkb_bindings_v1::RiverXkbBindingsV1;
+use crate::protocol::river_xkb_bindings_v1::{
+    river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1, river_xkb_bindings_v1::RiverXkbBindingsV1,
+};
 use crate::protocol::river_xkb_config_v1::river_xkb_config_v1::RiverXkbConfigV1;
 use crate::protocol::single_pixel_buffer::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use crate::protocol::viewporter::wp_viewporter::WpViewporter;
 use crate::protocol::wlr_output_management::zwlr_output_manager_v1::ZwlrOutputManagerV1;
 use crate::protocol::wlr_output_power_management::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
 use crate::session::SessionController;
-use bindings::{BindingsController, LayerShellController};
+use bindings::{BindingSlot, BindingsController, LayerFocus, LayerShellController};
 use input_ctl::InputController;
 use output_ctl::OutputController;
 use preview::DropPreview;
@@ -154,6 +159,11 @@ impl OutputProxyEntry {
 #[derive(Debug)]
 pub struct SeatProxyEntry {
     pub proxy: RiverSeatV1,
+    pub layer_seat: Option<RiverLayerShellSeatV1>,
+    pub layer_focus: LayerFocus,
+    pub kb_seat: Option<RiverXkbBindingsSeatV1>,
+    pub slots: HashMap<KeyChord, BindingSlot>,
+    pub applied_cursor: Option<(String, u32)>,
     pub wl_seat_name: Option<u32>,
     pub removed: bool,
     pub pointer_pos: Option<Point>,
@@ -170,9 +180,14 @@ pub struct SeatProxyEntry {
 }
 
 impl SeatProxyEntry {
-    pub fn new(proxy: RiverSeatV1) -> Self {
+    pub fn new(proxy: RiverSeatV1, layer_seat: Option<RiverLayerShellSeatV1>) -> Self {
         Self {
             proxy,
+            layer_seat,
+            layer_focus: LayerFocus::None,
+            kb_seat: None,
+            slots: HashMap::new(),
+            applied_cursor: None,
             wl_seat_name: None,
             removed: false,
             pointer_pos: None,
@@ -477,7 +492,7 @@ impl RiverApp {
             return Err(err);
         }
         app.input_ctl
-            .apply_config(&app.state.config, &app.seats, &app.qh);
+            .apply_config(&app.state.config, &mut app.seats, &app.qh);
         app.session
             .import_activation_env(&app.state.config, &mut app.children);
 
@@ -492,8 +507,7 @@ impl RiverApp {
             let _ = conn.flush();
         }
 
-        let cleanups = app.bindings.drain_armed_cleanups(&app.loop_handle);
-        app.run_cleanup_bindings(cleanups);
+        app.drain_armed_cleanups();
 
         if let Some(err) = app.fatal_error {
             return Err(err);
@@ -552,8 +566,7 @@ impl RiverApp {
             return false;
         }
 
-        let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-        self.run_cleanup_bindings(cleanups);
+        self.drain_armed_cleanups();
         self.flush_pending_responses();
 
         let resp = ResponseEnvelope::ok(

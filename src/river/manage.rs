@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde_json::{Value, json};
 use wayland_client::Proxy;
 use wayland_client::backend::ObjectId;
@@ -14,7 +12,8 @@ use crate::protocol::river_window_management_v1::{
     river_window_v1::{Capabilities, Edges},
 };
 use crate::river::bindings::{
-    BindingSlot, PendingKeyEvent, escape_chord, find_press, find_release, is_passthrough_chord,
+    BindingSlot, LayerFocus, PendingKeyEvent, escape_chord, find_press, find_release,
+    is_passthrough_chord,
 };
 use crate::river::{PendingManageAction, PendingResponse, PointerBindingKind, RiverApp};
 
@@ -23,8 +22,7 @@ impl RiverApp {
         if let Some(locked) = self.pending_lock_change.take() {
             self.state.locked = locked;
             if locked {
-                let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-                self.run_cleanup_bindings(cleanups);
+                self.drain_armed_cleanups();
                 self.cancel_active_grab();
             }
         }
@@ -77,21 +75,20 @@ impl RiverApp {
             .map(|(id, _)| id.clone())
             .collect();
         for sid in removed_seats {
-            self.state.exclusive_layer_focus = self.layer_shell.remove_seat(&sid);
-            let cleanups = self.bindings.remove_seat(&sid, &self.loop_handle);
-            self.run_cleanup_bindings(cleanups);
-            self.input_ctl.cursor_applied.remove(&sid);
-            if let Some(mut seat) = self.seats.remove(&sid) {
+            if let Some(seat) = self.seats.remove(&sid) {
+                self.update_layer_focus();
+                if self
+                    .bindings
+                    .active_repeat
+                    .as_ref()
+                    .is_some_and(|r| r.seat_id == sid)
+                {
+                    self.bindings.cancel_repeat(&self.loop_handle);
+                }
+                self.run_cleanup_bindings(seat.destroy());
                 if self.active_grab.as_ref().is_some_and(|(s, _)| s == &sid) {
                     self.cancel_active_grab();
                 }
-                if let Some(pb) = seat.move_binding.take() {
-                    pb.destroy();
-                }
-                if let Some(pb) = seat.resize_binding.take() {
-                    pb.destroy();
-                }
-                seat.proxy.destroy();
             }
         }
 
@@ -186,7 +183,7 @@ impl RiverApp {
             self.state.pending_warp = None;
             self.initial_adopted = true;
         } else if !new_win_objs.is_empty() && !self.state.exclusive_layer_focus {
-            self.layer_shell.clear_non_exclusive_defer();
+            self.clear_non_exclusive_defer();
         }
 
         let new_window_warp_candidate = if !just_adopted
@@ -264,7 +261,7 @@ impl RiverApp {
             {
                 any_window_interaction = true;
                 if !self.state.exclusive_layer_focus {
-                    self.layer_shell.clear_non_exclusive_defer();
+                    self.clear_non_exclusive_defer();
                 }
                 self.state.handle_window_interaction(&iw);
             }
@@ -360,8 +357,7 @@ impl RiverApp {
                     warp,
                 } => {
                     if matches!(command, Command::Exit {}) && !self.state.locked {
-                        let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-                        self.run_cleanup_bindings(cleanups);
+                        self.drain_armed_cleanups();
                         let resp = ResponseEnvelope::ok(
                             req_id,
                             &self.state.instance_id,
@@ -458,8 +454,8 @@ impl RiverApp {
                 .as_ref()
                 .and_then(|wid| self.find_window_obj(wid))
                 .map(|oid| self.windows[&oid].proxy.clone());
-            for (sid, seat) in &self.seats {
-                if self.layer_shell.seat_defers_focus(sid) {
+            for seat in self.seats.values() {
+                if seat.layer_focus != LayerFocus::None {
                     continue;
                 }
                 if let Some(fp) = &focus_proxy {
@@ -479,14 +475,8 @@ impl RiverApp {
         self.layer_shell
             .sync_default_output(focused_out_obj.as_ref());
         self.reconcile_pointer_bindings();
-        let seat_proxies: HashMap<ObjectId, _> = self
-            .seats
-            .iter()
-            .filter(|(_, s)| !s.removed)
-            .map(|(id, s)| (id.clone(), s.proxy.clone()))
-            .collect();
         self.bindings.reconcile(
-            &seat_proxies,
+            &mut self.seats,
             &self.state.config,
             self.state.locked,
             self.state.passthrough,
@@ -667,7 +657,7 @@ impl RiverApp {
                     self.bindings.cancel_repeat(&self.loop_handle);
                 }
                 if !self.state.exclusive_layer_focus && cmd_clears_layer_defer(cmd) {
-                    self.layer_shell.clear_non_exclusive_defer();
+                    self.clear_non_exclusive_defer();
                 }
                 Ok(out)
             }
@@ -676,8 +666,7 @@ impl RiverApp {
 
     fn dispatch_keyboard_binding(&mut self, binding: &ResolvedKeyBinding) -> bool {
         if matches!(binding.command, Command::Exit {}) && !self.state.locked {
-            let cleanups = self.bindings.drain_armed_cleanups(&self.loop_handle);
-            self.run_cleanup_bindings(cleanups);
+            self.drain_armed_cleanups();
             self.wm.exit_session();
             self.stopped = true;
             self.loop_signal.stop();
@@ -702,7 +691,7 @@ impl RiverApp {
         seat_id: &ObjectId,
         chord: &KeyChord,
     ) -> Option<&mut BindingSlot> {
-        self.bindings.seats.get_mut(seat_id)?.slots.get_mut(chord)
+        self.seats.get_mut(seat_id)?.slots.get_mut(chord)
     }
 
     fn process_pending_key_events(&mut self) {
@@ -811,7 +800,7 @@ impl RiverApp {
             );
         }
         self.input_ctl
-            .apply_config(&self.state.config, &self.seats, &self.qh);
+            .apply_config(&self.state.config, &mut self.seats, &self.qh);
         self.session
             .on_reload_success(&self.state.config, &mut self.children);
         Ok(json!({

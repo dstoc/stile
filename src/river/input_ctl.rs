@@ -20,7 +20,6 @@ use crate::protocol::river_libinput_config_v1::{
     },
     river_libinput_result_v1::{self, RiverLibinputResultV1},
 };
-use crate::protocol::river_window_management_v1::river_seat_v1::RiverSeatV1;
 use crate::protocol::river_xkb_config_v1::{
     river_xkb_config_v1::{self, KeymapFormat, RiverXkbConfigV1},
     river_xkb_keyboard_v1::{self, RiverXkbKeyboardV1},
@@ -83,14 +82,13 @@ pub struct InputController {
     pub active_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
     pub pending_keymap: Option<(RiverXkbKeymapV1, Option<String>)>,
     pub pending_results: HashMap<ObjectId, &'static str>,
-    pub cursor_applied: HashMap<ObjectId, (String, u32)>,
 }
 
 impl InputController {
     pub fn apply_config(
         &mut self,
         cfg: &ValidatedConfig,
-        seats: &HashMap<ObjectId, SeatProxyEntry>,
+        seats: &mut HashMap<ObjectId, SeatProxyEntry>,
         qh: &QueueHandle<RiverApp>,
     ) {
         self.sync_keymap(cfg, qh);
@@ -102,34 +100,10 @@ impl InputController {
         for id in ids {
             self.apply_touchpad_by_id(&id, cfg, qh);
         }
-        for seat in seats.values() {
+        for seat in seats.values_mut() {
             if !seat.removed {
-                self.apply_cursor_to_seat(&seat.proxy, cfg);
+                seat.apply_cursor(cfg);
             }
-        }
-    }
-
-    pub fn apply_cursor_to_seat(&mut self, seat: &RiverSeatV1, cfg: &ValidatedConfig) {
-        if seat.version() < 2 {
-            return;
-        }
-        let sid = seat.id();
-        let want = cfg
-            .raw
-            .cursor
-            .theme
-            .as_ref()
-            .map(|t| (t.clone(), cfg.raw.cursor.size));
-        match want {
-            Some(pair) if self.cursor_applied.get(&sid) != Some(&pair) => {
-                seat.set_xcursor_theme(pair.0.clone(), pair.1);
-                self.cursor_applied.insert(sid, pair);
-            }
-            None if self.cursor_applied.contains_key(&sid) => {
-                seat.set_xcursor_theme("default".to_owned(), cfg.raw.cursor.size);
-                self.cursor_applied.remove(&sid);
-            }
-            _ => {}
         }
     }
 
@@ -245,6 +219,26 @@ impl InputController {
             {
                 self.pending_results.insert(res.id(), label);
             }
+        }
+    }
+}
+
+impl SeatProxyEntry {
+    pub(crate) fn apply_cursor(&mut self, cfg: &ValidatedConfig) {
+        if self.proxy.version() < 2 {
+            return;
+        }
+        let cursor = &cfg.raw.cursor;
+        let want = cursor
+            .theme
+            .as_ref()
+            .map(|theme| (theme.clone(), cursor.size));
+        if self.applied_cursor != want {
+            self.proxy.set_xcursor_theme(
+                cursor.theme.as_deref().unwrap_or("default").to_owned(),
+                cursor.size,
+            );
+            self.applied_cursor = want;
         }
     }
 }

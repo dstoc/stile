@@ -18,15 +18,14 @@ use crate::protocol::river_layer_shell_v1::{
     river_layer_shell_v1::RiverLayerShellV1,
 };
 use crate::protocol::river_window_management_v1::{
-    river_output_v1::RiverOutputV1,
-    river_seat_v1::{Modifiers, RiverSeatV1},
+    river_output_v1::RiverOutputV1, river_seat_v1::Modifiers,
 };
 use crate::protocol::river_xkb_bindings_v1::{
     river_xkb_binding_v1::{self, RiverXkbBindingV1},
     river_xkb_bindings_seat_v1::{self, RiverXkbBindingsSeatV1},
     river_xkb_bindings_v1::RiverXkbBindingsV1,
 };
-use crate::river::{PendingManageAction, RiverApp};
+use crate::river::{PendingManageAction, RiverApp, SeatProxyEntry};
 
 const WATCHED_MOD_BITS: u32 = MOD_SHIFT | MOD_CTRL | MOD_MOD1 | MOD_MOD3 | MOD_MOD4 | MOD_MOD5;
 const DEFAULT_REPEAT_DELAY_MS: u64 = 600;
@@ -46,17 +45,10 @@ pub struct LayerOutputEntry {
     pub non_exclusive: Option<Rect>,
 }
 
-#[derive(Debug)]
-pub struct LayerSeatEntry {
-    pub proxy: RiverLayerShellSeatV1,
-    pub focus: LayerFocus,
-}
-
 #[derive(Default)]
 pub struct LayerShellController {
     pub global: Option<RiverLayerShellV1>,
     pub outputs: HashMap<ObjectId, LayerOutputEntry>,
-    pub seats: HashMap<ObjectId, LayerSeatEntry>,
     pub last_default_output: Option<ObjectId>,
 }
 
@@ -86,49 +78,6 @@ impl LayerShellController {
         }
     }
 
-    pub fn attach_seat(&mut self, seat: &RiverSeatV1, qh: &QueueHandle<RiverApp>) {
-        if let Some(ls) = &self.global
-            && !self.seats.contains_key(&seat.id())
-        {
-            let sid = seat.id();
-            let proxy = ls.get_seat(seat, qh, sid.clone());
-            self.seats.insert(
-                sid,
-                LayerSeatEntry {
-                    proxy,
-                    focus: LayerFocus::None,
-                },
-            );
-        }
-    }
-
-    pub fn remove_seat(&mut self, seat_id: &ObjectId) -> bool {
-        if let Some(entry) = self.seats.remove(seat_id) {
-            entry.proxy.destroy();
-        }
-        self.any_exclusive()
-    }
-
-    pub fn any_exclusive(&self) -> bool {
-        self.seats
-            .values()
-            .any(|s| s.focus == LayerFocus::Exclusive)
-    }
-
-    pub fn seat_defers_focus(&self, seat_id: &ObjectId) -> bool {
-        self.seats
-            .get(seat_id)
-            .is_some_and(|s| s.focus != LayerFocus::None)
-    }
-
-    pub fn clear_non_exclusive_defer(&mut self) {
-        for s in self.seats.values_mut() {
-            if s.focus == LayerFocus::NonExclusive {
-                s.focus = LayerFocus::None;
-            }
-        }
-    }
-
     pub fn non_exclusive_area(&self, output_id: &ObjectId) -> Option<Rect> {
         self.outputs.get(output_id).and_then(|o| o.non_exclusive)
     }
@@ -153,13 +102,6 @@ pub struct BindingSlot {
 }
 
 #[derive(Debug)]
-pub struct SeatBindings {
-    pub kb_seat: Option<RiverXkbBindingsSeatV1>,
-    pub watched_mods: u32,
-    pub slots: HashMap<KeyChord, BindingSlot>,
-}
-
-#[derive(Debug)]
 pub enum PendingKeyEvent {
     Pressed { seat_id: ObjectId, chord: KeyChord },
     StopRepeat { seat_id: ObjectId, chord: KeyChord },
@@ -178,64 +120,15 @@ pub struct ActiveRepeat {
 #[derive(Default)]
 pub struct BindingsController {
     pub global: Option<RiverXkbBindingsV1>,
-    pub seats: HashMap<ObjectId, SeatBindings>,
     pub pending_events: Vec<PendingKeyEvent>,
     pub active_repeat: Option<ActiveRepeat>,
     pub(crate) next_repeat_gen: u64,
 }
 
 impl BindingsController {
-    pub fn attach_seat(&mut self, seat: &RiverSeatV1, qh: &QueueHandle<RiverApp>) {
-        if let Some(xb) = &self.global
-            && !self.seats.contains_key(&seat.id())
-        {
-            let sid = seat.id();
-            let kb_seat = (xb.version() >= 2).then(|| xb.get_seat(seat, qh, sid.clone()));
-            self.seats.insert(
-                sid,
-                SeatBindings {
-                    kb_seat,
-                    watched_mods: 0,
-                    slots: HashMap::new(),
-                },
-            );
-        }
-    }
-
-    pub fn remove_seat(
-        &mut self,
-        seat_id: &ObjectId,
-        loop_handle: &LoopHandle<'static, RiverApp>,
-    ) -> Vec<ResolvedKeyBinding> {
-        if self
-            .active_repeat
-            .as_ref()
-            .is_some_and(|r| &r.seat_id == seat_id)
-        {
-            self.cancel_repeat(loop_handle);
-        }
-        let mut cleanups = Vec::new();
-        if let Some(seat) = self.seats.remove(seat_id) {
-            for mut slot in seat.slots.into_values() {
-                if let Some(rel) = slot.held_release.take()
-                    && rel.cleanup
-                {
-                    cleanups.push(rel);
-                }
-                slot.proxy.destroy();
-            }
-            if let Some(ks) = seat.kb_seat
-                && ks.version() >= 2
-            {
-                ks.destroy();
-            }
-        }
-        cleanups
-    }
-
     pub fn reconcile(
         &mut self,
-        seat_proxies: &HashMap<ObjectId, RiverSeatV1>,
+        seats: &mut HashMap<ObjectId, SeatProxyEntry>,
         cfg: &ValidatedConfig,
         locked: bool,
         passthrough: bool,
@@ -250,16 +143,13 @@ impl BindingsController {
         let pass_set: HashSet<&KeyChord> = cfg.passthrough_chords.iter().collect();
         let esc = escape_chord();
 
-        for (sid, seat) in &mut self.seats {
-            let Some(seat_proxy) = seat_proxies.get(sid) else {
-                continue;
-            };
-            if let Some(ks) = &seat.kb_seat
-                && ks.version() >= 3
-                && seat.watched_mods != WATCHED_MOD_BITS
-            {
-                ks.modifiers_watch(Modifiers::from_bits_truncate(WATCHED_MOD_BITS));
-                seat.watched_mods = WATCHED_MOD_BITS;
+        for (sid, seat) in seats {
+            if xb.version() >= 2 && seat.kb_seat.is_none() {
+                let kb_seat = xb.get_seat(&seat.proxy, qh, sid.clone());
+                if kb_seat.version() >= 3 {
+                    kb_seat.modifiers_watch(Modifiers::from_bits_truncate(WATCHED_MOD_BITS));
+                }
+                seat.kb_seat = Some(kb_seat);
             }
             for chord in press_set
                 .iter()
@@ -272,7 +162,7 @@ impl BindingsController {
                     .entry(chord.clone())
                     .or_insert_with(|| BindingSlot {
                         proxy: xb.get_xkb_binding(
-                            seat_proxy,
+                            &seat.proxy,
                             chord.keysym,
                             Modifiers::from_bits_truncate(chord.modifiers),
                             qh,
@@ -390,22 +280,59 @@ impl BindingsController {
             });
         }
     }
+}
 
-    pub fn drain_armed_cleanups(
-        &mut self,
-        loop_handle: &LoopHandle<'static, RiverApp>,
-    ) -> Vec<ResolvedKeyBinding> {
-        self.cancel_repeat(loop_handle);
-        let mut cleanups = Vec::new();
+impl RiverApp {
+    pub(crate) fn update_layer_focus(&mut self) {
+        self.state.exclusive_layer_focus = self
+            .seats
+            .values()
+            .any(|s| s.layer_focus == LayerFocus::Exclusive);
+    }
+
+    pub(crate) fn clear_non_exclusive_defer(&mut self) {
         for seat in self.seats.values_mut() {
-            for slot in seat.slots.values_mut() {
-                if slot.held_release.as_ref().is_some_and(|b| b.cleanup)
-                    && let Some(rel) = slot.held_release.take()
-                {
-                    cleanups.push(rel);
-                }
+            if seat.layer_focus == LayerFocus::NonExclusive {
+                seat.layer_focus = LayerFocus::None;
             }
         }
+    }
+
+    pub(crate) fn drain_armed_cleanups(&mut self) {
+        self.bindings.cancel_repeat(&self.loop_handle);
+        let cleanups = self
+            .seats
+            .values_mut()
+            .flat_map(|s| s.slots.values_mut())
+            .filter_map(|slot| slot.held_release.take_if(|b| b.cleanup))
+            .collect();
+        self.run_cleanup_bindings(cleanups);
+    }
+}
+
+impl SeatProxyEntry {
+    pub(crate) fn destroy(self) -> Vec<ResolvedKeyBinding> {
+        let cleanups = self
+            .slots
+            .into_values()
+            .filter_map(|slot| {
+                slot.proxy.destroy();
+                slot.held_release.filter(|b| b.cleanup)
+            })
+            .collect();
+        if let Some(kb) = self.kb_seat {
+            kb.destroy();
+        }
+        if let Some(layer) = self.layer_seat {
+            layer.destroy();
+        }
+        for binding in [self.move_binding, self.resize_binding]
+            .into_iter()
+            .flatten()
+        {
+            binding.destroy();
+        }
+        self.proxy.destroy();
         cleanups
     }
 }
@@ -462,15 +389,15 @@ river_dispatch!(
     ObjectId,
     |state, _p, event, sid, _qh| {
         use river_layer_shell_seat_v1::Event as E;
-        let Some(entry) = state.layer_shell.seats.get_mut(sid) else {
+        let Some(entry) = state.seats.get_mut(sid) else {
             return;
         };
-        entry.focus = match event {
+        entry.layer_focus = match event {
             E::FocusExclusive => LayerFocus::Exclusive,
             E::FocusNonExclusive => LayerFocus::NonExclusive,
             E::FocusNone => LayerFocus::None,
         };
-        state.state.exclusive_layer_focus = state.layer_shell.any_exclusive();
+        state.update_layer_focus();
     }
 );
 

@@ -7,7 +7,7 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 - [src/model/](file:///home/user/stile/src/model/mod.rs) — Pure in-memory policy state (`DesktopState`), binary/n-ary split trees (`tree.rs`), workspace assignment and output hotplug parking (`workspaces.rs`), directional navigation/move/wrap (`navigation.rs`), floats and global stash (`floating.rs`), command/rule policy and warp scheduling (`policy.rs`), JSON restart checkpoint/reconcile (`checkpoint.rs`), and JSON query formatting (`query.rs`).
 - [src/interaction.rs](file:///home/user/stile/src/interaction.rs) — Pointer move/resize grab state machine, tiled drag center/edge drop previews, and ancestor divider capture.
 - [src/river/](file:///home/user/stile/src/river/mod.rs) — Event loop (`calloop` + `calloop-wayland-source`) driving River Wayland protocols:
-  - [dispatch.rs](file:///home/user/stile/src/river/dispatch.rs): Wayland registry, window/output/seat/pointer events.
+  - [dispatch.rs](file:///home/user/stile/src/river/dispatch.rs): Wayland registry and window, output, seat and pointer events. Each `SeatProxyEntry` owns its layer-shell and XKB objects, binding slots, focus deferral and applied cursor theme.
   - [manage.rs](file:///home/user/stile/src/river/manage.rs): Manage/render phase sequencing (`manage_finish` / `render_finish`), SSD + clip boxes, fullscreen transient-dialog demotion, live reload, and delayed pointer warp.
   - [bindings.rs](file:///home/user/stile/src/river/bindings.rs): `river_xkb_bindings_v1` physical press/release tracking, held-binding retention across reload, `calloop::timer` repeat, single-fire armed cleanup, modifier watch, and `river_layer_shell_v1` non-exclusive areas and focus deferral.
   - [input_ctl.rs](file:///home/user/stile/src/river/input_ctl.rs): `river_input_manager_v1` repeat rate/delay, `river_xkb_config_v1` NUL-terminated sealed `memfd` keymap upload, `river_libinput_config_v1` touchpad settings, and `set_xcursor_theme`.
@@ -30,6 +30,6 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## Code Size
 
-- Production Rust (`src/**/*.rs`): **24 files**, **9,321 code lines** (**10,033 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **908 physical lines**).
+- Production Rust (`src/**/*.rs`): **24 files**, **9,249 code lines** (**9,954 physical lines**; largest handwritten file: [src/river/manage.rs](file:///home/user/stile/src/river/manage.rs) at **897 physical lines**).
 - Non-Rust production helper ([examples/display.sh](file:///home/user/stile/examples/display.sh)): **14 code lines** (**15 physical lines**).
-- Total counted production LOC: **9,335 code lines** (cap: 10,000; max file cap: 1,000).
+- Total counted production LOC: **9,263 code lines** (cap: 10,000; max file cap: 1,000).

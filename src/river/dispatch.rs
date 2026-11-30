@@ -90,13 +90,11 @@ river_dispatch!(RiverWindowManagerV1, (), |state, _wm, event, _d, qh| {
             state.outputs.insert(oid, OutputProxyEntry::new(id));
         }
         river_window_manager_v1::Event::Seat { id } => {
-            state.layer_shell.attach_seat(&id, qh);
-            state.bindings.attach_seat(&id, qh);
-            state
-                .input_ctl
-                .apply_cursor_to_seat(&id, &state.state.config);
             let oid = id.id();
-            state.seats.insert(oid, SeatProxyEntry::new(id));
+            let layer_seat = state.layer_shell.global.as_ref().map(|ls| ls.get_seat(&id, qh, oid.clone()));
+            let mut seat = SeatProxyEntry::new(id, layer_seat);
+            seat.apply_cursor(&state.state.config);
+            state.seats.insert(oid, seat);
         }
     }
 }, children: [
