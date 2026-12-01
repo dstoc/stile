@@ -97,22 +97,23 @@ impl DesktopState {
         id: &str,
         app_id: Option<String>,
         title: Option<String>,
-        parent: Option<WindowId>,
+        parent: Option<Option<WindowId>>,
     ) {
         let first_float = self.should_float(app_id.as_deref());
         let stashed_parent = parent
             .as_ref()
+            .and_then(Option::as_ref)
             .and_then(|p| self.windows.get(p))
             .is_some_and(WindowRecord::is_stashed);
         let Some(rec) = self.windows.get_mut(id) else {
             return;
         };
-        let reparented = parent.is_some() && rec.parent != parent;
+        let reparented = parent.as_ref().is_some_and(|next| rec.parent != *next);
         let first_app_id = app_id.is_some() && !rec.rules_applied;
         if title.is_some() {
             rec.title = title;
         }
-        if parent.is_some() {
+        if let Some(parent) = parent {
             rec.parent = parent;
         }
         if app_id.is_some() {

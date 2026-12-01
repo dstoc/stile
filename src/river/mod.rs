@@ -65,7 +65,8 @@ mod subscriptions;
 pub struct WindowMetadata {
     pub app_id: Option<String>,
     pub title: Option<String>,
-    pub parent: Option<RiverWindowV1>,
+    // No event leaves the current parent alone. A parent event can explicitly clear it.
+    pub parent: Option<Option<RiverWindowV1>>,
     pub size_hint: Option<[(i32, i32); 2]>,
 }
 

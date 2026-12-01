@@ -41,6 +41,10 @@ enum ClientCmd {
     CloseWindow {
         handle: u64,
     },
+    DetachWindow {
+        handle: u64,
+        title: String,
+    },
     Draw {
         handle: u64,
         width: i32,
@@ -330,6 +334,12 @@ impl WaylandDriver {
                                 old.destroy();
                             }
                         }
+                        ClientCmd::DetachWindow { handle, title } => {
+                            let win = &state.windows[&handle];
+                            win.toplevel.set_parent(None);
+                            win.toplevel.set_title(title);
+                            win.surface.commit();
+                        }
                         ClientCmd::CloseWindow { handle } => {
                             if let Some(mut w) = state.windows.remove(&handle) {
                                 state.xdg_to_handle.remove(&w.xdg_surface.id());
@@ -446,6 +456,15 @@ impl WaylandDriver {
                 handle,
                 width,
                 height,
+            })
+            .unwrap();
+    }
+
+    pub(super) fn detach_window(&self, handle: u64, title: &str) {
+        self.tx
+            .send(ClientCmd::DetachWindow {
+                handle,
+                title: title.into(),
             })
             .unwrap();
     }
