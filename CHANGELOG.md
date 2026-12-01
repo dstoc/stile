@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/dstoc/stile/compare/v0.1.1...v0.1.2) (2026-12-01)
+
+
+### Features
+
+* restore one stashed float and its transient family ([12cbf44](https://github.com/dstoc/stile/commit/12cbf44efa52a6f2abf303c5ed704082899a53d0))
+
 ## [0.1.1](https://github.com/dstoc/stile/compare/v0.1.0...v0.1.1) (2026-11-30)
 
 
