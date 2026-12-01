@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::command::{
-    Axis, Command, Direction, LayerTarget, PowerMode, SplitOp, ToggleMode, WarpTarget,
+    Axis, Command, Direction, FloatsOp, LayerTarget, PowerMode, SplitOp, ToggleMode, WarpTarget,
 };
 
 crate::command::keywords! { pub SessionMode default Desktop: Desktop, Nested; }
@@ -101,6 +101,13 @@ cli_commands! {
             Command::Split { axis: SplitOp::from_str(&action, false)
                 .map_err(|_| format!("unknown split subcommand '{action}'"))? }
         },
+        /// Toggle, stash, or restore floating windows. Restore accepts a window ID.
+        Floats { mode: FloatsOp = default, --window: Option<String>, --instance: Option<String> }
+            => match (mode, window, instance) {
+                (FloatsOp::Restore, Some(window), instance) => Command::RestoreFloat { window, instance },
+                (mode, None, None) => Command::Floats { mode },
+                _ => return Err("targeted restore requires floats restore --window <id>".into()),
+            },
         /// Switch workspaces or move the current workspace to another output.
         Workspace {
             action: String,

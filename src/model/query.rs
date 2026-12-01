@@ -10,6 +10,7 @@ pub struct RuntimeCapabilities {
     #[serde(rename = "xwayland")]
     pub xwayland_enabled: bool,
     pub shortcuts_inhibit: bool,
+    pub targeted_float_restore: bool,
     pub session_mode: crate::cli::SessionMode,
 }
 

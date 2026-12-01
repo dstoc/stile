@@ -4,6 +4,8 @@ mod common;
 mod layout;
 #[path = "model_invariants/queries.rs"]
 mod queries;
+#[path = "model_invariants/stash.rs"]
+mod stash;
 
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,

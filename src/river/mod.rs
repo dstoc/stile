@@ -246,6 +246,7 @@ impl RiverApp {
             versions,
             xwayland_enabled: std::env::var_os("DISPLAY").is_some(),
             shortcuts_inhibit: false,
+            targeted_float_restore: true,
             session_mode,
         };
 

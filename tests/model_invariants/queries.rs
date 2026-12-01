@@ -10,6 +10,7 @@ fn query(state: &DesktopState, kind: QueryKind, heads: Vec<Value>) -> Value {
         versions: [("river_window_manager_v1", 6)].into(),
         xwayland_enabled: false,
         shortcuts_inhibit: false,
+        targeted_float_restore: true,
         session_mode: SessionMode::Nested,
     };
     query_state_json(state, kind, &caps, || heads)
