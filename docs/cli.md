@@ -33,7 +33,7 @@ Resolution order: `--socket` -> `$STILE_SOCKET` -> `$XDG_RUNTIME_DIR/stile-$WAYL
   - `stile workspace move-to-output [OUTPUT] [--direction left|right|up|down]`
   - `stile move-to-workspace <num|next-on-output|prev-on-output> [--follow]`
   - `stile floats [toggle|stash|restore]`
-  - `stile floats restore --window <id> [--instance <id>]` restores the selected stashed window to the active workspace and focuses it. It also restores its stashed transient family (dialogs and hidden ancestors), but leaves unrelated floats in the stash. Stile does not override application-modal input restrictions.
+  - `stile floats restore --window <id> [--instance <id>]` restores the selected stashed window to the active workspace and focuses it. It restores the stashed members of its transient family in their previous stacking order. Unrelated floats stay in the stash. Stile does not override application-modal input restrictions.
 - **Outputs**:
   - `stile output focus left|right|up|down`
   - `stile output power on|off [OUTPUT|*]`
@@ -53,7 +53,7 @@ Output configuration keeps earlier session overrides for fields omitted from a l
 
 `get windows` identifies a stashed window by `placement: "stashed"` and `workspace: null`.
 `get capabilities` reports `targeted_float_restore: true` when the running manager supports targeted restore.
-Pass the snapshot's `instance` to reject the operation if the manager changes before it runs.
+Pass the snapshot's `instance` to reject the operation if the current manager reports a different instance ID.
 An unavailable or non-stashed target, a locked session, exclusive layer focus, an active pointer grab, or no active workspace rejects the operation without changing the stash or focus.
 
 ## JSON Envelopes

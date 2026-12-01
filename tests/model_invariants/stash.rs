@@ -55,6 +55,7 @@ fn restore_targets_exact_id_and_keeps_stashed_transient_family_together() {
         assert_eq!(s.windows[id].workspace(), Some(2));
         assert!(s.windows[id].is_floating());
     }
+    assert_eq!(s.workspaces[&2].floats, ["parent", "dialog", "child"]);
     assert_eq!(
         s.compute_frame_plan().focused_window.as_deref(),
         Some("dialog")

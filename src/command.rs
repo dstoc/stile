@@ -330,7 +330,7 @@ command_catalog! { |desktop|
     OutputsConfigure [skip] { outputs: Vec<OutputConfigPatch> },
     /// Toggle, stash, or restore the global floating stash.
     Floats [skip] (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode).is_some(),
-    RestoreFloat [skip] (FOCUS) {
+    RestoreFloat [skip] (ACTIVATE) {
         window: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instance: Option<String>,
