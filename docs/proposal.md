@@ -196,6 +196,8 @@ Preserve the supplied `toggle-floats.sh` behaviour:
 Use River hide/show. Do not unmap the applications or create a special workspace. Stashed parents' new dialogs remain stashed. Stashing is a convenience, not a privacy boundary.
 
 Expose `floats toggle`, `floats stash`, `floats restore` and a query showing visible/stashed membership.
+`floats restore --window <id>` restores only the selected float and its stashed transient family onto the active workspace.
+Focus the selected window and leave unrelated stash entries unchanged.
 
 ## Workspaces
 

@@ -336,13 +336,14 @@ impl RiverApp {
     }
 
     fn apply_window_metadata(&mut self, id: &str, meta: WindowMetadata, new: bool) {
-        let parent = meta
-            .parent
-            .and_then(|p| self.windows.get(&p))
-            .map(|w| w.id.clone());
+        let parent = meta.parent.map(|parent| {
+            parent
+                .and_then(|p| self.windows.get(&p))
+                .map(|w| w.id.clone())
+        });
         if new {
             self.state
-                .add_window(id.to_owned(), meta.app_id, meta.title, parent);
+                .add_window(id.to_owned(), meta.app_id, meta.title, parent.flatten());
         } else {
             self.state
                 .update_window_metadata(id, meta.app_id, meta.title, parent);

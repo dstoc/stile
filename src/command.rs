@@ -329,7 +329,12 @@ command_catalog! { |desktop|
     OutputConfigure [skip] { output: OutputConfigPatch },
     OutputsConfigure [skip] { outputs: Vec<OutputConfigPatch> },
     /// Toggle, stash, or restore the global floating stash.
-    Floats (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode).is_some(),
+    Floats [skip] (ACTIVATE) { mode: FloatsOp = default } => desktop.floats_op(*mode).is_some(),
+    RestoreFloat [skip] (ACTIVATE) {
+        window: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+    } => desktop.restore_float(window, instance.as_deref())?,
     CursorWarp [skip] (ACTIVATE) { target: WarpTarget = default },
     WindowGeometry [skip] (KEYBOARD_WARP) { window: String, rect: Rect }
         => desktop.set_window_geometry(window, *rect)?,

@@ -4,6 +4,8 @@ mod common;
 mod layout;
 #[path = "model_invariants/queries.rs"]
 mod queries;
+#[path = "model_invariants/stash.rs"]
+mod stash;
 
 use stile::command::{
     Axis, Command, Direction, FloatsOp, LayerTarget, Point, Rect, SplitOp, ToggleMode,
@@ -375,7 +377,7 @@ fn learning_a_stashed_parent_unlinks_the_previous_tile() {
     )
     .unwrap();
     s.add_window("child".into(), None, None, None);
-    s.update_window_metadata("child", None, None, Some("parent".into()));
+    s.update_window_metadata("child", None, None, Some(Some("parent".into())));
     assert_eq!(s.stash, ["parent", "child"]);
     common::check_invariants(&s).unwrap();
 }

@@ -17,7 +17,17 @@ fn direct_cli_commands_use_the_wire_schema() {
             json!({"op":"fullscreen","mode":"on","window":"x"}),
         ),
         ("close --window y", json!({"op":"close","window":"y"})),
+        ("floats", json!({"op":"floats","mode":"toggle"})),
         ("floats stash", json!({"op":"floats","mode":"stash"})),
+        ("floats restore", json!({"op":"floats","mode":"restore"})),
+        (
+            "floats restore --window win-a",
+            json!({"op":"restore_float","window":"win-a"}),
+        ),
+        (
+            "floats restore --window win-a --instance manager-a",
+            json!({"op":"restore_float","window":"win-a","instance":"manager-a"}),
+        ),
         (
             "subscribe workspace modifiers",
             json!({"op":"subscribe","topics":["workspace","modifiers"]}),
@@ -67,6 +77,14 @@ fn offline_config_check_and_cli_errors_are_machine_readable() {
     );
     for (args, code) in [
         (vec!["get", "state"], "no_socket"),
+        (
+            vec!["floats", "stash", "--window", "win-a"],
+            "invalid_arguments",
+        ),
+        (
+            vec!["floats", "restore", "--instance", "manager-a"],
+            "invalid_arguments",
+        ),
         (
             vec!["outputs", "swap-workspaces", "only-one"],
             "invalid_arguments",

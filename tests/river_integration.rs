@@ -337,6 +337,41 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
 }
 
 #[test]
+fn restoring_a_parent_leaves_a_detached_child_stashed() {
+    let mut env = E2eEnv::start("nested", "1", "version = 1\n");
+    let client = env.client.as_mut().unwrap();
+    let parent = client.spawn_window("app", "parent", None, None);
+    let child = client.spawn_window("app", "child", Some(parent), None);
+    env.wait_windows_count(2);
+    let parent_id = env.win_by_title("parent")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child_row = env.win_by_title("child");
+    assert_eq!(child_row["parent"], parent_id);
+    env.cli(&["floating", "on", "--window", &parent_id]);
+    env.cli(&["floats", "stash"]);
+
+    // Seeing the new title means Stile received the client's detach request.
+    env.client
+        .as_ref()
+        .unwrap()
+        .detach_window(child, "detached");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !env.windows().iter().any(|w| w["title"] == "detached") {
+        assert!(Instant::now() < deadline, "missing title after detach");
+        thread::sleep(Duration::from_millis(10));
+    }
+    env.cli(&["floats", "restore", "--window", &parent_id]);
+    assert_eq!(
+        env.cli(&["get", "floats"])["result"]["stashed"],
+        json!([child_row["id"]])
+    );
+    assert!(env.win_by_title("detached")["parent"].is_null());
+    assert_eq!(env.win_by_title("parent")["focused"], true);
+}
+
+#[test]
 fn e2e_floating_stash_and_fullscreen_transient_dialog() {
     let mut env = E2eEnv::start("nested", "1", "version = 1\n");
 

@@ -59,7 +59,7 @@ protocol_events! {
         }
         E::AppId { app_id } => entry.pending.get_or_insert_default().app_id = app_id,
         E::Title { title } => entry.pending.get_or_insert_default().title = title,
-        E::Parent { parent } => entry.pending.get_or_insert_default().parent = parent,
+        E::Parent { parent } => entry.pending.get_or_insert_default().parent = Some(parent),
         E::DimensionsHint {
             min_width,
             min_height,

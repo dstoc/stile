@@ -129,6 +129,43 @@ impl DesktopState {
         Ok(rec.float_rect.replace(rect) != Some(rect))
     }
 
+    pub(crate) fn restore_float(
+        &mut self,
+        wid: &str,
+        instance: Option<&str>,
+    ) -> Result<bool, String> {
+        require! {
+            instance.is_none_or(|id| id == self.instance_id) => "Stile instance changed";
+            !self.exclusive_layer_focus && !self.grab_active => "keyboard focus is unavailable";
+            self.windows.get(wid).is_some_and(|w| w.is_stashed()) => "target window is not stashed";
+        }
+        let number = self.focused_workspace_num().ok_or("no active workspace")?;
+        let mut root = wid;
+        // Restore a dialog with its hidden ancestors and their stashed descendants.
+        let mut remaining_parents = self.windows.len();
+        while let Some(parent) = self.windows[root]
+            .parent
+            .as_deref()
+            .filter(|id| self.windows.get(*id).is_some_and(|w| w.is_stashed()))
+        {
+            require! { remaining_parents > 0 => "stashed window has a cyclic parent chain"; }
+            remaining_parents -= 1;
+            root = parent;
+        }
+        let stash = std::mem::take(&mut self.stash);
+        let (family, remaining): (Vec<_>, Vec<_>) = stash
+            .into_iter()
+            .partition(|w| w == root || self.is_descendant_of(w, root));
+        self.stash = remaining;
+        let target = (number, self.workspace_usable_rect(number));
+        for member in family {
+            self.relocate_float(member, Some(target));
+        }
+        self.exit_unrelated_fullscreen_if_needed(number, wid);
+        self.focus_window_direct(wid);
+        Ok(true)
+    }
+
     pub(crate) fn floats_op(&mut self, op: FloatsOp) -> Option<()> {
         let ws_num = self.focused_workspace_num()?;
         let floats = &self.workspaces[&ws_num].floats;
