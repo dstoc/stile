@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/dstoc/stile/compare/v0.1.2...v0.1.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* float dialogs when their parent arrives late ([#10](https://github.com/dstoc/stile/issues/10)) ([1b0bd59](https://github.com/dstoc/stile/commit/1b0bd59dfd57a65f9adc1512e362487db458dc79))
+
 ## [0.1.2](https://github.com/dstoc/stile/compare/v0.1.1...v0.1.2) (2026-12-01)
 
 
