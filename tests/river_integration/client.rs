@@ -41,8 +41,9 @@ enum ClientCmd {
     CloseWindow {
         handle: u64,
     },
-    DetachWindow {
+    SetWindowParent {
         handle: u64,
+        parent: Option<u64>,
         title: String,
     },
     Draw {
@@ -334,9 +335,14 @@ impl WaylandDriver {
                                 old.destroy();
                             }
                         }
-                        ClientCmd::DetachWindow { handle, title } => {
+                        ClientCmd::SetWindowParent {
+                            handle,
+                            parent,
+                            title,
+                        } => {
                             let win = &state.windows[&handle];
-                            win.toplevel.set_parent(None);
+                            let parent = parent.map(|p| &state.windows[&p].toplevel);
+                            win.toplevel.set_parent(parent);
                             win.toplevel.set_title(title);
                             win.surface.commit();
                         }
@@ -460,10 +466,11 @@ impl WaylandDriver {
             .unwrap();
     }
 
-    pub(super) fn detach_window(&self, handle: u64, title: &str) {
+    pub(super) fn set_window_parent(&self, handle: u64, parent: Option<u64>, title: &str) {
         self.tx
-            .send(ClientCmd::DetachWindow {
+            .send(ClientCmd::SetWindowParent {
                 handle,
+                parent,
                 title: title.into(),
             })
             .unwrap();

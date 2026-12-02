@@ -94,6 +94,13 @@ impl ActiveGrab {
                     state.layout.restore_divider(d);
                 }
             }
+            (GrabEnd::Release, Gesture::Floating(initial, _)) => {
+                let rec = state
+                    .windows
+                    .get_mut(&self.window)
+                    .filter(|w| w.is_floating())?;
+                rec.placement_overridden |= rec.float_rect != Some(initial);
+            }
             (GrabEnd::Release, Gesture::Reorder(source, _, Some((target, _)))) => {
                 let Placement::Tiled(src, node) = state.windows.get(&self.window)?.placement else {
                     return None;

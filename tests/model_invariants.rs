@@ -377,8 +377,33 @@ fn learning_a_stashed_parent_unlinks_the_previous_tile() {
     )
     .unwrap();
     s.add_window("child".into(), None, None, None);
-    s.update_window_metadata("child", None, None, Some(Some("parent".into())));
+    s.update_window_metadata(
+        "child",
+        Some("google-chrome".into()),
+        None,
+        Some(Some("parent".into())),
+    );
     assert_eq!(s.stash, ["parent", "child"]);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
+fn first_app_id_and_late_parent_move_the_focused_dialog_to_the_parent_output() {
+    let mut s = setup_two_outputs();
+    s.add_window("parent".into(), Some("google-chrome".into()), None, None);
+    s.switch_workspace(WorkspaceTarget::Number(2)).unwrap();
+    s.add_window("child".into(), None, None, None);
+    assert_eq!(s.focused_output, Some(2));
+    s.update_window_metadata(
+        "child",
+        Some("google-chrome".into()),
+        None,
+        Some(Some("parent".into())),
+    );
+    assert_eq!(s.windows["child"].workspace(), Some(1));
+    assert_eq!(s.workspaces[&1].floats, ["parent", "child"]);
+    assert_eq!(s.focused_window.as_deref(), Some("child"));
+    assert_eq!(s.focused_output, Some(1));
     common::check_invariants(&s).unwrap();
 }
 

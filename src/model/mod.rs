@@ -45,7 +45,8 @@ pub struct WindowRecord {
     pub observed_dimensions: Option<(i32, i32)>,
     pub min_size: (i32, i32),
     pub max_size: (i32, i32),
-    pub rules_applied: bool,
+    /// Keep explicit or restored placement when late metadata arrives.
+    pub placement_overridden: bool,
 }
 
 impl WindowRecord {

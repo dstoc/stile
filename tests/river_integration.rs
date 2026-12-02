@@ -189,6 +189,21 @@ impl E2eEnv {
             .find(|w| w["title"] == title)
             .unwrap_or_else(|| panic!("missing window `{title}` in {:?}", self.windows()))
     }
+
+    fn wait_for_parent(&self, window_id: &Value, parent_id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(child) = self
+                .windows()
+                .into_iter()
+                .find(|w| w["id"] == *window_id && w["parent"] == parent_id)
+            {
+                return child;
+            }
+            assert!(Instant::now() < deadline, "missing late parent event");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for E2eEnv {
@@ -337,6 +352,89 @@ fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
 }
 
 #[test]
+fn late_parent_floats_dialog_on_the_parents_workspace() {
+    let mut env = E2eEnv::start("nested", "1", "version = 1\n");
+    let parent = env
+        .client
+        .as_mut()
+        .unwrap()
+        .spawn_window("app", "parent", None, None);
+    env.wait_windows_count(1);
+    let parent_id = env.win_by_title("parent")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.cli(&["floating", "on", "--window", &parent_id]);
+    env.cli(&["fullscreen", "on", "--window", &parent_id]);
+    env.cli(&["workspace", "2"]);
+    let client = env.client.as_mut().unwrap();
+    client.spawn_window("app", "other", None, None);
+    let child = client.spawn_window("app", "unparented", None, None);
+    env.wait_windows_count(3);
+    let initial = env.win_by_title("unparented");
+    assert!(initial["parent"].is_null());
+    assert_eq!(initial["placement"], "tiled");
+    assert_eq!(initial["workspace"], 2);
+    assert_eq!(initial["focused"], true);
+
+    env.client
+        .as_ref()
+        .unwrap()
+        .set_window_parent(child, Some(parent), "dialog");
+    let dialog = env.wait_for_parent(&initial["id"], &parent_id);
+    assert_eq!(dialog["placement"], "floating");
+    assert_eq!(dialog["workspace"], 1);
+    assert_eq!(dialog["visible"], false);
+    assert_eq!(env.win_by_title("other")["focused"], true);
+    env.cli(&["workspace", "1"]);
+    assert_eq!(env.win_by_title("dialog")["focused"], true);
+    let parent_fullscreen = env.win_by_title("parent");
+    assert_eq!(parent_fullscreen["fullscreen"], true);
+    assert_eq!(parent_fullscreen["native_fullscreen"], false);
+    env.client.as_ref().unwrap().close_window(child);
+    env.wait_windows_count(2);
+    let restored = env.win_by_title("parent");
+    assert_eq!(restored["native_fullscreen"], true);
+    assert_eq!(restored["focused"], true);
+}
+
+#[test]
+fn late_parent_preserves_explicit_tiling_and_workspace_moves() {
+    let mut env = E2eEnv::start("nested", "1", "version = 1\n");
+    let parent = env
+        .client
+        .as_mut()
+        .unwrap()
+        .spawn_window("app", "parent", None, None);
+    env.wait_windows_count(1);
+    let parent_row = env.win_by_title("parent");
+    let parent_id = parent_row["id"].as_str().unwrap();
+    env.cli(&["workspace", "2"]);
+
+    for (count, title, command, workspace) in [
+        (2, "kept tiled", ["floating", "off"], 2),
+        (3, "moved", ["move-to-workspace", "3"], 3),
+    ] {
+        let child = env
+            .client
+            .as_mut()
+            .unwrap()
+            .spawn_window("app", title, None, None);
+        env.wait_windows_count(count);
+        let initial = env.win_by_title(title);
+        assert_eq!(initial["focused"], true);
+        env.cli(&command);
+        env.client
+            .as_ref()
+            .unwrap()
+            .set_window_parent(child, Some(parent), title);
+        let dialog = env.wait_for_parent(&initial["id"], parent_id);
+        assert_eq!(dialog["placement"], "tiled");
+        assert_eq!(dialog["workspace"], workspace);
+    }
+}
+
+#[test]
 fn restoring_a_parent_leaves_a_detached_child_stashed() {
     let mut env = E2eEnv::start("nested", "1", "version = 1\n");
     let client = env.client.as_mut().unwrap();
@@ -356,7 +454,7 @@ fn restoring_a_parent_leaves_a_detached_child_stashed() {
     env.client
         .as_ref()
         .unwrap()
-        .detach_window(child, "detached");
+        .set_window_parent(child, None, "detached");
     let deadline = Instant::now() + Duration::from_secs(3);
     while !env.windows().iter().any(|w| w["title"] == "detached") {
         assert!(Instant::now() < deadline, "missing title after detach");
