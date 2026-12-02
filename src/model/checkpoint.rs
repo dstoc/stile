@@ -175,7 +175,7 @@ impl DesktopState {
                 return false;
             };
             rec.placement = placement;
-            rec.rules_applied = true;
+            rec.placement_overridden = true;
             self.windows.insert(rec.id.clone(), rec);
             true
         };

@@ -15,7 +15,7 @@ impl DesktopState {
             );
         }
         if let Some((number, usable)) = destination {
-            rec.float_rect = if rec.is_stashed() {
+            rec.float_rect = if !rec.is_floating() {
                 Some(rec.float_rect_on(usable, true))
             } else {
                 rec.float_rect.map(|r| clamp_rect_to_usable(r, usable))
@@ -39,9 +39,9 @@ impl DesktopState {
             return;
         };
         let target = destination.map(|n| (n, self.workspace_usable_rect(n)));
-        // Stash the root first, including a newly reparented tile. Workspace moves retain z-order.
-        if target.is_none() {
-            self.relocate_float(root.to_owned(), None);
+        // A tiled root has no stack position. Move it before its floating descendants.
+        if target.is_none() || !self.windows[root].is_floating() {
+            self.relocate_float(root.to_owned(), target);
         }
         let family: Vec<_> = self.workspaces[&source]
             .floats
@@ -55,6 +55,16 @@ impl DesktopState {
     }
 
     pub(crate) fn set_window_floating(
+        &mut self,
+        wid: &str,
+        mode: ToggleMode,
+    ) -> Result<bool, String> {
+        let changed = self.change_window_floating(wid, mode)?;
+        self.windows.get_mut(wid).unwrap().placement_overridden = true;
+        Ok(changed)
+    }
+
+    pub(super) fn change_window_floating(
         &mut self,
         wid: &str,
         mode: ToggleMode,
@@ -126,6 +136,7 @@ impl DesktopState {
             rec.is_floating() => "window geometry override is only valid for floating windows";
             !rect.is_empty() => "floating window dimensions must be > 0";
         }
+        rec.placement_overridden = true;
         Ok(rec.float_rect.replace(rect) != Some(rect))
     }
 

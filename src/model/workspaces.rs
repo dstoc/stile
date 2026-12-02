@@ -216,6 +216,7 @@ impl DesktopState {
 
         if self.windows[&fwin].is_floating() {
             self.relocate_family(&fwin, Some(dest_num));
+            self.windows.get_mut(&fwin).unwrap().placement_overridden = true;
         } else {
             self.move_tile(&fwin, dest_num, None)
                 .expect("placed tile and assigned destination");

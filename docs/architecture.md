@@ -21,6 +21,7 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 ## Sequencing & Session Boundaries
 
 - Window management mutations run inside River's manage phase (`on_manage_start` -> `manage_finish`) and surface geometry/stacking/visibility/clipping commit during render (`on_render_start` -> `render_finish`). IPC reads (`get`, `subscribe`) answer immediately outside manage; output configuration runs asynchronously via `zwlr_output_manager_v1` `test` then `apply`.
+- When River first reports a dialog's parent after adoption, Stile floats the dialog on the parent's workspace if its placement is still automatic. Explicit window moves and tiling take precedence. Dialogs of stashed parents join the stash.
 - IPC mutations and keyboard repeats share a manage queue. On session exit the event loop stays alive until River has processed the request and ended the session.
 - Restart checkpoints borrow workspace lists and window metadata for serialization. On restore, Stile reconciles the saved placements against the windows and outputs River currently advertises.
 - `SessionMode::Nested` skips global D-Bus/systemd environment import, `session.exec`, and `session.exec_always`.

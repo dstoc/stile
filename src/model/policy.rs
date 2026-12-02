@@ -66,7 +66,6 @@ impl DesktopState {
             )
         };
         record.float_rect = should_float.then(|| centered_float_rect(usable));
-        record.rules_applied = record.app_id.is_some();
         record.desired_fullscreen = false;
         record.tiling_anchor = None;
         self.windows.insert(id.clone(), record);
@@ -99,17 +98,18 @@ impl DesktopState {
         title: Option<String>,
         parent: Option<Option<WindowId>>,
     ) {
-        let first_float = self.should_float(app_id.as_deref());
-        let stashed_parent = parent
+        let rule_float = self.should_float(app_id.as_deref());
+        let parent_record = parent
             .as_ref()
             .and_then(Option::as_ref)
-            .and_then(|p| self.windows.get(p))
-            .is_some_and(WindowRecord::is_stashed);
+            .and_then(|p| self.windows.get(p));
+        let parent_workspace = parent_record.and_then(WindowRecord::workspace);
+        let stashed_parent = parent_record.is_some_and(WindowRecord::is_stashed);
         let Some(rec) = self.windows.get_mut(id) else {
             return;
         };
         let reparented = parent.as_ref().is_some_and(|next| rec.parent != *next);
-        let first_app_id = app_id.is_some() && !rec.rules_applied;
+        let first_app_id = app_id.is_some() && rec.app_id.is_none();
         if title.is_some() {
             rec.title = title;
         }
@@ -118,14 +118,28 @@ impl DesktopState {
         }
         if app_id.is_some() {
             rec.app_id = app_id;
-            rec.rules_applied = true;
         }
-        if first_app_id {
-            if first_float && matches!(rec.placement, Placement::Tiled(..)) {
-                let _ = self.set_window_floating(id, ToggleMode::On);
-            }
-        } else if reparented && stashed_parent {
+        let Some(source) = rec.workspace() else {
+            return;
+        };
+        // A stashed family stays hidden even when the initial app ID arrives with the parent.
+        if reparented && stashed_parent {
             self.relocate_family(id, None);
+            self.settle_workspaces();
+        } else if !rec.placement_overridden {
+            let new_parent_workspace = parent_workspace.filter(|_| reparented);
+            if let Some(target) = new_parent_workspace.filter(|&target| target != source) {
+                self.relocate_family(id, Some(target));
+                if let Some(focused) = self.focused_window.clone()
+                    && self.windows[&focused].workspace() == Some(target)
+                    && self.is_window_eligible_for_focus(&focused)
+                {
+                    self.focus_window_direct(&focused);
+                }
+                self.settle_workspaces();
+            } else if new_parent_workspace.is_some() || (first_app_id && rule_float) {
+                let _ = self.change_window_floating(id, ToggleMode::On);
+            }
         }
     }
 

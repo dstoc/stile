@@ -182,13 +182,16 @@ impl DesktopState {
             };
             let clamped = clamp_rect_to_usable(axis.orient(moved), usable);
             if cur != clamped {
-                self.windows.get_mut(&fwin).unwrap().float_rect = Some(clamped);
+                let rec = self.windows.get_mut(&fwin).unwrap();
+                rec.float_rect = Some(clamped);
+                rec.placement_overridden = true;
             }
             return Ok(cur != clamped);
         };
 
         let ws = &self.workspaces[&ws_num];
         if self.layout.move_sibling(leaf, dir).is_some() {
+            self.windows.get_mut(&fwin).unwrap().placement_overridden = true;
             return Ok(true);
         }
         let cells: Vec<_> = self.layout.leaf_rects(ws.tree, usable).collect();
@@ -228,13 +231,16 @@ impl DesktopState {
             .unwrap_or((Axis::Horizontal, true));
         let anchor = match drop {
             Some(target) => {
-                let wid = self.layout.node(target.node)?.window()?;
-                if target.node == node || self.windows[wid].tiled_node_on(dst) != Some(target.node)
+                let target_window = self.layout.node(target.node)?.window()?;
+                if target.node == node
+                    || self.windows[target_window].tiled_node_on(dst) != Some(target.node)
                 {
                     return None;
                 }
                 if src == dst && target.side.is_none() {
-                    return self.layout.swap_leaves(node, target.node);
+                    self.layout.swap_leaves(node, target.node)?;
+                    self.windows.get_mut(wid).unwrap().placement_overridden = true;
+                    return Some(());
                 }
                 Some(target.node)
             }
@@ -243,9 +249,11 @@ impl DesktopState {
         };
         let source = self.workspaces.get_mut(&src).expect("placed workspace");
         self.layout.detach(&mut source.tree, node);
+        let rec = self.windows.get_mut(wid).unwrap();
+        rec.placement_overridden = true;
         if src != dst {
             source.focus_history.retain(|w| w != wid);
-            self.windows.get_mut(wid).unwrap().placement = Placement::Tiled(dst, node);
+            rec.placement = Placement::Tiled(dst, node);
         }
         let dest = self.workspaces.get_mut(&dst).unwrap();
         if src != dst {
@@ -328,6 +336,9 @@ impl DesktopState {
         ws.tree = self
             .layout
             .build(spec, &mut |_, w| self.windows[&w].tiled_node_on(ws_num));
+        for (_, window) in self.layout.leaves(ws.tree) {
+            self.windows.get_mut(window).unwrap().placement_overridden = true;
+        }
         // Appending a surviving leaf automatically detaches it from the old split.
         if let Some(old) = previous
             && self.layout.0[old].get().window().is_none()
