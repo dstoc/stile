@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.4](https://github.com/dstoc/stile/compare/v0.1.3...v0.1.4) (2026-12-04)
+
+
+### Features
+
+* wait for modifiers on opt-in release bindings ([6c42428](https://github.com/dstoc/stile/commit/6c424289bf284e2fe018cede8f7fd15eb1cc70d0))
+
+
+### Bug Fixes
+
+* keep dragged floats above tiles across outputs ([31b3d83](https://github.com/dstoc/stile/commit/31b3d83cb2134789aead59c0a6bf70118b98db79))
+* place new windows on the pointer display ([034353a](https://github.com/dstoc/stile/commit/034353a679d1fb340e98e6e60d439bf36829fe00))
+
 ## [0.1.3](https://github.com/dstoc/stile/compare/v0.1.2...v0.1.3) (2026-12-02)
 
 
