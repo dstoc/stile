@@ -198,6 +198,105 @@ fn float_move_and_resize_from_chosen_corner() {
 }
 
 #[test]
+fn dragged_floats_stay_above_tiles_on_either_output() {
+    let mut s = setup_state();
+    s.add_window("left-tile".into(), None, None, None);
+    s.add_window("left-float".into(), None, None, Some("left-tile".into()));
+    let right_ws = s.outputs[&2].visible_workspace;
+    s.apply_command(
+        &Command::Workspace {
+            target: WorkspaceTarget::Number(right_ws),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.add_window("right-tile".into(), None, None, None);
+    s.add_window("right-float".into(), None, None, Some("right-tile".into()));
+
+    for (window, target_tile, output) in [
+        ("left-float", "right-tile", 2),
+        ("right-float", "left-tile", 1),
+    ] {
+        let workspace = s.windows[window].workspace();
+        let start = s.windows[window].float_rect.unwrap().center();
+        let end = s.outputs[&output].usable_rect.center();
+        let mut grab = begin_grab(&s, window, GestureKind::Move, start, None).unwrap();
+        grab.update(&mut s, end.x - start.x, end.y - start.y)
+            .unwrap();
+
+        let assert_in_front = |state: &DesktopState| {
+            let plan = state.compute_frame_plan();
+            let index = |id| {
+                plan.windows
+                    .iter()
+                    .position(|p| p.visible && p.window == id)
+                    .unwrap()
+            };
+            let float = index(window);
+            assert_eq!(plan.windows[float].rect.center(), end);
+            assert!(
+                float > index(target_tile),
+                "{window} is behind {target_tile}"
+            );
+        };
+        assert_in_front(&s);
+        grab.end(&mut s, GrabEnd::Release).unwrap();
+        assert_in_front(&s);
+        assert_eq!(s.windows[window].workspace(), workspace);
+        common::check_invariants(&s).unwrap();
+    }
+}
+
+#[test]
+fn fullscreen_with_a_dialog_stays_above_a_cross_output_float() {
+    let mut s = setup_state();
+    s.add_window("fullscreen".into(), None, None, None);
+    let right_ws = s.outputs[&2].visible_workspace;
+    s.apply_command(
+        &Command::Workspace {
+            target: WorkspaceTarget::Number(right_ws),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.add_window("right-tile".into(), None, None, None);
+    s.add_window("right-float".into(), None, None, Some("right-tile".into()));
+    let start = s.windows["right-float"].float_rect.unwrap().center();
+    let end = s.outputs[&1].usable_rect.center();
+    let mut grab = begin_grab(&s, "right-float", GestureKind::Move, start, None).unwrap();
+    grab.update(&mut s, end.x - start.x, end.y - start.y)
+        .unwrap();
+    grab.end(&mut s, GrabEnd::Release).unwrap();
+
+    s.apply_command(
+        &Command::Fullscreen {
+            mode: stile::command::ToggleMode::On,
+            window: Some("fullscreen".into()),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.add_window("dialog".into(), None, None, Some("fullscreen".into()));
+
+    let plan = s.compute_frame_plan();
+    let visible: Vec<_> = plan.windows.iter().filter(|p| p.visible).collect();
+    assert_eq!(
+        visible
+            .iter()
+            .map(|p| p.window.as_str())
+            .collect::<Vec<_>>(),
+        ["right-tile", "right-float", "fullscreen", "dialog"]
+    );
+    assert!(visible[2].inform_fullscreen);
+    assert_eq!(visible[2].native_fullscreen_output, None);
+    assert_eq!(visible[1].rect.center(), end);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
 fn resize_tracks_a_moved_split_and_rejects_its_replacement() {
     use stile::command::TreeNodeSpec;
     let leaf = |s: &str| TreeNodeSpec::Weighted {

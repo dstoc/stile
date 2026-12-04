@@ -331,23 +331,27 @@ impl DesktopState {
             ..Default::default()
         };
         let mut windows = Vec::with_capacity(self.windows.len());
+        // River raises these windows in order across the entire scene. A floating
+        // window can overlap another output even while it belongs to this workspace.
+        let mut floating = Vec::new();
+        let mut fullscreen = Vec::new();
         let mut focused_window = self.focused_window.clone();
         for (out, ws) in self.visible_layouts() {
             let floats = self.float_rects(ws, out.usable_rect);
             if let Some(full) = self.active_fullscreen_on_workspace(out.visible_workspace) {
                 let mut root = shown(&full, out.full_rect);
-                let index = windows.len();
+                let index = fullscreen.len();
                 root.inform_fullscreen = true;
-                windows.push(root);
+                fullscreen.push(root);
                 let mut keeps_focus = false;
                 for (wid, rect) in floats.filter(|(w, _)| self.is_descendant_of(w, &full)) {
                     keeps_focus |= self.focused_window.as_deref() == Some(wid);
-                    windows.push(shown(wid, rect));
+                    fullscreen.push(shown(wid, rect));
                 }
-                if windows.len() == index + 1 {
-                    windows[index].native_fullscreen_output = Some(out.id);
+                if fullscreen.len() == index + 1 {
+                    fullscreen[index].native_fullscreen_output = Some(out.id);
                 } else if !keeps_focus && self.focused_output == Some(out.id) {
-                    focused_window = windows.last().map(|p| p.window.clone());
+                    focused_window = fullscreen.last().map(|p| p.window.clone());
                 }
             } else {
                 windows.extend(self.layout.leaf_rects(ws.tree, out.usable_rect).map(
@@ -358,9 +362,11 @@ impl DesktopState {
                         tile
                     },
                 ));
-                windows.extend(floats.map(|(w, r)| shown(w, r)));
+                floating.extend(floats.map(|(w, r)| shown(w, r)));
             }
         }
+        windows.extend(floating);
+        windows.extend(fullscreen);
         if windows.len() != self.windows.len() {
             // Only build a membership index when some windows are off-screen.
             let mut hidden: BTreeSet<_> = self.windows.keys().collect();
