@@ -913,7 +913,10 @@ fn e2e_restart_preserves_layout_and_skips_hooks() {
 
     let r_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let (true, v) = env.cli_raw(&["get", "state"])
+        // The previous executable can still answer IPC while it shuts down.
+        if fs::read_link(format!("/proc/{}/exe", env.stile.as_ref().unwrap().id()))
+            .is_ok_and(|path| path == upgraded)
+            && let (true, v) = env.cli_raw(&["get", "state"])
             && v["result"]["revision"]
                 .as_u64()
                 .is_some_and(|r| r > rev_before)

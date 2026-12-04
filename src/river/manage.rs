@@ -6,7 +6,7 @@ use super::{PendingManageAction, RiverApp, Shutdown, WindowMetadata, changed};
 use crate::command::{Command, CommandResult, Rect};
 use crate::config::ResolvedKeyBinding;
 use crate::interaction::{GestureKind, GrabEnd, begin_grab};
-use crate::river::bindings::ESCAPE;
+use crate::river::bindings::{ESCAPE, KeyboardEvent, validate_binding_protocol};
 
 impl RiverApp {
     pub fn on_manage_start(&mut self) {
@@ -450,6 +450,7 @@ impl RiverApp {
                     json!({ "changed": out })
                 };
                 if self.state.passthrough {
+                    self.cancel_modifier_releases();
                     self.stop_repeat_if(|_| true);
                 }
                 if cmd.clears_layer_defer() {
@@ -487,10 +488,35 @@ impl RiverApp {
 
     fn process_pending_key_events(&mut self) {
         use super::objects::KeyEvent as Event;
-        if let Some(mods) = self.bindings.modifiers.take() {
-            self.state.active_modifiers = mods;
-        }
-        for (key, event) in std::mem::take(&mut self.bindings.pending_events) {
+        for event in std::mem::take(&mut self.bindings.pending_events) {
+            if self.shutdown.is_some() {
+                break;
+            }
+            let (key, event) = match event {
+                KeyboardEvent::Key(key, event) => (key, event),
+                KeyboardEvent::Modifiers(sid, mods) => {
+                    self.state.active_modifiers = mods;
+                    let Some(seat) = self.seats.get_mut(&sid) else {
+                        continue;
+                    };
+                    let ready: Vec<_> = seat.modifier_releases.update(mods).collect();
+                    let generation = self.config_gen;
+                    for binding in ready {
+                        if self.state.locked
+                            || self.state.passthrough
+                            || self.shutdown.is_some()
+                            || self.config_gen != generation
+                        {
+                            break;
+                        }
+                        self.dispatch_keyboard_binding(&binding);
+                    }
+                    continue;
+                }
+            };
+            if !self.seats.contains_key(&key.0) {
+                continue;
+            }
             let configured = self.state.config.bindings.get(&key.1);
             let allowed = !self.state.locked
                 && (!self.state.passthrough || configured.is_some_and(|b| b.passthrough));
@@ -504,7 +530,8 @@ impl RiverApp {
                     }
                 }
                 Event::Pressed if allowed => {
-                    let binding = configured.cloned().unwrap_or_default();
+                    let mut binding = configured.cloned().unwrap_or_default();
+                    let generation = self.config_gen;
                     let pressed = binding
                         .press
                         .as_ref()
@@ -517,6 +544,20 @@ impl RiverApp {
                         self.start_repeat(key.clone(), b);
                     }
                     if let Some(seat) = self.seats.get_mut(&key.0) {
+                        if binding
+                            .release
+                            .as_ref()
+                            .is_some_and(|b| b.wait_for_modifiers)
+                        {
+                            if self.state.passthrough
+                                || self.shutdown.is_some()
+                                || generation != self.config_gen
+                            {
+                                binding.release = None;
+                            } else {
+                                seat.modifier_releases.pressed(key.1.modifiers);
+                            }
+                        }
                         seat.held
                             .insert(key.1, binding.release.filter(|b| !b.cleanup || pressed));
                     }
@@ -524,12 +565,14 @@ impl RiverApp {
                 Event::Released | Event::StopRepeat => {
                     self.stop_repeat_if(|owner| owner == &key);
                     if matches!(event, Event::Released)
-                        && let Some(b) = self
-                            .seats
-                            .get_mut(&key.0)
-                            .and_then(|s| s.held.remove(&key.1))
-                            .flatten()
-                        && (b.cleanup || allowed)
+                        && let Some(b) = self.seats.get_mut(&key.0).and_then(|s| {
+                            let binding = s.held.remove(&key.1).flatten()?;
+                            if binding.cleanup || allowed {
+                                s.modifier_releases.released(key.1.modifiers, binding)
+                            } else {
+                                None
+                            }
+                        })
                     {
                         self.dispatch_keyboard_binding(&b);
                     }
@@ -541,6 +584,11 @@ impl RiverApp {
 
     fn reload_config(&mut self) -> Result<Value, String> {
         let new_cfg = Self::load_config(&self.config_path)?;
+        validate_binding_protocol(
+            &new_cfg,
+            self.extensions.xkb_bindings.as_ref().map(Proxy::version),
+        )?;
+        self.cancel_modifier_releases();
         let ptr_changed = new_cfg.move_binding != self.state.config.move_binding
             || new_cfg.resize_binding != self.state.config.resize_binding;
         if ptr_changed {

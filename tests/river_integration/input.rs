@@ -18,7 +18,12 @@ impl E2eEnv {
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {description}"
+                "timed out waiting for {description}: {}",
+                trace
+                    .lines()
+                    .filter(|line| line.contains("river_xkb_binding"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -228,4 +233,53 @@ F6 = {{ command = {{ op = "spawn", argv = ["sh", "-c", "echo {release} >> $XDG_R
     );
     thread::sleep(Duration::from_millis(250));
     assert_eq!(fs::read_to_string(repeats).unwrap(), after_release);
+}
+
+#[test]
+fn release_binding_waits_for_the_key_and_modifiers_in_either_order() {
+    let cfg = r#"
+version = 1
+[bindings.release]
+"Mod+l" = { command = { op = "workspace", target = 2 }, wait_for_modifiers = true }
+"#;
+    for key_first in [true, false] {
+        let env = E2eEnv::start_with("nested", "1", cfg, "headless", true);
+        env.cli(&["workspace", "1"]);
+        env.wait_trace("keyboard modifier watch", |trace| {
+            trace.contains(".modifiers_watch(")
+        });
+        let args = if key_first {
+            [
+                "-M", "logo", "-s", "100", "-P", "l", "-s", "100", "-p", "l", "-s", "1500", "-m",
+                "logo",
+            ]
+        } else {
+            [
+                "-M", "logo", "-s", "100", "-P", "l", "-s", "100", "-m", "logo", "-s", "1500",
+                "-p", "l",
+            ]
+        };
+        let mut keyboard = std::process::Command::new("wtype")
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+            .env("WAYLAND_DISPLAY", &env.wayland_display)
+            .spawn()
+            .unwrap();
+        env.wait_trace("first half of the release", |trace| {
+            trace.lines().any(|line| {
+                if key_first {
+                    line.contains("river_xkb_binding_v1@") && line.contains(".released,")
+                } else {
+                    line.contains(".modifiers_update,") && line.contains("(64, 0)")
+                }
+            })
+        });
+        assert_eq!(env.cli(&["get", "state"])["result"]["focused_workspace"], 1);
+        assert!(keyboard.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while env.cli(&["get", "state"])["result"]["focused_workspace"] != 2 {
+            assert!(Instant::now() < deadline, "release binding did not run");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

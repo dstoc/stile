@@ -110,6 +110,7 @@ pub struct SeatProxyEntry {
     pub kb_seat: Option<RiverXkbBindingsSeatV1>,
     pub slots: HashMap<KeyChord, (RiverXkbBindingV1, bool)>,
     pub held: HashMap<KeyChord, Option<ResolvedKeyBinding>>,
+    pub modifier_releases: bindings::ModifierReleases,
     pub applied_cursor: Option<(String, u32)>,
     pub removed: bool,
     pub pointer_pos: Option<Point>,
@@ -242,6 +243,10 @@ impl RiverApp {
         let qh = queue.handle();
 
         let (extensions, versions) = Globals::bind(&globals, &qh)?;
+        bindings::validate_binding_protocol(
+            &cfg,
+            extensions.xkb_bindings.as_ref().map(Proxy::version),
+        )?;
         let preview = DropPreview::new(&extensions, &qh);
         let caps = RuntimeCapabilities {
             versions,

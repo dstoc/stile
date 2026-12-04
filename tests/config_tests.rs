@@ -262,3 +262,52 @@ fn malformed_tree_shapes_return_the_uniform_protocol_error() {
         );
     }
 }
+
+#[test]
+fn wait_for_modifiers_is_opt_in_for_non_cleanup_release_chords() {
+    let parse = |phase, chord, options| {
+        parse_and_validate(&format!(
+            "version = 1\n[bindings.{phase}]\n'{chord}' = {{ command = {{ op = 'spawn', argv = ['true'] }}{options} }}"
+        ))
+    };
+    for (options, wait) in [("", false), (", wait_for_modifiers = true", true)] {
+        let cfg = parse("release", "Mod+l", options).unwrap();
+        let chord = parse_key_chord("Mod+l", cfg.mod_mask).unwrap();
+        assert_eq!(
+            cfg.bindings[&chord]
+                .release
+                .as_ref()
+                .unwrap()
+                .wait_for_modifiers,
+            wait
+        );
+    }
+    for (phase, chord, options, reason) in [
+        (
+            "press",
+            "Mod+l",
+            ", wait_for_modifiers = true",
+            "only valid on release",
+        ),
+        (
+            "release",
+            "l",
+            ", wait_for_modifiers = true",
+            "requires a chord with modifiers",
+        ),
+        (
+            "release",
+            "Mod+l",
+            ", wait_for_modifiers = true, cleanup = true",
+            "cannot delay a cleanup",
+        ),
+        (
+            "release",
+            "Mod+Shift+Escape",
+            ", wait_for_modifiers = true",
+            "passthrough recovery",
+        ),
+    ] {
+        assert!(parse(phase, chord, options).unwrap_err().contains(reason));
+    }
+}

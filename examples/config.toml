@@ -127,7 +127,7 @@ exec_always = [
 "XF86MonBrightnessDown" = { command = { op = "spawn", argv = ["brightnessctl", "set", "5%-"] }, warp = false, repeat = true }
 
 [bindings.release]
-"Mod+l" = { command = { op = "spawn", argv = ["killall", "-USR1", "swayidle"] }, warp = false }
+"Mod+l" = { command = { op = "spawn", argv = ["killall", "-USR1", "swayidle"] }, warp = false, wait_for_modifiers = true }
 "Mod+equal" = { command = { op = "spawn", argv = ["ut", "stop"] }, warp = false, cleanup = true }
 
 [[window_rules]]
