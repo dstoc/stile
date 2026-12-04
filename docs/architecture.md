@@ -29,7 +29,7 @@ Stile is a Wayland window manager client of River (`0.5.2`, `river_window_manage
 
 ## River 0.5.2 Baseline Limitations
 
-- River `0.5.2` does not emit window manager events for `xdg-activation` requests on existing windows; newly launched apps focus normally on active workspaces, while focusing an already-running window requires explicit focus (`stile focus --window <id>`).
+- River `0.5.2` does not emit window manager events for `xdg-activation` requests on existing windows; ordinary new windows use the visible workspace on the pointer display when focus follows mouse, while focusing an already-running window requires explicit focus (`stile focus --window <id>`).
 - River `0.5.2` does not advertise `zwp_keyboard_shortcuts_inhibit_manager_v1`; `capabilities.shortcuts_inhibit` is reported `false`, and shortcut suppression uses manual `bindings passthrough`.
 
 ## Code Size

@@ -221,7 +221,7 @@ impl Drop for E2eEnv {
 
 #[test]
 fn e2e_tiling_navigation_rules_resize_place_oversized_and_close() {
-    let cfg = "version = 1\n[[window_rules]]\napp_id = \"google-chrome\"\nfloating = true\n";
+    let cfg = "version = 1\n[mouse]\nfocus_follows_mouse = false\n[[window_rules]]\napp_id = \"google-chrome\"\nfloating = true\n";
     let mut env = E2eEnv::start("nested", "2", cfg);
 
     let handle = env
@@ -563,7 +563,11 @@ fn e2e_floating_stash_and_fullscreen_transient_dialog() {
 
 #[test]
 fn e2e_workspace_and_output_subscriptions_follow_the_desktop() {
-    let mut env = E2eEnv::start("nested", "2", "version = 1\n");
+    let mut env = E2eEnv::start(
+        "nested",
+        "2",
+        "version = 1\n[mouse]\nfocus_follows_mouse = false\n",
+    );
     let window = env
         .client
         .as_mut()
@@ -829,7 +833,7 @@ fn e2e_restart_preserves_layout_and_skips_hooks() {
     let always_log = probe_dir.join("always.log");
 
     let cfg = format!(
-        "version = 1\n[session]\nexec = [[\"sh\", \"-c\", \"printf x >> '{}'\"]]\nexec_always = [[\"sh\", \"-c\", \"printf a >> '{}'\"]]\n",
+        "version = 1\n[mouse]\nfocus_follows_mouse = false\n[session]\nexec = [[\"sh\", \"-c\", \"printf x >> '{}'\"]]\nexec_always = [[\"sh\", \"-c\", \"printf a >> '{}'\"]]\n",
         exec_log.display(),
         always_log.display()
     );

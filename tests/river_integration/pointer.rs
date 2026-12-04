@@ -4,7 +4,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stile::command::Rect;
+use stile::command::{Point, Rect};
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -48,14 +48,21 @@ impl Pointer {
         let manager: ZwlrVirtualPointerManagerV1 =
             globals.bind(&queue.handle(), 1..=2, ()).unwrap();
         let device = manager.create_virtual_pointer(None, &queue.handle(), ());
-        let extent = serde_json::from_value(
-            env.cli(&["get", "outputs"])["result"][0]["usable_rect"].clone(),
-        )
-        .unwrap();
+        let outputs = env.cli(&["get", "outputs"]);
+        let rects: Vec<Rect> = outputs["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|output| serde_json::from_value(output["usable_rect"].clone()).unwrap())
+            .collect();
+        let x = rects.iter().map(|r| r.x).min().unwrap();
+        let y = rects.iter().map(|r| r.y).min().unwrap();
+        let right = rects.iter().map(|r| r.right()).max().unwrap();
+        let bottom = rects.iter().map(|r| r.bottom()).max().unwrap();
         Self {
             device,
             queue,
-            extent,
+            extent: Rect::new(x, y, right - x, bottom - y),
         }
     }
     fn frame(&mut self) {
@@ -64,15 +71,18 @@ impl Pointer {
         // Allow River to finish this input frame before starting the next phase of the drag.
         thread::sleep(Duration::from_millis(60));
     }
-    fn drag(&mut self, from: (i32, i32), delta: (i32, i32), button: u32) {
+    fn move_to(&mut self, point: Point) {
         self.device.motion_absolute(
             1,
-            from.0 as u32,
-            from.1 as u32,
+            (point.x - self.extent.x) as u32,
+            (point.y - self.extent.y) as u32,
             self.extent.width as u32,
             self.extent.height as u32,
         );
         self.frame();
+    }
+    fn drag(&mut self, from: (i32, i32), delta: (i32, i32), button: u32) {
+        self.move_to(Point::new(from.0, from.1));
         self.device.button(2, button, ButtonState::Pressed);
         self.frame();
         self.device.motion(3, delta.0.into(), delta.1.into());
@@ -160,4 +170,41 @@ fn pointer_drag_swaps_tiles_resizes_divider_and_moves_and_resizes_float() {
     });
     keyboard.kill().unwrap();
     keyboard.wait().unwrap();
+}
+
+#[test]
+fn new_window_opens_under_pointer_on_empty_output_without_a_click() {
+    let mut env = E2eEnv::start("nested", "2", "version = 1");
+    env.client
+        .as_mut()
+        .unwrap()
+        .spawn_window("term", "first", None, None);
+    env.wait_windows_count(1);
+    let first = env.win_by_title("first");
+    assert_eq!(first["focused"], true);
+
+    let outputs = env.cli(&["get", "outputs"]);
+    let other = outputs["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["visible_workspace"] != first["workspace"])
+        .unwrap();
+    let rect: Rect = serde_json::from_value(other["usable_rect"].clone()).unwrap();
+    let first_rect: Rect = serde_json::from_value(first["requested_rect"].clone()).unwrap();
+    let mut pointer = Pointer::connect(&env);
+    pointer.move_to(first_rect.center());
+    pointer.move_to(rect.center());
+    assert_eq!(env.win_by_title("first")["focused"], true);
+
+    env.client
+        .as_mut()
+        .unwrap()
+        .spawn_window("term", "second", None, None);
+    env.wait_windows_count(2);
+    assert_eq!(
+        env.win_by_title("second")["workspace"],
+        other["visible_workspace"]
+    );
+    assert_eq!(env.win_by_title("second")["focused"], true);
 }
