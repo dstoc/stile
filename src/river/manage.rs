@@ -117,9 +117,14 @@ impl RiverApp {
             self.window_proxies.insert(w.id.clone(), proxy.clone());
             added.push((w.id.clone(), w.pending.take().unwrap_or_default()));
         }
+        // River delivers logical pointer motion before ManageStart, even when the
+        // pointer crossed to an empty workspace without changing window focus.
+        let pointer_ws = (had_new_windows && self.startup.is_none())
+            .then(|| self.new_window_pointer_workspace())
+            .flatten();
         let mut focused_new = None;
         for (id, meta) in added {
-            self.apply_window_metadata(&id, meta, true);
+            self.apply_window_metadata(&id, meta, true, pointer_ws);
             if self.state.focused_window.as_ref() == Some(&id) {
                 focused_new = Some(id);
             }
@@ -154,7 +159,7 @@ impl RiverApp {
             .filter_map(|w| w.pending.take().map(|meta| (w.id.clone(), meta)))
             .collect();
         for (id, meta) in updates {
-            self.apply_window_metadata(&id, meta, false);
+            self.apply_window_metadata(&id, meta, false, None);
         }
         let seat_ids: Vec<RiverSeatV1> = self.seats.keys().cloned().collect();
         for sid in seat_ids {
@@ -335,15 +340,46 @@ impl RiverApp {
         }
     }
 
-    fn apply_window_metadata(&mut self, id: &str, meta: WindowMetadata, new: bool) {
+    fn new_window_pointer_workspace(&self) -> Option<u32> {
+        let mut seats = self.seats.values();
+        let seat = seats.next()?;
+        if seats.next().is_some()
+            || seat.pointer_events.interacted_window.is_some()
+            || self.txn.pointer_press.is_some()
+            || self
+                .txn
+                .actions
+                .iter()
+                .any(|a| matches!(a, PendingManageAction::Grab(..)))
+        {
+            return None;
+        }
+        self.state.pointer_placement_workspace(seat.pointer_pos?)
+    }
+
+    fn apply_window_metadata(
+        &mut self,
+        id: &str,
+        meta: WindowMetadata,
+        new: bool,
+        pointer_ws: Option<u32>,
+    ) {
         let parent = meta.parent.map(|parent| {
             parent
                 .and_then(|p| self.windows.get(&p))
                 .map(|w| w.id.clone())
         });
         if new {
-            self.state
-                .add_window(id.to_owned(), meta.app_id, meta.title, parent.flatten());
+            self.state.adopt_window(
+                crate::model::WindowRecord {
+                    id: id.to_owned(),
+                    app_id: meta.app_id,
+                    title: meta.title,
+                    parent: parent.flatten(),
+                    ..Default::default()
+                },
+                pointer_ws,
+            );
         } else {
             self.state
                 .update_window_metadata(id, meta.app_id, meta.title, parent);

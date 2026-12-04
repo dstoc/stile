@@ -28,23 +28,43 @@ impl DesktopState {
         parent: Option<WindowId>,
     ) {
         if !self.windows.contains_key(&id) {
-            self.adopt_window(WindowRecord {
-                id,
-                app_id,
-                title,
-                parent,
-                ..WindowRecord::default()
-            });
+            self.adopt_window(
+                WindowRecord {
+                    id,
+                    app_id,
+                    title,
+                    parent,
+                    ..WindowRecord::default()
+                },
+                None,
+            );
         }
     }
 
-    pub(super) fn adopt_window(&mut self, mut record: WindowRecord) {
+    pub(crate) fn pointer_placement_workspace(&self, pos: Point) -> Option<u32> {
+        if !self.config.raw.mouse.focus_follows_mouse
+            || !self.can_warp()
+            || self.pending_warp.is_some()
+        {
+            return None;
+        }
+        let mut outputs = self
+            .outputs
+            .values()
+            .filter(|o| o.full_rect.contains_point(pos));
+        let output = outputs.next()?;
+        outputs.next().is_none().then_some(output.visible_workspace)
+    }
+
+    pub(crate) fn adopt_window(&mut self, mut record: WindowRecord, pointer_ws: Option<u32>) {
         let id = record.id.clone();
         let parent = record.parent.as_deref();
         let parent_record = parent.and_then(|id| self.windows.get(id));
         let parent_stashed = parent_record.is_some_and(WindowRecord::is_stashed);
         let parent_ws = parent_record.and_then(WindowRecord::workspace);
-        let target_ws = parent_ws.unwrap_or_else(|| self.default_workspace());
+        let target_ws = parent_ws
+            .or(pointer_ws.filter(|_| parent.is_none()))
+            .unwrap_or_else(|| self.default_workspace());
         let rule_float = self.should_float(record.app_id.as_deref());
         let should_float = parent.is_some() || rule_float;
         let usable = self.workspace_usable_rect(target_ws);
@@ -472,5 +492,119 @@ impl DesktopState {
         {
             rec.desired_fullscreen = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::{command::FloatsOp, config::parse_and_validate};
+
+    fn desktop() -> DesktopState {
+        let cfg = parse_and_validate("version = 1").unwrap();
+        let mut desktop = DesktopState::new("placement", cfg);
+        desktop.add_output(
+            1,
+            "left".into(),
+            Rect::new(0, 0, 100, 100),
+            Rect::new(0, 0, 100, 100),
+        );
+        desktop.add_output(
+            2,
+            "right".into(),
+            Rect::new(100, 0, 100, 100),
+            Rect::new(100, 20, 100, 80),
+        );
+        desktop.add_window("left".into(), None, None, None);
+        desktop
+    }
+
+    #[test]
+    fn pointer_over_reserved_area_selects_visible_workspace_without_changing_focus() {
+        let mut desktop = desktop();
+        let target = desktop.pointer_placement_workspace(Point::new(100, 10));
+        assert_eq!(target, Some(desktop.outputs[&2].visible_workspace));
+        assert_eq!(desktop.focused_window.as_deref(), Some("left"));
+        desktop.adopt_window(
+            WindowRecord {
+                id: "new".into(),
+                ..WindowRecord::default()
+            },
+            target,
+        );
+        assert_eq!(desktop.windows["new"].workspace(), target);
+    }
+
+    #[test]
+    fn placement_keeps_parent_and_stashed_parent_precedence() {
+        let mut desktop = desktop();
+        let original = desktop.windows["left"].workspace();
+        let hint = desktop.pointer_placement_workspace(Point::new(150, 50));
+        desktop.adopt_window(
+            WindowRecord {
+                id: "dialog".into(),
+                parent: Some("left".into()),
+                ..WindowRecord::default()
+            },
+            hint,
+        );
+        assert_eq!(desktop.windows["dialog"].workspace(), original);
+        desktop
+            .apply_command(
+                &Command::Floats {
+                    mode: FloatsOp::Stash,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        desktop.adopt_window(
+            WindowRecord {
+                id: "child".into(),
+                parent: Some("dialog".into()),
+                ..WindowRecord::default()
+            },
+            hint,
+        );
+        assert!(desktop.windows["child"].is_stashed());
+    }
+
+    #[test]
+    fn placement_falls_back_for_ambiguous_output_or_ineligible_pointer() {
+        let mut desktop = desktop();
+        let point = Point::new(150, 50);
+        assert!(
+            desktop
+                .pointer_placement_workspace(Point::new(200, 50))
+                .is_none()
+        );
+        desktop.config.raw.mouse.focus_follows_mouse = false;
+        assert_eq!(desktop.pointer_placement_workspace(point), None);
+        desktop.config.raw.mouse.focus_follows_mouse = true;
+        desktop.locked = true;
+        assert_eq!(desktop.pointer_placement_workspace(point), None);
+        desktop.locked = false;
+        desktop.exclusive_layer_focus = true;
+        assert_eq!(desktop.pointer_placement_workspace(point), None);
+        desktop.exclusive_layer_focus = false;
+        desktop.grab_active = true;
+        assert_eq!(desktop.pointer_placement_workspace(point), None);
+        desktop.grab_active = false;
+        desktop.pending_warp = Some(WarpGoal::FocusedWindow);
+        assert_eq!(desktop.pointer_placement_workspace(point), None);
+        desktop.pending_warp = None;
+        let overlap = Rect::new(100, 0, 100, 100);
+        desktop.add_output(3, "overlap".into(), overlap, overlap);
+        let hint = desktop.pointer_placement_workspace(point);
+        assert_eq!(hint, None);
+        let expected = desktop.windows["left"].workspace();
+        desktop.adopt_window(
+            WindowRecord {
+                id: "new".into(),
+                ..WindowRecord::default()
+            },
+            hint,
+        );
+        assert_eq!(desktop.windows["new"].workspace(), expected);
     }
 }

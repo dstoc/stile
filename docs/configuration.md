@@ -17,7 +17,7 @@ Stile reads `$XDG_CONFIG_HOME/stile/config.toml` (falling back to `~/.config/sti
 
 ## `[mouse]` & `[cursor]`
 
-- `mouse.focus_follows_mouse` (bool, default `true`)
+- `mouse.focus_follows_mouse` (bool, default `true`): Ordinary new windows open on the display under the pointer, even if its workspace is empty. If the pointer display is unknown, Stile uses its normal focus-based placement. Dialogs follow their parent.
 - `mouse.move` (string, default `"Mod+LeftButton"`), `mouse.resize` (string, default `"Mod+RightButton"`): Distinct pointer chords (`LeftButton`, `RightButton`, `MiddleButton`).
 - `cursor.theme` (optional string), `cursor.size` (u32 > `0`, default `24`), `cursor.warp_on_new_window` (bool, default `false`: warp cursor to the center of newly mapped windows that take focus).
 

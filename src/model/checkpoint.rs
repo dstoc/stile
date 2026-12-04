@@ -278,7 +278,7 @@ impl DesktopState {
 
         // Adopt any brand-new windows that appeared during the handoff.
         for record in live_windows.into_values() {
-            self.adopt_window(record);
+            self.adopt_window(record, None);
         }
 
         self.settle_workspaces();
