@@ -73,6 +73,7 @@ impl DesktopState {
             self.stash.push(id.clone());
             Placement::Stashed
         } else if should_float {
+            record.float_stack_rank = self.next_float_stack_rank();
             self.workspaces
                 .get_mut(&target_ws)
                 .unwrap()
@@ -263,14 +264,27 @@ impl DesktopState {
         self.hover.entered_window = None;
     }
 
+    pub(super) fn next_float_stack_rank(&mut self) -> u64 {
+        self.float_stack_rank += 1;
+        self.float_stack_rank
+    }
+
     fn raise_floating_window(&mut self, wid: &str) -> bool {
-        let Some(Placement::Floating(number)) = self.windows.get(wid).map(|w| &w.placement) else {
+        let Some(rec) = self.windows.get(wid) else {
             return false;
         };
-        self.workspaces.get_mut(number).is_some_and(|ws| {
-            ws.floats.last().is_none_or(|w| w != wid)
-                && super::promote(&mut ws.floats, wid.to_owned())
-        })
+        let Placement::Floating(number) = rec.placement else {
+            return false;
+        };
+        if rec.float_stack_rank != 0 && rec.float_stack_rank == self.float_stack_rank {
+            return false;
+        }
+        super::promote(
+            &mut self.workspaces.get_mut(&number).unwrap().floats,
+            wid.to_owned(),
+        );
+        self.windows.get_mut(wid).unwrap().float_stack_rank = self.next_float_stack_rank();
+        true
     }
 
     fn can_warp(&self) -> bool {
@@ -385,6 +399,8 @@ impl DesktopState {
                 floating.extend(floats.map(|(w, r)| shown(w, r)));
             }
         }
+        // Stable order preserves each workspace's checkpoint order for unranked floats.
+        floating.sort_by_key(|p| self.windows[&p.window].float_stack_rank);
         windows.extend(floating);
         windows.extend(fullscreen);
         if windows.len() != self.windows.len() {

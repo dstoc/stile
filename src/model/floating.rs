@@ -6,7 +6,9 @@ use crate::model::{DesktopState, Placement, TilingAnchor};
 impl DesktopState {
     /// Move a window between workspaces or into the stash, preserving transient stack order.
     fn relocate_float(&mut self, wid: WindowId, destination: Option<(u32, Rect)>) {
+        let rank = destination.map(|_| self.next_float_stack_rank());
         let rec = self.windows.get_mut(&wid).unwrap();
+        rec.float_stack_rank = rank.unwrap_or_default();
         if let Some(source) = rec.workspace() {
             self.workspaces.get_mut(&source).unwrap().remove_member(
                 &mut self.layout,
@@ -75,12 +77,14 @@ impl DesktopState {
         }
         if let Placement::Tiled(_, node) = rec.placement {
             let rect = rec.float_rect_on(self.workspace_usable_rect(number), true);
+            let rank = self.next_float_stack_rank();
             let ws = self.workspaces.get_mut(&number).unwrap();
             let axis = self.layout.parent_axis(node);
             let sibling_window = self.layout.remove_leaf(&mut ws.tree, node);
             ws.floats.push(wid.to_owned());
             let rec = self.windows.get_mut(wid).unwrap();
             rec.placement = Placement::Floating(number);
+            rec.float_stack_rank = rank;
             rec.float_rect = Some(rect);
             rec.tiling_anchor = Some(TilingAnchor {
                 workspace: number,

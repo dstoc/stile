@@ -208,3 +208,98 @@ fn new_window_opens_under_pointer_on_empty_output_without_a_click() {
     );
     assert_eq!(env.win_by_title("second")["focused"], true);
 }
+
+#[test]
+fn clicking_exposed_float_after_cross_output_drop_raises_it() {
+    let cfg = "version = 1\n[[window_rules]]\napp_id = 'float-test'\nfloating = true";
+    let mut env = E2eEnv::start("nested", "2", cfg);
+    let mut pointer = Pointer::connect(&env);
+    let outputs = env.cli(&["get", "outputs"]);
+    let mut outputs: Vec<_> = outputs["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|output| {
+            let rect: Rect = serde_json::from_value(output["usable_rect"].clone()).unwrap();
+            (rect, output["visible_workspace"].clone())
+        })
+        .collect();
+    outputs.sort_by_key(|(rect, _)| rect.x);
+    let [(left, source_ws), (right, dest_ws)] = outputs.as_slice() else {
+        panic!("expected two headless outputs");
+    };
+    let boundary = right.x;
+    let y = right.y + 100;
+    let source = Rect::new(left.right() - 300, y, 260, 220);
+    let blocker = Rect::new(boundary + 150, y, 260, 220);
+
+    for (index, (title, output, workspace, rect)) in [
+        ("dragged", left, source_ws, source),
+        ("blocker", right, dest_ws, blocker),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pointer.move_to(output.center());
+        env.client
+            .as_mut()
+            .unwrap()
+            .spawn_window("float-test", title, None, Some((260, 220)));
+        env.wait_windows_count(index + 1);
+        let row = env.win_by_title(title);
+        assert_eq!(&row["workspace"], workspace);
+        env.cli(&[
+            "window",
+            "geometry",
+            "--window",
+            row["id"].as_str().unwrap(),
+            "--json",
+            &serde_json::to_string(&rect).unwrap(),
+        ]);
+    }
+
+    let mut keyboard = std::process::Command::new("wtype")
+        .args(["-M", "logo", "-s", "20000", "-m", "logo"])
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("WAYLAND_DISPLAY", &env.wayland_display)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while env.cli(&["get", "state"])["result"]["active_modifiers"] != 64 {
+        assert!(Instant::now() < deadline, "Super modifier was not observed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let from = source.center();
+    let dx = boundary + 50 - source.x;
+    pointer.drag((from.x, from.y), (dx, 0), 0x110);
+    keyboard.kill().unwrap();
+    keyboard.wait().unwrap();
+    let dropped = env.win_by_title("dragged");
+    assert_eq!(&dropped["workspace"], source_ws);
+    assert_eq!(dropped["requested_rect"]["x"], boundary + 50);
+
+    // River's focus reports which surface receives a pointer enter in the overlap.
+    let drag_edge = Point::new(boundary + 80, y + 100);
+    let blocker_edge = Point::new(boundary + 380, y + 100);
+    let overlap = Point::new(boundary + 220, y + 100);
+    let click = |pointer: &mut Pointer, point| {
+        pointer.move_to(point);
+        pointer.device.button(5, 0x110, ButtonState::Pressed);
+        pointer.frame();
+        pointer.device.button(6, 0x110, ButtonState::Released);
+        pointer.frame();
+    };
+
+    click(&mut pointer, blocker_edge);
+    pointer.move_to(drag_edge);
+    assert_eq!(env.win_by_title("dragged")["focused"], true);
+    pointer.move_to(overlap);
+    assert_eq!(env.win_by_title("blocker")["focused"], true);
+
+    click(&mut pointer, drag_edge);
+    pointer.move_to(blocker_edge);
+    assert_eq!(env.win_by_title("blocker")["focused"], true);
+    pointer.move_to(overlap);
+    assert_eq!(env.win_by_title("dragged")["focused"], true);
+    assert_eq!(&env.win_by_title("dragged")["workspace"], source_ws);
+}

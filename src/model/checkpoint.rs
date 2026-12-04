@@ -168,6 +168,7 @@ impl DesktopState {
         self.next_split_axis = cp.next_split_axis;
         self.passthrough = cp.passthrough;
         self.revision = cp.revision;
+        self.float_stack_rank = 0;
 
         // Removing a live record claims it exactly once, even if a stale checkpoint lists it twice.
         let mut reclaim = |wid: &str, placement| {
@@ -175,6 +176,7 @@ impl DesktopState {
                 return false;
             };
             rec.placement = placement;
+            rec.float_stack_rank = 0;
             rec.placement_overridden = true;
             self.windows.insert(rec.id.clone(), rec);
             true

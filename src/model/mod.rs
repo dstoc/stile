@@ -47,6 +47,8 @@ pub struct WindowRecord {
     pub max_size: (i32, i32),
     /// Keep explicit or restored placement when late metadata arrives.
     pub placement_overridden: bool,
+    /// Session-local stacking position across workspaces, separate from focus.
+    pub float_stack_rank: u64,
 }
 
 impl WindowRecord {
@@ -189,6 +191,7 @@ pub struct DesktopState {
     pub revision: u64,
     pub layout: Layout,
     workspace_mru: Vec<u32>,
+    float_stack_rank: u64,
 }
 
 impl DesktopState {
@@ -213,6 +216,7 @@ impl DesktopState {
             revision: 0,
             layout: Layout::default(),
             workspace_mru: Vec::new(),
+            float_stack_rank: 0,
         }
     }
 
