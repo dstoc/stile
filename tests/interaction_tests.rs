@@ -249,6 +249,58 @@ fn dragged_floats_stay_above_tiles_on_either_output() {
 }
 
 #[test]
+fn float_raises_keep_their_order_across_workspaces() {
+    let mut s = setup_state();
+    s.add_window("left-tile".into(), None, None, None);
+    s.add_window("carried".into(), None, None, Some("left-tile".into()));
+    let source = s.windows["carried"].workspace();
+    let destination = s.outputs[&2].visible_workspace;
+    s.apply_command(
+        &Command::Workspace {
+            target: WorkspaceTarget::Number(destination),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    s.add_window("right-tile".into(), None, None, None);
+    s.add_window("resident".into(), None, None, Some("right-tile".into()));
+    let stack = |s: &DesktopState| {
+        s.compute_frame_plan()
+            .windows
+            .into_iter()
+            .filter(|p| p.visible && s.windows[&p.window].is_floating())
+            .map(|p| p.window)
+            .collect::<Vec<_>>()
+    };
+
+    let start = s.windows["carried"].float_rect.unwrap().center();
+    let end = s.windows["resident"].float_rect.unwrap().center();
+    assert!(s.handle_window_interaction("carried")); // River raises at drag start.
+    let mut grab = begin_grab(&s, "carried", GestureKind::Move, start, None).unwrap();
+    grab.update(&mut s, end.x - start.x + 25, end.y - start.y)
+        .unwrap();
+    assert_eq!(stack(&s), ["resident", "carried"]);
+    grab.end(&mut s, GrabEnd::Release).unwrap();
+    assert_eq!(stack(&s), ["resident", "carried"]);
+
+    assert!(s.handle_window_interaction("resident"));
+    assert_eq!(stack(&s), ["carried", "resident"]);
+    s.observe_pointer_position(end, None);
+    s.observe_pointer_position(Point::new(end.x + 25, end.y), Some("carried"));
+    assert_eq!(s.focused_window.as_deref(), Some("carried"));
+    assert_eq!(stack(&s), ["carried", "resident"]); // Hover does not raise.
+    assert!(s.handle_window_interaction("carried")); // Already focused, but it must still rise.
+    assert_eq!(stack(&s), ["resident", "carried"]);
+    assert_eq!(s.windows["carried"].workspace(), source);
+
+    s.focus_window_direct("right-tile");
+    s.add_window("new".into(), None, None, Some("right-tile".into()));
+    assert_eq!(stack(&s), ["resident", "carried", "new"]);
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
 fn fullscreen_with_a_dialog_stays_above_a_cross_output_float() {
     let mut s = setup_state();
     s.add_window("fullscreen".into(), None, None, None);
