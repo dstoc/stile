@@ -37,13 +37,21 @@ Executed asynchronously with direct `execve` semantics (array argv, no implicit 
 
 ## `[bindings.press]` & `[bindings.release]`
 
-Map `"Mod+Key"` chords to `{ command = { op = "...", ... }, warp = <bool>, repeat = <bool>, cleanup = <bool> }`:
+Map `"Mod+Key"` chords to `{ command = { op = "...", ... }, warp = <bool>, repeat = <bool>, cleanup = <bool>, wait_for_modifiers = <bool> }`:
 
 - `repeat = true` is valid only in `[bindings.press]` (stopped on release, `stop_repeat`, lock, passthrough, or seat removal).
 - Release-only chords consume the physical press without running an action.
 - `cleanup = true` is valid only in `[bindings.release]` with a matching chord in `[bindings.press]`; it arms when the paired press succeeds and runs once on release, lock transition, seat removal, or session exit (never twice).
+- `wait_for_modifiers = true` runs a release binding only after both the chord’s main key and all its configured modifiers are up, in either order. Other modifiers do not matter. It defaults to `false` and requires River’s xkb bindings protocol v3. This setting cannot be used without modifiers, with `cleanup = true`, or on the passthrough recovery chord. Pending actions are discarded on reload, lock, entering passthrough, or removal of the originating seat.
 - On reload, retired held chords stay alive (disabled for new presses) until physically released so paired cleanup actions still run.
 - `[bindings].passthrough_chord`: Explicit exit/toggle chord for passthrough mode (defaults to configured `bindings_passthrough` press chord(s), or `"Mod+Shift+Escape"`).
+
+For example, send the lock signal after releasing both `l` and `Mod`:
+
+```toml
+[bindings.release]
+"Mod+l" = { command = { op = "spawn", argv = ["killall", "-USR1", "swayidle"] }, wait_for_modifiers = true }
+```
 
 ### Migrated Configuration & Intentional Omissions
 

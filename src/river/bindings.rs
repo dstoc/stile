@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use calloop::RegistrationToken;
 use calloop::timer::{TimeoutAction, Timer};
-use wayland_client::{Proxy, WEnum};
+use wayland_client::Proxy;
 use xkbcommon::xkb;
 
 use super::*;
@@ -11,10 +11,62 @@ const WATCHED_MOD_BITS: u32 = MOD_SHIFT | MOD_CTRL | MOD_MOD1 | MOD_MOD3 | MOD_M
 
 pub type BindingId = (RiverSeatV1, KeyChord);
 
+pub enum KeyboardEvent {
+    Key(BindingId, KeyEvent),
+    Modifiers(RiverSeatV1, u32),
+}
+
+#[derive(Debug, Default)]
+pub struct ModifierReleases {
+    active: u32,
+    waiting: Vec<(u32, ResolvedKeyBinding)>,
+}
+
+impl ModifierReleases {
+    pub fn pressed(&mut self, required: u32) {
+        // A matched press proves its modifiers are active, even before the first watch update.
+        self.active |= required;
+    }
+
+    pub fn released(
+        &mut self,
+        required: u32,
+        binding: ResolvedKeyBinding,
+    ) -> Option<ResolvedKeyBinding> {
+        if binding.wait_for_modifiers && self.active & required != 0 {
+            self.waiting.push((required, binding));
+            None
+        } else {
+            Some(binding)
+        }
+    }
+
+    pub fn update(&mut self, active: u32) -> impl Iterator<Item = ResolvedKeyBinding> {
+        self.active = active;
+        self.waiting
+            .extract_if(.., move |(required, _)| active & *required == 0)
+            .map(|(_, binding)| binding)
+    }
+}
+
+pub(super) fn validate_binding_protocol(
+    cfg: &crate::config::ValidatedConfig,
+    xkb_version: Option<u32>,
+) -> Result<(), String> {
+    if xkb_version.unwrap_or(0) < 3
+        && cfg
+            .bindings
+            .values()
+            .any(|b| b.release.as_ref().is_some_and(|r| r.wait_for_modifiers))
+    {
+        return Err("wait_for_modifiers requires River xkb bindings protocol version 3".into());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct BindingsController {
-    pub pending_events: Vec<(BindingId, KeyEvent)>,
-    pub modifiers: Option<u32>,
+    pub pending_events: Vec<KeyboardEvent>,
     pub active_repeat: Option<(BindingId, RegistrationToken)>,
 }
 
@@ -109,7 +161,17 @@ impl RiverApp {
         }
     }
 
+    pub(super) fn cancel_modifier_releases(&mut self) {
+        for seat in self.seats.values_mut() {
+            seat.modifier_releases.waiting.clear();
+            for release in seat.held.values_mut() {
+                release.take_if(|b| b.wait_for_modifiers);
+            }
+        }
+    }
+
     pub(crate) fn drain_armed_cleanups(&mut self) {
+        self.cancel_modifier_releases();
         self.stop_repeat_if(|_| true);
         let cleanups: Vec<_> = self
             .seats
@@ -153,11 +215,67 @@ protocol_events! {
             app.update_layer_focus();
         }
     }
-    RiverXkbBindingsSeatV1 [RiverSeatV1] |app, _, _, _| {
-        E::ModifiersUpdate { new: WEnum::Value(modifiers), .. } =>
-            app.bindings.modifiers = Some(modifiers.bits()),
+    RiverXkbBindingsSeatV1 [RiverSeatV1] |app, _, id, _| {
+        E::ModifiersUpdate { new, .. } =>
+            app.bindings.pending_events.push(KeyboardEvent::Modifiers(id.clone(), u32::from(new))),
     }
     RiverXkbBindingV1 [BindingId] |app, _, id, _| {
-        event => app.bindings.pending_events.push((id.clone(), event)),
+        event => app.bindings.pending_events.push(KeyboardEvent::Key(id.clone(), event)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(wait_for_modifiers: bool) -> ResolvedKeyBinding {
+        ResolvedKeyBinding {
+            command: crate::command::Command::Exit {},
+            warp: false,
+            repeat: false,
+            cleanup: false,
+            wait_for_modifiers,
+        }
+    }
+
+    #[test]
+    fn older_protocols_reject_only_configs_that_need_modifier_watch() {
+        let unflagged = crate::config::parse_and_validate("version = 1").unwrap();
+        let flagged = crate::config::parse_and_validate(
+            r#"version = 1
+[bindings.release]
+"Mod+l" = { command = { op = "spawn", argv = ["true"] }, wait_for_modifiers = true }
+"#,
+        )
+        .unwrap();
+        for version in [None, Some(1), Some(2)] {
+            assert!(validate_binding_protocol(&unflagged, version).is_ok());
+            assert!(validate_binding_protocol(&flagged, version).is_err());
+        }
+        assert!(validate_binding_protocol(&flagged, Some(3)).is_ok());
+    }
+
+    #[test]
+    fn modifier_release_waits_for_all_chord_modifiers_on_its_own_seat() {
+        let mut origin = ModifierReleases::default();
+        let mut other = ModifierReleases::default();
+        let chord = MOD_MOD4 | MOD_SHIFT;
+        origin.pressed(chord);
+        assert!(origin.released(chord, release(true)).is_none());
+        assert_eq!(other.update(0).count(), 0);
+        assert_eq!(origin.update(MOD_SHIFT | MOD_CTRL).count(), 0);
+        assert_eq!(origin.update(MOD_CTRL).count(), 1);
+        assert_eq!(origin.update(0).count(), 0);
+    }
+
+    #[test]
+    fn modifiers_can_release_first_and_ordinary_bindings_stay_immediate() {
+        let mut seat = ModifierReleases::default();
+        seat.pressed(MOD_MOD4);
+        assert_eq!(seat.update(0).count(), 0);
+        assert!(seat.released(MOD_MOD4, release(true)).is_some());
+        assert_eq!(seat.update(0).count(), 0);
+        seat.pressed(MOD_MOD4);
+        assert!(seat.released(MOD_MOD4, release(false)).is_some());
     }
 }

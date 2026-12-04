@@ -125,6 +125,8 @@ pub struct BindingSpec<W = Option<bool>> {
     pub repeat: bool,
     #[serde(default)]
     pub cleanup: bool,
+    #[serde(default)]
+    pub wait_for_modifiers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +273,19 @@ fn resolve_bindings(
                 .validates_non_empty_argv()
                 .map_err(|e| error(&e))?;
             let chord = parse_key_chord(name, mod_mask).map_err(|e| error(&e))?;
+            if spec.wait_for_modifiers {
+                if press {
+                    return Err(error(
+                        "wait_for_modifiers is only valid on release bindings",
+                    ));
+                }
+                if spec.cleanup {
+                    return Err(error("wait_for_modifiers cannot delay a cleanup binding"));
+                }
+                if chord.modifiers == 0 {
+                    return Err(error("wait_for_modifiers requires a chord with modifiers"));
+                }
+            }
             let binding = bindings.entry(chord).or_default();
             if spec.cleanup && binding.press.is_none() {
                 return Err(error("cleanup = true requires a paired press binding"));
@@ -292,6 +307,7 @@ fn resolve_bindings(
                     .unwrap_or_else(|| keyboard_warp && spec.command.default_keyboard_warp()),
                 repeat: spec.repeat,
                 cleanup: spec.cleanup,
+                wait_for_modifiers: spec.wait_for_modifiers,
             });
             if press
                 && raw.passthrough_chord.is_none()
@@ -309,6 +325,12 @@ fn resolve_bindings(
         let chord = parse_key_chord(name, mod_mask)
             .map_err(|e| format!("bindings.passthrough_chord '{name}': {e}"))?;
         bindings.entry(chord).or_default().passthrough = true;
+    }
+    if bindings
+        .values()
+        .any(|b| b.passthrough && b.release.as_ref().is_some_and(|r| r.wait_for_modifiers))
+    {
+        return Err("wait_for_modifiers cannot be used on a passthrough recovery chord".into());
     }
     Ok(bindings)
 }
