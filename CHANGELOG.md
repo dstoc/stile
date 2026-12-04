@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/dstoc/stile/compare/v0.1.4...v0.1.5) (2026-12-04)
+
+
+### Bug Fixes
+
+* raise floating windows across outputs ([#16](https://github.com/dstoc/stile/issues/16)) ([c4de217](https://github.com/dstoc/stile/commit/c4de217784df3aa6fa304cb17c6b7552683bbcf9))
+
 ## [0.1.4](https://github.com/dstoc/stile/compare/v0.1.3...v0.1.4) (2026-12-04)
 
 
