@@ -1,5 +1,7 @@
 #[path = "river_integration/client.rs"]
 mod client;
+#[path = "river_integration/float_focus.rs"]
+mod float_focus;
 #[path = "river_integration/input.rs"]
 mod input;
 #[path = "river_integration/pointer.rs"]

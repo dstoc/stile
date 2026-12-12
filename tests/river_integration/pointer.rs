@@ -233,6 +233,7 @@ fn clicking_exposed_float_after_cross_output_drop_raises_it() {
     let source = Rect::new(left.right() - 300, y, 260, 220);
     let blocker = Rect::new(boundary + 150, y, 260, 220);
 
+    let mut dragged_handle = None;
     for (index, (title, output, workspace, rect)) in [
         ("dragged", left, source_ws, source),
         ("blocker", right, dest_ws, blocker),
@@ -241,10 +242,14 @@ fn clicking_exposed_float_after_cross_output_drop_raises_it() {
     .enumerate()
     {
         pointer.move_to(output.center());
-        env.client
-            .as_mut()
-            .unwrap()
-            .spawn_window("float-test", title, None, Some((260, 220)));
+        let handle =
+            env.client
+                .as_mut()
+                .unwrap()
+                .spawn_window("float-test", title, None, Some((260, 220)));
+        if index == 0 {
+            dragged_handle = Some(handle);
+        }
         env.wait_windows_count(index + 1);
         let row = env.win_by_title(title);
         assert_eq!(&row["workspace"], workspace);
@@ -302,4 +307,18 @@ fn clicking_exposed_float_after_cross_output_drop_raises_it() {
     pointer.move_to(overlap);
     assert_eq!(env.win_by_title("dragged")["focused"], true);
     assert_eq!(&env.win_by_title("dragged")["workspace"], source_ws);
+
+    env.client.as_mut().unwrap().spawn_window(
+        "dialog-test",
+        "dialog",
+        dragged_handle,
+        Some((180, 160)),
+    );
+    env.wait_windows_count(3);
+    let dialog_id = env.win_by_title("dialog")["id"].clone();
+    let dialog = env.wait_for_parent(&dialog_id, dropped["id"].as_str().unwrap());
+    assert_eq!(&dialog["workspace"], source_ws);
+    assert_eq!(dialog["placement"], "floating");
+    let dialog_rect: Rect = serde_json::from_value(dialog["requested_rect"].clone()).unwrap();
+    assert!(right.contains_point(dialog_rect.center()));
 }
