@@ -56,18 +56,44 @@ impl DesktopState {
         outputs.next().is_none().then_some(output.visible_workspace)
     }
 
+    // Floats can be drawn across outputs without leaving their workspace.
+    fn transient_usable_rect(&self, parent: &WindowRecord) -> Option<Rect> {
+        let ws = parent.workspace()?;
+        if !parent.is_floating()
+            || !self.outputs.values().any(|o| o.visible_workspace == ws)
+            || self.active_fullscreen_on_workspace(ws).as_deref() == Some(parent.id.as_str())
+        {
+            return None;
+        }
+        let mut rect = parent.float_rect?;
+        if let Some((width, height)) = parent.observed_dimensions
+            && width > 0
+            && height > 0
+        {
+            (rect.width, rect.height) = (width, height);
+        }
+        let center = rect.center();
+        let mut outputs = self
+            .outputs
+            .values()
+            .filter(|o| o.full_rect.contains_point(center));
+        let output = outputs.next()?;
+        (outputs.next().is_none() && output.visible_workspace != ws).then_some(output.usable_rect)
+    }
+
     pub(crate) fn adopt_window(&mut self, mut record: WindowRecord, pointer_ws: Option<u32>) {
         let id = record.id.clone();
         let parent = record.parent.as_deref();
         let parent_record = parent.and_then(|id| self.windows.get(id));
         let parent_stashed = parent_record.is_some_and(WindowRecord::is_stashed);
         let parent_ws = parent_record.and_then(WindowRecord::workspace);
+        let parent_display = parent_record.and_then(|parent| self.transient_usable_rect(parent));
         let target_ws = parent_ws
             .or(pointer_ws.filter(|_| parent.is_none()))
             .unwrap_or_else(|| self.default_workspace());
         let rule_float = self.should_float(record.app_id.as_deref());
         let should_float = parent.is_some() || rule_float;
-        let usable = self.workspace_usable_rect(target_ws);
+        let usable = parent_display.unwrap_or_else(|| self.workspace_usable_rect(target_ws));
 
         record.placement = if parent_stashed {
             self.stash.push(id.clone());
@@ -125,6 +151,7 @@ impl DesktopState {
             .and_then(Option::as_ref)
             .and_then(|p| self.windows.get(p));
         let parent_workspace = parent_record.and_then(WindowRecord::workspace);
+        let parent_display = parent_record.and_then(|parent| self.transient_usable_rect(parent));
         let stashed_parent = parent_record.is_some_and(WindowRecord::is_stashed);
         let Some(rec) = self.windows.get_mut(id) else {
             return;
@@ -160,6 +187,9 @@ impl DesktopState {
                 self.settle_workspaces();
             } else if new_parent_workspace.is_some() || (first_app_id && rule_float) {
                 let _ = self.change_window_floating(id, ToggleMode::On);
+            }
+            if let Some(usable) = parent_display.filter(|_| reparented) {
+                self.windows.get_mut(id).unwrap().float_rect = Some(centered_float_rect(usable));
             }
         }
     }
@@ -589,6 +619,43 @@ mod placement_tests {
             hint,
         );
         assert!(desktop.windows["child"].is_stashed());
+    }
+
+    #[test]
+    fn children_follow_the_display_showing_a_cross_output_float() {
+        let mut desktop = desktop();
+        desktop.set_window_floating("left", ToggleMode::On).unwrap();
+        desktop
+            .set_window_geometry("left", Rect::new(110, 0, 80, 80))
+            .unwrap();
+        let original = desktop.windows["left"].workspace();
+        let expected = centered_float_rect(desktop.outputs[&2].usable_rect);
+
+        desktop.add_window("early".into(), None, None, Some("left".into()));
+        let right_ws = desktop.outputs[&2].visible_workspace;
+        desktop.adopt_window(
+            WindowRecord {
+                id: "late".into(),
+                ..Default::default()
+            },
+            Some(right_ws),
+        );
+        assert_eq!(desktop.windows["late"].workspace(), Some(right_ws));
+        desktop.update_window_metadata("late", None, None, Some(Some("left".into())));
+        for id in ["early", "late"] {
+            assert_eq!(desktop.windows[id].workspace(), original);
+            assert!(desktop.windows[id].is_floating());
+            assert_eq!(desktop.windows[id].float_rect, Some(expected));
+        }
+
+        desktop.add_window("manual".into(), None, None, None);
+        desktop
+            .set_window_floating("manual", ToggleMode::On)
+            .unwrap();
+        let manual = Rect::new(5, 5, 40, 40);
+        desktop.set_window_geometry("manual", manual).unwrap();
+        desktop.update_window_metadata("manual", None, None, Some(Some("left".into())));
+        assert_eq!(desktop.windows["manual"].float_rect, Some(manual));
     }
 
     #[test]

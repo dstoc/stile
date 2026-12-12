@@ -1,5 +1,7 @@
 use stile::command::TreeKind;
 mod common;
+#[path = "model_invariants/float_focus.rs"]
+mod float_focus;
 #[path = "model_invariants/layout.rs"]
 mod layout;
 #[path = "model_invariants/queries.rs"]

@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use crate::command::{Axis, Direction, LayerTarget, Rect, SplitOp, TreeKind, TreeNodeSpec};
 use crate::model::tree::{NodeId, WindowId};
-use crate::model::workspaces::{clamp_rect_to_usable, pick_directional_rect};
+use crate::model::workspaces::{
+    clamp_rect_to_usable, pick_directional_rect, pick_directional_window,
+};
 use crate::model::{DesktopState, OutputState, Placement};
 
 /// A center drop swaps leaves on one workspace; an edge inserts before or after the target.
@@ -139,15 +141,28 @@ impl DesktopState {
         let mut local: Vec<_> = self.focusable_layer(out, floating).collect();
         let index = local.iter().position(|(w, _)| *w == fwin)?;
         let (_, src) = local.swap_remove(index);
-        let pick = |origin| pick_directional_rect(origin, dir, local.iter().copied());
-        let target = pick(src)
+        // Step past the focused ID at this position before moving spatially.
+        let coincident = if floating {
+            let same = local
+                .iter()
+                .filter_map(|&(w, r)| (r.center() == src.center()).then_some(w));
+            if dir.is_positive() {
+                same.filter(|&w| w > fwin).min()
+            } else {
+                same.filter(|&w| w < fwin).max()
+            }
+        } else {
+            None
+        };
+        let pick = |origin| pick_directional_window(origin, dir, &local, floating);
+        let target = coincident
+            .or_else(|| pick(src))
             .or_else(|| {
                 let next = self.neighbor_output_in_direction(fout, dir)?;
-                pick_directional_rect(
-                    src,
-                    dir,
-                    self.focusable_layer(&self.outputs[&next], floating),
-                )
+                let remote: Vec<_> = self
+                    .focusable_layer(&self.outputs[&next], floating)
+                    .collect();
+                pick_directional_window(src, dir, &remote, floating)
             })
             .or_else(|| {
                 let axis = dir.axis();

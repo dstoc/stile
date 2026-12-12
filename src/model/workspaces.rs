@@ -368,6 +368,38 @@ pub(crate) fn pick_directional_rect<K: Ord>(
     dir: Direction,
     candidates: impl IntoIterator<Item = (K, Rect)>,
 ) -> Option<K> {
+    pick_directional_rect_with(src, dir, candidates, false)
+}
+
+/// Enter a coincident float group at the end appropriate for the direction.
+pub(super) fn pick_directional_window<'a>(
+    src: Rect,
+    dir: Direction,
+    candidates: &[(&'a str, Rect)],
+    floating: bool,
+) -> Option<&'a str> {
+    let ordered = candidates.iter().copied();
+    if !floating {
+        return pick_directional_rect(src, dir, ordered);
+    }
+    let key = pick_directional_rect_with(src, dir, ordered, true)?;
+    let center = candidates.iter().find(|(id, _)| *id == key)?.1.center();
+    let coincident = candidates
+        .iter()
+        .filter_map(|&(id, r)| (r.center() == center).then_some(id));
+    if dir.is_positive() {
+        coincident.min()
+    } else {
+        coincident.max()
+    }
+}
+
+fn pick_directional_rect_with<K: Ord>(
+    src: Rect,
+    dir: Direction,
+    candidates: impl IntoIterator<Item = (K, Rect)>,
+    floating: bool,
+) -> Option<K> {
     // In axis coordinates x is the search direction; y measures perpendicular overlap.
     let axis = dir.axis();
     let src = axis.orient(src);
@@ -385,11 +417,12 @@ pub(crate) fn pick_directional_rect<K: Ord>(
             } else {
                 r.x < src.x
             };
-            if !extends || far.center().x <= near.center().x {
+            let overlaps = r.y < src.bottom() && src.y < r.bottom();
+            let float_intersection = floating && overlaps && far.x < near.right();
+            if !(extends || float_intersection) || far.center().x <= near.center().x {
                 return None;
             }
             let gap = (far.x - near.right()).max(0);
-            let overlaps = r.y < src.bottom() && src.y < r.bottom();
             let cross_gap = (r.y - src.bottom()).max(src.y - r.bottom()).max(0);
             Some((!overlaps, gap, cross_gap, key))
         })
