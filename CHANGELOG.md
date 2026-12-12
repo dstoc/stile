@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.6](https://github.com/dstoc/stile/compare/v0.1.5...v0.1.6) (2026-12-12)
+
+
+### Bug Fixes
+
+* place float dialogs and improve directional focus ([#18](https://github.com/dstoc/stile/issues/18)) ([bb9b4aa](https://github.com/dstoc/stile/commit/bb9b4aadb054006d424c9c59b75529cbbe7e940a))
+
 ## [0.1.5](https://github.com/dstoc/stile/compare/v0.1.4...v0.1.5) (2026-12-04)
 
 
