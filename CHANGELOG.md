@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/dstoc/stile/compare/v0.1.6...v0.1.7) (2026-12-12)
+
+
+### Bug Fixes
+
+* move cross-display float drops to the destination workspace ([#20](https://github.com/dstoc/stile/issues/20)) ([4a9a1f5](https://github.com/dstoc/stile/commit/4a9a1f5329c578e5d75c8b76f6c168cfb179f9b1))
+
 ## [0.1.6](https://github.com/dstoc/stile/compare/v0.1.5...v0.1.6) (2026-12-12)
 
 
