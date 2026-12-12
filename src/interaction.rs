@@ -94,12 +94,17 @@ impl ActiveGrab {
                     state.layout.restore_divider(d);
                 }
             }
-            (GrabEnd::Release, Gesture::Floating(initial, _)) => {
+            (GrabEnd::Release, Gesture::Floating(initial, edges)) => {
                 let rec = state
                     .windows
                     .get_mut(&self.window)
                     .filter(|w| w.is_floating())?;
-                rec.placement_overridden |= rec.float_rect != Some(initial);
+                if let Some(dropped) = rec.float_rect.filter(|rect| *rect != initial) {
+                    rec.placement_overridden = true;
+                    if edges.is_none() {
+                        state.finish_float_move(&self.window, initial, dropped);
+                    }
+                }
             }
             (GrabEnd::Release, Gesture::Reorder(source, _, Some((target, _)))) => {
                 let Placement::Tiled(src, node) = state.windows.get(&self.window)?.placement else {

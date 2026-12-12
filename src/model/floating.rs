@@ -37,6 +37,15 @@ impl DesktopState {
     }
 
     pub(super) fn relocate_family(&mut self, root: &str, destination: Option<u32>) {
+        self.relocate_family_with_offset(root, destination, None);
+    }
+
+    fn relocate_family_with_offset(
+        &mut self,
+        root: &str,
+        destination: Option<u32>,
+        offset: Option<(i32, i32)>,
+    ) {
         let Some(source) = self.windows[root].workspace() else {
             return;
         };
@@ -52,8 +61,35 @@ impl DesktopState {
             .cloned()
             .collect();
         for wid in family {
+            if wid != root
+                && let Some((dx, dy)) = offset
+                && let Some(rect) = &mut self.windows.get_mut(&wid).unwrap().float_rect
+            {
+                rect.x = rect.x.saturating_add(dx);
+                rect.y = rect.y.saturating_add(dy);
+            }
             self.relocate_float(wid, target);
         }
+    }
+
+    pub(crate) fn finish_float_move(&mut self, wid: &str, initial: Rect, dropped: Rect) {
+        let Some(output) = self.unique_output_at(dropped.center()) else {
+            return;
+        };
+        let destination = output.visible_workspace;
+        if self.windows[wid].workspace() == Some(destination) {
+            return;
+        }
+        let offset = (
+            dropped.x.saturating_sub(initial.x),
+            dropped.y.saturating_sub(initial.y),
+        );
+        self.relocate_family_with_offset(wid, Some(destination), Some(offset));
+        // Keep the exact drop, including deliberate overlap across the display seam.
+        self.windows.get_mut(wid).unwrap().float_rect = Some(dropped);
+        self.exit_unrelated_fullscreen_if_needed(destination, wid);
+        self.focus_window_direct(wid);
+        self.prune_empty_workspaces();
     }
 
     pub(crate) fn set_window_floating(

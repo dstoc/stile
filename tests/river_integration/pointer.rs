@@ -280,7 +280,7 @@ fn clicking_exposed_float_after_cross_output_drop_raises_it() {
     keyboard.kill().unwrap();
     keyboard.wait().unwrap();
     let dropped = env.win_by_title("dragged");
-    assert_eq!(&dropped["workspace"], source_ws);
+    assert_eq!(&dropped["workspace"], dest_ws);
     assert_eq!(dropped["requested_rect"]["x"], boundary + 50);
 
     // River's focus reports which surface receives a pointer enter in the overlap.
@@ -306,7 +306,21 @@ fn clicking_exposed_float_after_cross_output_drop_raises_it() {
     assert_eq!(env.win_by_title("blocker")["focused"], true);
     pointer.move_to(overlap);
     assert_eq!(env.win_by_title("dragged")["focused"], true);
-    assert_eq!(&env.win_by_title("dragged")["workspace"], source_ws);
+    assert_eq!(&env.win_by_title("dragged")["workspace"], dest_ws);
+
+    let dragged_id = dropped["id"].as_str().unwrap();
+    env.cli(&["fullscreen", "on", "--window", dragged_id]);
+    let fullscreen = env.win_by_title("dragged");
+    assert_eq!(fullscreen["native_fullscreen"], true);
+    assert_eq!(
+        fullscreen["requested_rect"],
+        serde_json::to_value(right).unwrap()
+    );
+    env.cli(&["fullscreen", "off", "--window", dragged_id]);
+    assert_eq!(
+        env.win_by_title("dragged")["requested_rect"],
+        dropped["requested_rect"]
+    );
 
     env.client.as_mut().unwrap().spawn_window(
         "dialog-test",
@@ -317,7 +331,7 @@ fn clicking_exposed_float_after_cross_output_drop_raises_it() {
     env.wait_windows_count(3);
     let dialog_id = env.win_by_title("dialog")["id"].clone();
     let dialog = env.wait_for_parent(&dialog_id, dropped["id"].as_str().unwrap());
-    assert_eq!(&dialog["workspace"], source_ws);
+    assert_eq!(&dialog["workspace"], dest_ws);
     assert_eq!(dialog["placement"], "floating");
     let dialog_rect: Rect = serde_json::from_value(dialog["requested_rect"].clone()).unwrap();
     assert!(right.contains_point(dialog_rect.center()));

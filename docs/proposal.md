@@ -155,7 +155,7 @@ Request server-side decoration where supported, and render no permanent decorati
 
 Begin operations using River's pointer-grab mechanism. Its motion is cumulative from the operation start: calculate from the initial snapshot, not by repeatedly adding the reported delta. [R3](https://github.com/riverwm/river/blob/v0.5.0/protocol/river-window-management-v1.xml)
 
-For tiled dragging, keep the tree unchanged until release. A centre drop swaps the two leaves; an edge drop inserts beside the target with that edge's axis. Reuse a matching parent or wrap the destination in a new split. Dropping on an empty output inserts into its visible workspace. Do not implement edge-dwell switching to invisible workspaces.
+For tiled dragging, keep the tree unchanged until release. A centre drop swaps the two leaves; an edge drop inserts beside the target with that edge's axis. Reuse a matching parent or wrap the destination in a new split. Dropping on an empty output inserts into its visible workspace. Do not implement edge-dwell switching to invisible workspaces. When a float move ends and its centre is on a different display, move it and its floating descendants to that display's visible workspace. Keep the dropped rectangle; a centre outside all displays or in overlapping displays does not transfer ownership.
 
 Use a small, input-transparent shell surface for the placement preview. It needs no text, font renderer, screenshot texture or permanent borders.
 
