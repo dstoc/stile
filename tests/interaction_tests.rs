@@ -241,9 +241,121 @@ fn dragged_floats_stay_above_tiles_on_either_output() {
             );
         };
         assert_in_front(&s);
+        assert_eq!(s.windows[window].workspace(), workspace);
         grab.end(&mut s, GrabEnd::Release).unwrap();
         assert_in_front(&s);
-        assert_eq!(s.windows[window].workspace(), workspace);
+        assert_eq!(
+            s.windows[window].workspace(),
+            Some(s.outputs[&output].visible_workspace)
+        );
+        common::check_invariants(&s).unwrap();
+    }
+}
+
+#[test]
+fn dropping_a_float_moves_its_family_and_fullscreens_on_the_destination() {
+    use stile::command::ToggleMode;
+
+    let mut s = setup_state();
+    s.add_window("left-tile".into(), None, None, None);
+    s.add_window("float".into(), None, None, Some("left-tile".into()));
+    s.add_window("dialog".into(), None, None, Some("float".into()));
+    let source = s.outputs[&1].visible_workspace;
+    let destination = s.outputs[&2].visible_workspace;
+    s.focused_output = Some(2);
+    s.add_window("right-tile".into(), None, None, None);
+    s.set_window_fullscreen("right-tile", ToggleMode::On)
+        .unwrap();
+    s.focus_window_direct("float");
+    let initial = Rect::new(1450, 100, 500, 500);
+    let dialog = Rect::new(1710, 170, 200, 160);
+    s.set_window_geometry("float", initial).unwrap();
+    s.set_window_geometry("dialog", dialog).unwrap();
+
+    let mut grab = begin_grab(&s, "float", GestureKind::Move, initial.center(), None).unwrap();
+    grab.update(&mut s, 300, 50).unwrap();
+    let dropped = Rect::new(1750, 150, 500, 500);
+    assert_eq!(s.windows["float"].workspace(), Some(source));
+    grab.end(&mut s, GrabEnd::Release).unwrap();
+    assert_eq!(s.windows["float"].workspace(), Some(destination));
+    assert_eq!(s.windows["dialog"].workspace(), Some(destination));
+    assert_eq!(s.windows["float"].float_rect, Some(dropped));
+    assert_eq!(
+        s.windows["dialog"].float_rect,
+        Some(Rect::new(2010, 220, 200, 160))
+    );
+    assert_eq!(s.focused_output, Some(2));
+    assert!(!s.windows["right-tile"].desired_fullscreen);
+
+    s.set_window_fullscreen("float", ToggleMode::On).unwrap();
+    let plan = s.compute_frame_plan();
+    assert!(
+        plan.windows
+            .iter()
+            .any(|p| p.window == "left-tile" && p.visible)
+    );
+    assert!(
+        plan.windows
+            .iter()
+            .any(|p| p.window == "dialog" && p.visible)
+    );
+    let float = plan.windows.iter().find(|p| p.window == "float").unwrap();
+    assert!(float.inform_fullscreen);
+    assert_eq!(float.rect, s.outputs[&2].full_rect);
+    assert_eq!(float.native_fullscreen_output, None); // A separate dialog is above it.
+
+    s.remove_window("dialog");
+    let plan = s.compute_frame_plan();
+    assert_eq!(
+        plan.windows
+            .iter()
+            .find(|p| p.window == "float")
+            .unwrap()
+            .native_fullscreen_output,
+        Some(2)
+    );
+    s.set_window_fullscreen("float", ToggleMode::Off).unwrap();
+    let plan = s.compute_frame_plan();
+    assert_eq!(
+        plan.windows
+            .iter()
+            .find(|p| p.window == "float")
+            .unwrap()
+            .rect,
+        dropped
+    );
+    common::check_invariants(&s).unwrap();
+}
+
+#[test]
+fn canceled_moves_resizes_and_drops_outside_outputs_keep_the_workspace() {
+    for (kind, end, dx, dy) in [
+        (GestureKind::Move, GrabEnd::Cancel, 1900, 0),
+        (GestureKind::Resize, GrabEnd::Release, 3800, 0),
+        (GestureKind::Move, GrabEnd::Release, 0, -1500),
+    ] {
+        let mut s = setup_state();
+        s.add_window("left-tile".into(), None, None, None);
+        s.add_window("float".into(), None, None, Some("left-tile".into()));
+        let initial = Rect::new(1200, 150, 400, 350);
+        s.set_window_geometry("float", initial).unwrap();
+        let mut grab = begin_grab(
+            &s,
+            "float",
+            kind,
+            initial.center(),
+            Some((false, true, false, true)),
+        )
+        .unwrap();
+        grab.update(&mut s, dx, dy).unwrap();
+        grab.end(&mut s, end).unwrap();
+        assert_eq!(
+            s.windows["float"].workspace(),
+            Some(s.outputs[&1].visible_workspace)
+        );
+        if end == GrabEnd::Cancel {
+            assert_eq!(s.windows["float"].float_rect, Some(initial));
+        }
         common::check_invariants(&s).unwrap();
     }
 }
@@ -253,7 +365,6 @@ fn float_raises_keep_their_order_across_workspaces() {
     let mut s = setup_state();
     s.add_window("left-tile".into(), None, None, None);
     s.add_window("carried".into(), None, None, Some("left-tile".into()));
-    let source = s.windows["carried"].workspace();
     let destination = s.outputs[&2].visible_workspace;
     s.apply_command(
         &Command::Workspace {
@@ -292,7 +403,7 @@ fn float_raises_keep_their_order_across_workspaces() {
     assert_eq!(stack(&s), ["carried", "resident"]); // Hover does not raise.
     assert!(s.handle_window_interaction("carried")); // Already focused, but it must still rise.
     assert_eq!(stack(&s), ["resident", "carried"]);
-    assert_eq!(s.windows["carried"].workspace(), source);
+    assert_eq!(s.windows["carried"].workspace(), Some(destination));
 
     s.focus_window_direct("right-tile");
     s.add_window("new".into(), None, None, Some("right-tile".into()));
@@ -320,7 +431,6 @@ fn fullscreen_with_a_dialog_stays_above_a_cross_output_float() {
     let mut grab = begin_grab(&s, "right-float", GestureKind::Move, start, None).unwrap();
     grab.update(&mut s, end.x - start.x, end.y - start.y)
         .unwrap();
-    grab.end(&mut s, GrabEnd::Release).unwrap();
 
     s.apply_command(
         &Command::Fullscreen {
@@ -345,6 +455,7 @@ fn fullscreen_with_a_dialog_stays_above_a_cross_output_float() {
     assert!(visible[2].inform_fullscreen);
     assert_eq!(visible[2].native_fullscreen_output, None);
     assert_eq!(visible[1].rect.center(), end);
+    grab.end(&mut s, GrabEnd::Cancel).unwrap();
     common::check_invariants(&s).unwrap();
 }
 

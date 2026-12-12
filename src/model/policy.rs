@@ -48,12 +48,16 @@ impl DesktopState {
         {
             return None;
         }
+        Some(self.unique_output_at(pos)?.visible_workspace)
+    }
+
+    pub(super) fn unique_output_at(&self, pos: Point) -> Option<&super::OutputState> {
         let mut outputs = self
             .outputs
             .values()
             .filter(|o| o.full_rect.contains_point(pos));
         let output = outputs.next()?;
-        outputs.next().is_none().then_some(output.visible_workspace)
+        outputs.next().is_none().then_some(output)
     }
 
     // Floats can be drawn across outputs without leaving their workspace.
@@ -72,13 +76,8 @@ impl DesktopState {
         {
             (rect.width, rect.height) = (width, height);
         }
-        let center = rect.center();
-        let mut outputs = self
-            .outputs
-            .values()
-            .filter(|o| o.full_rect.contains_point(center));
-        let output = outputs.next()?;
-        (outputs.next().is_none() && output.visible_workspace != ws).then_some(output.usable_rect)
+        let output = self.unique_output_at(rect.center())?;
+        (output.visible_workspace != ws).then_some(output.usable_rect)
     }
 
     pub(crate) fn adopt_window(&mut self, mut record: WindowRecord, pointer_ws: Option<u32>) {
